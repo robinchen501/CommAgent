@@ -1,0 +1,526 @@
+"""Send locally transcribed BlackHole PTT commands to one bound Codex chat."""
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import os
+from pathlib import Path
+import re
+import select
+import selectors
+import signal
+import subprocess
+import sys
+from threading import Event
+import time
+
+os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+import numpy as np
+from opencc import OpenCC
+
+from ptt_command_buffer import CommandBuffer, VoiceShortcuts, clean_phrase, trim_terminal_punctuation
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = ROOT / ".ptt-runtime"
+TARGET = "01a254f4-1302-71c3-bac6-90c8a3dd9339"
+CODEX = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
+FRAME_SAMPLES = 960
+FRAME_BYTES = FRAME_SAMPLES * 8
+FRAMES_PER_SECOND = 50
+LONG_CAPTURE_SECONDS = 60
+DOUBAO_SEGMENT_SECONDS = 12
+
+
+class SpeechFrames:
+    def __init__(self, threshold, silence_ms, minimum_voice_ms, stereo_output=False, long_capture=False):
+        self.threshold = threshold
+        self.stereo_output = stereo_output
+        self.long_capture = long_capture
+        self.silence_frames = (silence_ms + 19) // 20
+        self.minimum_voice_frames = (minimum_voice_ms + 19) // 20
+        self.leading = deque(maxlen=10)
+        self.frames = []
+        self.reset()
+
+    def reset(self):
+        self.frames.clear()
+        self.leading.clear()
+        self.trailing = self.voice = self.recorded_frames = 0
+
+    def push(self, stereo, quick_followup=False):
+        mono = stereo.reshape(-1, 2).mean(axis=1, dtype=np.float32)
+        active = np.sqrt(np.mean(mono ** 2)) > self.threshold
+        samples = stereo if self.stereo_output else mono
+        if not self.frames:
+            self.leading.append(samples)
+            if active:
+                self.frames = list(self.leading)
+                self.voice = self.recorded_frames = 1
+                if self.long_capture:
+                    message = ("开始收音 · 简短结束词将立即识别" if quick_followup
+                               else "长段录音开始 · 正在连续录制 60 秒")
+                    print(message, flush=True)
+            return None
+        self.frames.append(samples)
+        self.recorded_frames += 1
+        self.voice += int(active)
+        self.trailing = 0 if active else self.trailing + 1
+        if self.long_capture:
+            if self.recorded_frames % (FRAMES_PER_SECOND * 15) == 0:
+                seconds = self.recorded_frames // FRAMES_PER_SECOND
+                print(f"长段录音 · 已录制 {seconds}/{LONG_CAPTURE_SECONDS} 秒", flush=True)
+            quick = (quick_followup and self.trailing >= self.silence_frames
+                     and self.recorded_frames - self.trailing <= 2 * FRAMES_PER_SECOND)
+            if not quick and self.recorded_frames < FRAMES_PER_SECOND * LONG_CAPTURE_SECONDS:
+                return None
+            end = len(self.frames) - max(0, self.trailing - 10) if quick else len(self.frames)
+        else:
+            limit = FRAMES_PER_SECOND * (DOUBAO_SEGMENT_SECONDS if self.stereo_output else 30)
+            if self.trailing < self.silence_frames and len(self.frames) < limit:
+                return None
+            end = len(self.frames) - max(0, self.trailing - 10)
+        result = None
+        if self.voice >= self.minimum_voice_frames:
+            audio = np.concatenate(self.frames[:end])
+            result = audio if self.stereo_output else audio[::3].copy()
+        self.reset()
+        return result
+
+
+def replay_segments(audio, threshold):
+    """Split only after capture, preferring a quiet cut and keeping samples in order."""
+    frames = audio.reshape(-1, FRAME_SAMPLES, 2)
+    mono = frames.mean(axis=2, dtype=np.float32)
+    levels = np.sqrt(np.mean(mono ** 2, axis=1))
+    active = np.flatnonzero(levels > threshold)
+    if not active.size:
+        return []
+    last = min(len(frames), active[-1] + 11)
+    limit = FRAMES_PER_SECOND * DOUBAO_SEGMENT_SECONDS
+    min_tail = FRAMES_PER_SECOND * 2
+    segments = []
+    start = 0
+    while last - start > limit:
+        end = min(start + limit, last - min_tail)
+        quiet_start = end - FRAMES_PER_SECOND * 2
+        quiet = np.flatnonzero((levels[quiet_start - 1:end - 1] <= threshold)
+                               & (levels[quiet_start:end] <= threshold))
+        if quiet.size:
+            end = quiet_start + quiet[-1]
+        if np.any(levels[start:end] > threshold):
+            segments.append(frames[start:end].reshape(-1))
+        start = end
+    if np.any(levels[start:last] > threshold):
+        segments.append(frames[start:last].reshape(-1))
+    return segments
+
+
+def monitor_hands_free(source, threshold, on_signal, end_requested,
+                       recording, idle_seconds=3, clock=time.monotonic, pending=None):
+    """Wait for audio before arming the IME, then count one minute without replay."""
+    latest = None
+    if pending is None:
+        pending = bytearray()
+    queued_bytes = len(pending)
+    queued_round = False
+    captured = 0
+    active_frames = 0
+    quiet_frames = 0
+    leading = deque(maxlen=10)
+    with selectors.DefaultSelector() as reads:
+        reads.register(source, selectors.EVENT_READ)
+        while latest is None or clock() < latest:
+            if captured and not queued_round and end_requested():
+                return "ending"
+            if len(pending) < FRAME_BYTES:
+                if not reads.select(timeout=0.25):
+                    continue
+                chunk = os.read(source.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError("BlackHole capture stopped")
+                pending.extend(chunk)
+            while len(pending) >= FRAME_BYTES:
+                from_queue = queued_bytes >= FRAME_BYTES
+                queued_bytes = max(0, queued_bytes - FRAME_BYTES)
+                raw = bytes(pending[:FRAME_BYTES])
+                frame = np.frombuffer(raw, dtype="<f4")
+                del pending[:FRAME_BYTES]
+                mono = frame.reshape(-1, 2).mean(axis=1, dtype=np.float32)
+                audible = np.isfinite(mono).all() and np.sqrt(np.mean(mono ** 2)) > threshold
+                if captured == 0:
+                    leading.append(raw)
+                    if active_frames == 0:
+                        queued_round = from_queue
+                    active_frames = active_frames + 1 if audible else 0
+                    if active_frames < 3:
+                        continue
+                    latest = clock() + LONG_CAPTURE_SECONDS + 5
+                    if queued_round:
+                        print("检测到收尾期间的对讲语音 · 已排队", flush=True)
+                    elif not on_signal(pending):
+                        return "not-started"
+                    captured = active_frames - 1
+                    recording.extend(b"".join(leading))
+                    if not queued_round:
+                        print("听写已开始 · 豆包直接收听 BlackHole", flush=True)
+                else:
+                    recording.extend(raw)
+                quiet_frames = 0 if audible else quiet_frames + 1
+                captured += 1
+                if not queued_round and captured % (15 * FRAMES_PER_SECOND) == 0:
+                    print(f"免按听写 · {captured // FRAMES_PER_SECOND}/60 秒", flush=True)
+                if quiet_frames >= idle_seconds * FRAMES_PER_SECOND:
+                    return "queued" if queued_round and captured else "idle"
+                if captured == LONG_CAPTURE_SECONDS * FRAMES_PER_SECOND:
+                    return "queued" if queued_round and captured else "limit"
+    return "queued" if queued_round and captured else "timeout"
+
+
+def run_hands_free(args, doubao):
+    child = subprocess.Popen([RUNTIME / "capture_blackhole", "--stream"], stdout=subprocess.PIPE)
+    armed = False
+    pending = bytearray()
+
+    def on_signal(buffered_audio):
+        nonlocal armed
+        print("检测到对讲语音 · 正在触发豆包免按", flush=True)
+        print("PTT_HANDSFREE_BEGIN", flush=True)
+        reply = doubao.wait_for_app_message(args.stopping, 8, drain_audio=child.stdout,
+                                            buffered_audio=buffered_audio)
+        armed = reply == "OK"
+        return armed
+
+    def end_requested():
+        return bool(select.select([sys.stdin], [], [], 0)[0]) and doubao.read_control_message() == "END"
+
+    def end_round():
+        nonlocal armed
+        if armed:
+            print("PTT_DIRECT_END", flush=True)
+            armed = False
+
+    def stop_capture():
+        try:
+            if child.poll() is None:
+                child.terminate()
+            child.stdout.close()
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    try:
+        while not args.stopping.is_set():
+            print("免按已待命 · 等待 BlackHole 收到对讲语音", flush=True)
+            recording = bytearray()
+            result = monitor_hands_free(child.stdout, args.threshold, on_signal, end_requested,
+                                       recording, idle_seconds=args.hands_free_idle_seconds, pending=pending)
+            if result == "queued":
+                print("正在处理排队语音 · 回放给豆包", flush=True)
+            elif result == "ending":
+                print("免按听写 · 检测到结束词，正在退出听写", flush=True)
+            elif result == "idle":
+                print(f"免按听写 · 连续静音 {args.hands_free_idle_seconds} 秒，正在退出听写", flush=True)
+            elif result == "limit":
+                print("免按听写 · 60 秒已到，正在结束并检查结束词", flush=True)
+            elif armed:
+                print("免按听写已结束 · 未收到完整音频", flush=True)
+            else:
+                raise RuntimeError("未能确认豆包免按已启动 · 请检查快捷键")
+            reply = None
+            if armed:
+                end_round()
+                reply = doubao.wait_for_app_message(args.stopping, 30, ignore_end=True,
+                                                    drain_audio=child.stdout, buffered_audio=pending)
+                if not reply and not args.stopping.is_set():
+                    raise RuntimeError("等待豆包收尾确认超时 · 请重新启动监听")
+            if (result == "queued" or reply == "NO_TEXT") and not args.stopping.is_set():
+                clips = replay_segments(np.frombuffer(recording, dtype="<f4"), args.threshold)
+                if clips:
+                    # Stop the capture producer before replaying to the same audio device.
+                    stop_capture()
+                    if reply == "NO_TEXT":
+                        print("免按未写入文字 · 用本轮音频补听一次", flush=True)
+                    complete = True
+                    for index, clip in enumerate(clips, 1):
+                        if args.stopping.is_set():
+                            break
+                        success = doubao.dictate_in_target(clip, Event(), args.stopping,
+                                                           complete and index == len(clips),
+                                                           check_unchanged=reply == "NO_TEXT" and index == 1)
+                        complete = complete and success
+                        if index == 1 and not success:
+                            break
+                    if not complete and not args.stopping.is_set():
+                        print("补听未完整成功 · 已保留草稿", flush=True)
+                    if args.stopping.is_set():
+                        return
+                    del pending[len(pending) // FRAME_BYTES * FRAME_BYTES:]
+                    child = subprocess.Popen([RUNTIME / "capture_blackhole", "--stream"], stdout=subprocess.PIPE)
+    finally:
+        end_round()
+        stop_capture()
+
+
+def run(args):
+    print(f"Target Codex chat: {args.thread}", flush=True)
+    if args.send:
+        subprocess.run([CODEX, "app-server", "daemon", "version"], check=True,
+                       capture_output=True, timeout=8)
+    simplify = OpenCC("t2s")
+    commands = CommandBuffer(args.end_phrase)
+    last_speech = 0.0
+    submitted = False
+
+    def handle_text(text, observed, allow_ending=True):
+        nonlocal last_speech, submitted
+        if args.stopping.is_set() or (args.expect and submitted):
+            return
+        if not text:
+            return
+        merge_seconds = max(args.merge_seconds, 180) if args.long_capture else args.merge_seconds
+        if observed - last_speech > merge_seconds:
+            args.shortcuts.last_edit = None
+            if commands.pending:
+                commands.pending.clear()
+                print(f"草稿已超过 {merge_seconds} 秒未续接，已清空。", flush=True)
+        last_speech = observed
+        print(f"Transcript: {text}", flush=True)
+        if not allow_ending:
+            args.shortcuts.last_edit = None
+            commands.pending.append(text)
+            return
+        action = args.shortcuts.apply(commands, text)
+        if action is not None:
+            preview = "\n".join(commands.pending) or "（空）"
+            print(f"快捷指令：{action}\n待发送文字：{preview}", flush=True)
+            return
+        args.shortcuts.last_edit = None
+        command = commands.accept(text)
+        if not command:
+            if trim_terminal_punctuation(text.strip()) == commands.end_phrase:
+                print("已识别结束词，但没有可提交的草稿。", flush=True)
+            elif args.send:
+                print(f"已加入草稿 · 等待「{args.end_phrase}」提交", flush=True)
+            return
+        if not args.send:
+            print(f"DRY RUN, would send to bound Codex chat: {command}", flush=True)
+            return
+        if args.expect:
+            canonical = lambda value: re.sub(r"[\W_]+", "", value)
+            if canonical(command) != canonical(args.expect):
+                print("Ignored: speech did not match the one-shot test phrase", flush=True)
+                return
+            submitted = True
+        if args.stopping.is_set():
+            return
+        print("已识别结束词 · 正在提交到 Codex", flush=True)
+        result = subprocess.run([CODEX, "queue", "--thread", args.thread, "--message", command,
+                                 "--resume"], cwd=ROOT, capture_output=True, text=True, timeout=20)
+        if result.returncode:
+            raise RuntimeError(f"Codex submit failed; no automatic retry: {result.stderr.strip()}")
+        if "message was queued" in result.stderr.lower() and "could not resume" in result.stderr.lower():
+            print("Codex queued the message; the active chat may consume it. Not resending.",
+                  flush=True)
+        else:
+            print(f"Accepted by Codex; {time.monotonic()-observed:.2f}s after segment detection",
+                  flush=True)
+        if result.stderr.strip():
+            print(result.stderr.strip(), flush=True)
+
+    if args.transcript_stdin:
+        print("READY", flush=True)
+        for line in sys.stdin:
+            handle_text(simplify.convert(line.strip()), time.monotonic())
+        return
+
+    replaying = Event()
+    after_long_batch = Event()
+    if args.doubao_auto:
+        from ptt_doubao import DictationFocusError, DoubaoTranscriber
+
+        doubao = DoubaoTranscriber(RUNTIME)
+        if args.hands_free:
+            run_hands_free(args, doubao)
+            return
+
+        def process_segment(audio, observed, allow_ending):
+            if args.stopping.is_set():
+                return False
+            if args.live_typing:
+                return doubao.dictate_in_target(audio, replaying, args.stopping, allow_ending)
+            try:
+                text = doubao.transcribe(audio, replaying, args.stopping)
+            except DictationFocusError as error:
+                print(f"豆包未返回文字 · {error} 监听仍在运行。", flush=True)
+                return False
+            if text:
+                handle_text(simplify.convert(text), observed, allow_ending)
+                return True
+            if not args.stopping.is_set():
+                print("豆包未返回文字 · 已重试一次，草稿未发送，请重说这一段", flush=True)
+            return False
+
+        def process(audio, observed):
+            if not args.long_capture or len(audio) < FRAMES_PER_SECOND * LONG_CAPTURE_SECONDS * FRAME_SAMPLES * 2:
+                process_segment(audio, observed, True)
+                return
+            clips = replay_segments(audio, args.threshold)
+            print(f"60 秒录音完成 · 开始按顺序转写 {len(clips)} 段", flush=True)
+            complete = True
+            for index, clip in enumerate(clips, 1):
+                if args.stopping.is_set():
+                    return
+                print(f"长段转写 · {index}/{len(clips)}", flush=True)
+                result = process_segment(clip, observed, complete and index == len(clips))
+                complete = complete and result
+            if not args.stopping.is_set():
+                after_long_batch.set()
+                if not complete:
+                    print("长段录音有片段未转写成功 · 已取消自动发送，请检查草稿", flush=True)
+                print(f"长段转写结束 · 可单独说「{args.end_phrase}」快速发送草稿", flush=True)
+    else:
+        from faster_whisper import WhisperModel
+
+        model = WhisperModel(str(RUNTIME / "model-small"), device="cpu", compute_type="int8",
+                             cpu_threads=4, local_files_only=True)
+
+        def process(audio, observed):
+            segments, _ = model.transcribe(
+                audio, language="zh", beam_size=args.beam_size, vad_filter=False,
+                condition_on_previous_text=False, no_speech_threshold=0.6,
+                initial_prompt=f"普通话语音，请使用简体中文。结束指令说：{args.end_phrase}。")
+            text = simplify.convert("".join(s.text for s in segments).strip())
+            handle_text(text, observed)
+
+    started = time.monotonic()
+    frames = SpeechFrames(args.threshold, args.silence_ms, args.minimum_voice_ms,
+                          stereo_output=args.doubao_auto, long_capture=args.long_capture)
+    child = subprocess.Popen([RUNTIME / "capture_blackhole", "--stream"], stdout=subprocess.PIPE)
+    pending = bytearray()
+    jobs = deque()
+    try:
+        with selectors.DefaultSelector() as reads, ThreadPoolExecutor(max_workers=1) as worker:
+            reads.register(child.stdout, selectors.EVENT_READ)
+            while not submitted and (not args.seconds or time.monotonic() - started < args.seconds
+                                     or (args.long_capture and frames.recorded_frames)):
+                while jobs and jobs[0].done():
+                    jobs.popleft().result()
+                if not reads.select(timeout=0.25):
+                    if child.poll() is not None:
+                        raise RuntimeError("BlackHole capture process exited")
+                    continue
+                chunk = os.read(child.stdout.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError("BlackHole capture stopped")
+                if replaying.is_set():
+                    # Discard the shared audio only while the player writes back to BlackHole.
+                    pending.clear()
+                    frames.reset()
+                    continue
+                pending.extend(chunk)
+                while len(pending) >= FRAME_BYTES:
+                    frame = np.frombuffer(bytes(pending[:FRAME_BYTES]), dtype="<f4")
+                    del pending[:FRAME_BYTES]
+                    if not np.isfinite(frame).all():
+                        raise RuntimeError("Invalid BlackHole PCM")
+                    utterance = frames.push(frame, quick_followup=after_long_batch.is_set())
+                    if utterance is not None:
+                        if len(jobs) >= 8:
+                            raise RuntimeError("Transcription cannot keep up with input")
+                        jobs.append(worker.submit(process, utterance, time.monotonic()))
+                        if args.long_capture and args.seconds and time.monotonic() - started >= args.seconds:
+                            break
+
+            for job in jobs:
+                job.result()
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        child.stdout.close()
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--thread", default=TARGET, help="Override the bound Codex chat for this run")
+    parser.add_argument("--end-phrase", default="完毕")
+    parser.add_argument("--seconds", type=int, default=0, help="Stop after this many seconds")
+    parser.add_argument("--send", action="store_true", help="Enable submission to the bound Codex chat")
+    parser.add_argument("--expect", help="Enable a one-shot test that sends only this exact prompt")
+    parser.add_argument("--transcript-stdin", action="store_true",
+                        help="Dry-run on manually entered transcripts, one segment per line")
+    parser.add_argument("--doubao-auto", action="store_true",
+                        help="Use automatic Doubao Fn activation and BlackHole replay")
+    parser.add_argument("--live-typing", action="store_true",
+                        help="Replay audio for native Doubao dictation in the selected editor")
+    parser.add_argument("--hands-free", action="store_true",
+                        help="Use live BlackHole audio in the native Doubao hands-free editor")
+    parser.add_argument("--hands-free-idle-seconds", type=int, default=3,
+                        help="End hands-free dictation after this many seconds of silence")
+    parser.add_argument("--long-capture", action="store_true",
+                        help="Capture 60 seconds before starting any Doubao replay")
+    parser.add_argument("--threshold", type=float, default=0.003)
+    parser.add_argument("--silence-ms", type=int, default=840)
+    parser.add_argument("--minimum-voice-ms", type=int, default=160)
+    parser.add_argument("--merge-seconds", type=int, default=45)
+    parser.add_argument("--beam-size", type=int, default=5)
+    parser.add_argument("--delete-phrase", default="")
+    parser.add_argument("--remove-last-phrase", default="")
+    parser.add_argument("--clear-phrase", default="")
+    parser.add_argument("--undo-phrase", default="")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", args.thread):
+        parser.error("--thread requires a Codex chat UUID")
+    if not 1 <= args.hands_free_idle_seconds <= 15:
+        parser.error("--hands-free-idle-seconds must be between 1 and 15")
+    if args.hands_free and (not args.live_typing or args.long_capture):
+        parser.error("--hands-free requires live typing and replaces recording/replay")
+    if args.long_capture and not args.doubao_auto:
+        parser.error("--long-capture requires automatic Doubao")
+    if args.live_typing and (args.send or args.transcript_stdin or not args.doubao_auto):
+        parser.error("--live-typing requires automatic Doubao and cannot use direct message submission")
+    if args.expect and not args.send:
+        parser.error("--expect requires --send")
+    if args.seconds < 0 or not re.fullmatch(r"[\u3400-\u9fff]{2,12}", args.end_phrase):
+        parser.error("Use a Chinese ending phrase of 2–12 characters and a nonnegative time limit")
+    if not (0.0005 <= args.threshold <= 0.020 and 200 <= args.silence_ms <= (4000 if args.doubao_auto else 2500)
+            and 60 <= args.minimum_voice_ms <= 500 and 5 <= args.merge_seconds <= 180
+            and 1 <= args.beam_size <= 10):
+        parser.error("Transcription parameters out of range")
+    phrases = [clean_phrase(phrase) for phrase in (args.end_phrase, args.remove_last_phrase, args.clear_phrase, args.undo_phrase)]
+    configured = [phrase for phrase in phrases if phrase]
+    if len(set(configured)) != len(configured):
+        parser.error("结束词和快捷指令须各不相同")
+    try:
+        args.shortcuts = VoiceShortcuts(args.delete_phrase, args.remove_last_phrase, args.clear_phrase, args.undo_phrase)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.doubao_auto and args.transcript_stdin:
+        parser.error("--doubao-auto requires audio input")
+    args.stopping = Event()
+    if args.transcript_stdin:
+        if args.send or args.seconds:
+            parser.error("--transcript-stdin is a dry run that ends when stdin closes")
+        run(args)
+        return
+    def stop(*_):
+        args.stopping.set()
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    with (RUNTIME / "codex-voice.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            run(args)
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

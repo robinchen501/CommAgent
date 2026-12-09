@@ -1,0 +1,1929 @@
+import AppKit
+import ApplicationServices
+import Carbon
+import CoreAudio
+import SwiftUI
+
+@MainActor
+struct TypingTarget {
+    let app: NSRunningApplication
+    let window: AXUIElement
+    let field: AXUIElement
+
+    var name: String { app.localizedName ?? "目标 App" }
+
+    static func selectedField() -> Self? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = element(application, kAXFocusedWindowAttribute),
+              let field = element(application, kAXFocusedUIElementAttribute),
+              isEditable(field) else { return nil }
+        return Self(app: app, window: window, field: field)
+    }
+
+    enum CodexTarget {
+        case ready(TypingTarget)
+        case unavailable
+        case background
+        case noComposer
+    }
+
+    static func currentCodexComposer() async -> CodexTarget {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
+            .first(where: { !$0.isTerminated }) else { return .unavailable }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        let window = element(application, kAXFocusedWindowAttribute) ?? element(application, kAXMainWindowAttribute)
+        guard await bringToFront(app, window: window) else { return .background }
+        var triedComposerSurface = false
+        for attempt in 0..<8 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+               let window = element(application, kAXFocusedWindowAttribute),
+               let frame = bounds(of: window) {
+                if let focused = element(application, kAXFocusedUIElementAttribute),
+                   isComposerCandidate(focused, in: frame) {
+                    return .ready(Self(app: app, window: window, field: focused))
+                }
+                let field = visibleComposer(in: application, window: window, frame: frame)
+                    ?? composer(in: window)
+                if let field {
+                    let target = Self(app: app, window: window, field: field)
+                    if target.isFocused { return .ready(target) }
+                    _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    try? await Task.sleep(for: .milliseconds(250))
+                    if target.isFocused { return .ready(target) }
+                    if target.clickVerifiedEditor(in: application) {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        if target.isFocused { return .ready(target) }
+                    }
+                }
+                // The web editor may only become an accessibility text area after a click.
+                // Try the chat's text region once, kept away from both the sidebar and send controls.
+                if attempt >= 2 && !triedComposerSurface {
+                    triedComposerSurface = true
+                    if clickComposerSurface(app: app, window: window, frame: frame) {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        if let focused = selectedField(), focused.app.processIdentifier == app.processIdentifier,
+                           CFEqual(focused.window, window), isComposerCandidate(focused.field, in: frame) {
+                            return .ready(focused)
+                        }
+                    }
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        return .noComposer
+    }
+
+    private static func bringToFront(_ app: NSRunningApplication, window: AXUIElement?) async -> Bool {
+        guard !app.isTerminated else { return false }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+            guard let url = app.bundleURL else { return false }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.addsToRecentItems = false
+            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        }
+        if let window {
+            if (value(window, kAXMinimizedAttribute) as? Bool) == true {
+                _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        }
+        for _ in 0..<15 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier { return true }
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+        return false
+    }
+
+    private static func clickComposerSurface(app: NSRunningApplication, window: AXUIElement,
+                                             frame: CGRect) -> Bool {
+        guard frame.width >= 520, frame.height >= 380,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
+        let system = AXUIElementCreateSystemWide()
+        let point = CGPoint(x: frame.minX + frame.width * 0.62, y: frame.maxY - 72)
+        guard let hit = hitTest(system, at: point),
+              ancestor(of: hit, matching: { CFEqual($0, window) }, limit: 30) != nil,
+              ancestor(of: hit, matching: { node in
+                  guard let role = value(node, kAXRoleAttribute) as? String else { return false }
+                  return [kAXButtonRole, "AXLink", kAXCheckBoxRole, kAXMenuButtonRole,
+                          kAXPopUpButtonRole, kAXMenuItemRole].contains(role)
+              }, limit: 8) == nil else { return false }
+        return click(at: point)
+    }
+
+    private static func click(at point: CGPoint) -> Bool {
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
+        else { return false }
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private static func visibleComposer(in application: AXUIElement, window: AXUIElement, frame: CGRect) -> AXUIElement? {
+        var candidates: [AXUIElement] = []
+        for y in [0.88, 0.92, 0.84, 0.95] {
+            for x in [0.52, 0.66, 0.78] {
+                let point = CGPoint(x: frame.minX + frame.width * x, y: frame.minY + frame.height * y)
+                guard let hit = hitTest(application, at: point),
+                      let field = ancestor(of: hit, matching: { isComposerCandidate($0, in: frame) }),
+                      ancestor(of: field, matching: { CFEqual($0, window) }, limit: 24) != nil
+                else { continue }
+                if !candidates.contains(where: { CFEqual($0, field) }) { candidates.append(field) }
+            }
+        }
+        let labeled = candidates.filter { composerHint(hints(for: $0)) }
+        if labeled.count == 1 { return labeled[0] }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    private static func isComposerCandidate(_ field: AXUIElement, in window: CGRect) -> Bool {
+        guard isEditable(field) else { return false }
+        let labels = hints(for: field)
+        if composerHint(labels) { return true }
+        guard !labels.contains(where: { $0.lowercased().contains("search") || $0.contains("搜索") || $0.contains("查找") }),
+              let frame = bounds(of: field) else { return false }
+        return inChatInputRegion(frame, window: window)
+    }
+
+    private static func inChatInputRegion(_ field: CGRect, window: CGRect) -> Bool {
+        field.width >= min(180, window.width * 0.28)
+            && field.midY >= window.minY + window.height * 0.72
+            && field.midX >= window.minX + window.width * 0.38
+            && window.contains(CGPoint(x: field.midX, y: field.midY))
+    }
+
+    private static func hints(for field: AXUIElement) -> [String] {
+        [kAXIdentifierAttribute, kAXPlaceholderValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute]
+            .compactMap { value(field, $0) as? String }
+    }
+
+    private static func ancestor(of element: AXUIElement, matching predicate: (AXUIElement) -> Bool,
+                                 limit: Int = 8) -> AXUIElement? {
+        var current: AXUIElement? = element
+        for _ in 0..<limit {
+            guard let node = current else { return nil }
+            if predicate(node) { return node }
+            current = Self.element(node, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    private static func hitTest(_ application: AXUIElement, at point: CGPoint) -> AXUIElement? {
+        var hit: AXUIElement?
+        return AXUIElementCopyElementAtPosition(application, Float(point.x), Float(point.y), &hit) == .success
+            ? hit : nil
+    }
+
+    private static func composer(in window: AXUIElement) -> AXUIElement? {
+        var nodes = [window]
+        var offset = 0
+        var matches: [AXUIElement] = []
+        var textAreas: [AXUIElement] = []
+        let frame = bounds(of: window)
+        while offset < nodes.count && offset < 480 {
+            let node = nodes[offset]
+            offset += 1
+            if let role = value(node, kAXRoleAttribute) as? String,
+               [kAXTextAreaRole, kAXTextFieldRole].contains(role),
+               (value(node, "AXHidden") as? Bool) != true,
+               isEditable(node) {
+                if composerHint(hints(for: node)) {
+                    if !matches.contains(where: { CFEqual($0, node) }) { matches.append(node) }
+                } else if let frame, isComposerCandidate(node, in: frame),
+                          !textAreas.contains(where: { CFEqual($0, node) }) {
+                    textAreas.append(node)
+                }
+            }
+            if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
+                nodes.append(contentsOf: children.prefix(max(0, 480 - nodes.count)))
+            }
+        }
+        if matches.count == 1 { return matches[0] }
+        if matches.isEmpty, textAreas.count == 1 { return textAreas[0] }
+        return nil
+    }
+
+    private static func composerHint(_ hints: [String]) -> Bool {
+        hints.contains { hint in
+            let text = hint.lowercased()
+            return ["prompt-textarea", "chat-composer", "message-input"].contains(text)
+                || text.contains("和 codex 一起工作")
+                || text.contains("work with codex")
+                || text.contains("ask codex")
+        }
+    }
+
+    private static func isEditable(_ field: AXUIElement) -> Bool {
+        guard let role = value(field, kAXRoleAttribute) as? String,
+              [kAXTextAreaRole, kAXTextFieldRole].contains(role),
+              (value(field, kAXEnabledAttribute) as? Bool) != false,
+              (value(field, kAXSubroleAttribute) as? String) != kAXSecureTextFieldSubrole,
+              value(field, kAXSelectedTextRangeAttribute) != nil else { return false }
+        return true
+    }
+
+    private static func bounds(of target: AXUIElement) -> CGRect? {
+        guard let position = value(target, kAXPositionAttribute), let size = value(target, kAXSizeAttribute),
+              CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        var extent = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &extent),
+              extent.width > 0, extent.height > 0 else { return nil }
+        return CGRect(origin: origin, size: extent)
+    }
+
+    private func clickVerifiedEditor(in application: AXUIElement) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              let current = Self.element(application, kAXFocusedWindowAttribute), CFEqual(current, window),
+              let frame = Self.bounds(of: field) else { return false }
+        for x in [0.5, 0.3, 0.7] {
+            let point = CGPoint(x: frame.minX + frame.width * x, y: frame.midY)
+            guard let hit = Self.hitTest(application, at: point),
+                  Self.ancestor(of: hit, matching: { CFEqual($0, field) }) != nil
+            else { continue }
+            return Self.click(at: point)
+        }
+        return false
+    }
+
+    func activate() async -> Bool {
+        if isFocused { return true }
+        guard await Self.bringToFront(app, window: window) else { return false }
+        for _ in 0..<18 {
+            if isFocused { return true }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return false
+    }
+
+    var isFocused: Bool {
+        guard !app.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        guard let current = Self.element(element, kAXFocusedWindowAttribute), CFEqual(current, window),
+              let focus = Self.element(element, kAXFocusedUIElementAttribute), CFEqual(focus, field)
+        else { return false }
+        return true
+    }
+
+    var text: String? { Self.value(field, kAXValueAttribute) as? String }
+    var placeholder: String? { Self.value(field, kAXPlaceholderValueAttribute) as? String }
+
+    var selection: CFRange? {
+        guard let range = Self.value(field, kAXSelectedTextRangeAttribute),
+              CFGetTypeID(range) == AXValueGetTypeID() else { return nil }
+        var selection = CFRange()
+        return AXValueGetValue(range as! AXValue, .cfRange, &selection) ? selection : nil
+    }
+
+    func select(_ range: NSRange) -> Bool {
+        var value = CFRange(location: range.location, length: range.length)
+        guard isFocused, let selection = AXValueCreate(.cfRange, &value) else { return false }
+        return AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString,
+                                            selection) == .success
+    }
+
+    func fn(_ down: Bool) -> Bool {
+        if down && !isFocused { return false }
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 63, keyDown: down) else { return false }
+        event.type = .flagsChanged
+        event.flags = down ? .maskSecondaryFn : []
+        event.post(tap: .cghidEventTap)
+        return true
+    }
+
+    static let handsFreeShortcutLabel = "左 Option（Alt）+ 右 Shift"
+
+    func pressHandsFreeShortcut() async -> Bool {
+        guard isFocused, let source = CGEventSource(stateID: .hidSystemState) else { return false }
+
+        func modifier(_ key: Int, down: Bool, flags: CGEventFlags) -> CGEvent? {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: down)
+            else { return nil }
+            event.type = .flagsChanged
+            event.flags = flags
+            return event
+        }
+
+        let option: CGEventFlags = [.maskAlternate, CGEventFlags(rawValue: 0x20)]
+        let rightShift: CGEventFlags = [.maskShift, CGEventFlags(rawValue: 0x04)]
+        guard let optionDown = modifier(kVK_Option, down: true, flags: option),
+              let optionUp = modifier(kVK_Option, down: false, flags: []),
+              let shiftDown = modifier(kVK_RightShift, down: true, flags: option.union(rightShift)),
+              let shiftUp = modifier(kVK_RightShift, down: false, flags: option)
+        else { return false }
+
+        optionDown.post(tap: .cghidEventTap)
+        defer { optionUp.post(tap: .cghidEventTap) }
+        try? await Task.sleep(for: .milliseconds(55))
+        guard !Task.isCancelled, isFocused else { return false }
+        shiftDown.post(tap: .cghidEventTap)
+        try? await Task.sleep(for: .milliseconds(55))
+        shiftUp.post(tap: .cghidEventTap)
+        return true
+    }
+
+    func press(_ key: CGKeyCode, flags: CGEventFlags = []) -> Bool {
+        guard isFocused,
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)
+        else { return false }
+        down.flags = flags
+        up.flags = flags
+        down.postToPid(app.processIdentifier)
+        up.postToPid(app.processIdentifier)
+        return true
+    }
+
+    func restoreEmptyDraft(_ draft: String) async -> Bool {
+        guard let current = text, current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        return await restoreDraft(draft, replacing: current)
+    }
+
+    func restoreDraft(_ draft: String, replacing expected: String) async -> Bool {
+        guard isFocused, !Task.isCancelled, text == expected else {
+            return false
+        }
+        if AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, draft as CFTypeRef) == .success,
+           text == draft {
+            return true
+        }
+        // Some web editors do not support AXValue writes. Append only to the verified draft.
+        guard draft.hasPrefix(expected) else { return false }
+        let suffix = draft.dropFirst(expected.count)
+        guard !suffix.contains(where: \.isNewline) else { return false }
+        var current = expected
+        for character in suffix {
+            guard isFocused, !Task.isCancelled, text == current,
+                  let caret = selection, caret.length == 0, caret.location == current.utf16.count,
+                  let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return false }
+            let units = Array(String(character).utf16)
+            for event in [down, up] {
+                event.flags = []
+                units.withUnsafeBufferPointer {
+                    event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+                }
+                event.postToPid(app.processIdentifier)
+            }
+            let previous = current
+            current.append(character)
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(20))
+                guard isFocused, !Task.isCancelled, let observed = text else { return false }
+                if observed == current { break }
+                if observed != previous { return false }
+            }
+        }
+        return isFocused && text == draft
+    }
+
+    private static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        guard let value = value(element, attribute), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    private static func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success ? result : nil
+    }
+}
+
+struct NativeVoiceShortcut: Decodable {
+    enum Kind: String, Decodable {
+        case delete
+        case removeLast = "remove_last"
+        case clear
+        case undo
+    }
+
+    let kind: Kind
+    let count: Int
+
+    static func classify(_ text: String, options: [String], root: URL) -> Self? {
+        let task = Process()
+        task.executableURL = root.appendingPathComponent(".ptt-runtime/venv/bin/python")
+        task.arguments = [root.appendingPathComponent("tools/ptt_command_buffer.py").path, "--classify-shortcut"] + options
+        let input = Pipe()
+        let output = Pipe()
+        task.standardInput = input
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            try input.fileHandleForWriting.write(contentsOf: Data(text.utf8))
+            try input.fileHandleForWriting.close()
+            let response = output.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0 else { return nil }
+            return try JSONDecoder().decode(Self?.self, from: response)
+        } catch {
+            return nil
+        }
+    }
+}
+
+@MainActor
+final class TestSession: ObservableObject {
+    enum InputMode {
+        case direct
+        case assisted
+
+        var label: String {
+            switch self {
+            case .direct: return "实时打字"
+            case .assisted: return "软件辅助输入"
+            }
+        }
+    }
+
+    @Published private(set) var inputMode: InputMode?
+    @Published var status = "等待开始"
+    @Published var output = ""
+    @Published var running = false
+    @Published private(set) var needsAccessibility = false
+    @Published private(set) var preparingDoubao = false
+    @Published private(set) var doubaoFocusRequest = 0
+
+    private var process: Process?
+    private var transcriptInput: FileHandle?
+    @Published private(set) var stopping = false
+    private var formal = false
+    private struct DraftSnapshot {
+        let prefix: String
+        let suffix: String
+
+        private static let editorPadding = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "\u{200B}\u{FEFF}"))
+
+        func addedRange(in text: String, caret: CFRange?) -> NSRange? {
+            let prefixLength = prefix.utf16.count
+            let suffixLength = suffix.utf16.count
+            let length = text.utf16.count
+            if text.hasPrefix(prefix), text.hasSuffix(suffix), length >= prefixLength + suffixLength {
+                let end = length - suffixLength
+                if let caret, caret.length == 0, caret.location >= prefixLength, caret.location < end,
+                   (text as NSString).substring(with: NSRange(location: caret.location, length: end - caret.location))
+                    .trimmingCharacters(in: Self.editorPadding).isEmpty {
+                    return NSRange(location: prefixLength, length: caret.location - prefixLength)
+                }
+                return NSRange(location: prefixLength, length: end - prefixLength)
+            }
+
+            // Some web editors add or remove a final newline or zero-width spacer when the draft changes.
+            guard suffix.trimmingCharacters(in: Self.editorPadding).isEmpty,
+                  let caret, caret.length == 0, caret.location >= 0, caret.location <= length,
+                  (text as NSString).substring(from: caret.location)
+                    .trimmingCharacters(in: Self.editorPadding).isEmpty else { return nil }
+            let start: Int
+            if text.hasPrefix(prefix) {
+                start = prefixLength
+            } else {
+                // A web editor can trim spacing at the end of the existing draft during insertion.
+                // Require every non-padding character of the old draft to still match.
+                var source = prefix.unicodeScalars
+                while let last = source.last, Self.editorPadding.contains(last) { source.removeLast() }
+                let stablePrefix = String(source)
+                guard text.hasPrefix(stablePrefix) else { return nil }
+                start = stablePrefix.utf16.count
+            }
+            guard caret.location >= start else { return nil }
+            return NSRange(location: start, length: caret.location - start)
+        }
+    }
+    private struct NativeSegment {
+        let range: NSRange
+        let text: String
+    }
+    private struct NativeEdit {
+        let before: String
+        let after: String
+        let segments: [NativeSegment]
+    }
+    private var nativeSegments: [NativeSegment] = []
+    private var lastNativeEdit: NativeEdit?
+    private var loggedFirstText = false
+    private let logClock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+    private var nativeShortcutOptions: [String] = []
+
+    private var typingTarget: TypingTarget?
+    private var directInput: FileHandle?
+    private var typingTask: Task<Void, Never>?
+    private var draftSnapshot: DraftSnapshot?
+    private var fnHeld = false
+    private var handsFreeActive = false
+    private var handsFreeRetryText: String?
+    private var draftWatch: Task<Void, Never>?
+    private var directEndPhrase = "完毕"
+    @Published private(set) var selectingTypingTarget = false
+    @Published private(set) var offerManualTypingTarget = false
+    @Published private(set) var typingMode = false
+    @Published private(set) var savedDraft: String?
+
+    func copySavedDraft() {
+        guard let savedDraft else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(savedDraft, forType: .string)
+        status = "已复制备份草稿"
+    }
+
+    func reserve(_ mode: InputMode) -> Bool {
+        guard inputMode == nil, !running, !selectingTypingTarget else { return false }
+        inputMode = mode
+        return true
+    }
+
+    func release(_ mode: InputMode) {
+        if inputMode == mode && !running { inputMode = nil }
+    }
+
+    func selectCodexTypingTarget(onReady: @MainActor @escaping (TypingTarget) -> Void) {
+        guard reserve(.direct) else { return }
+        guard AXIsProcessTrusted() else {
+            needsAccessibility = true
+            status = "实时打字需要辅助功能权限"
+            release(.direct)
+            return
+        }
+        selectingTypingTarget = true
+        offerManualTypingTarget = false
+        status = "正在定位当前 Codex 聊天的输入框"
+        Task { @MainActor in
+            let result = await TypingTarget.currentCodexComposer()
+            selectingTypingTarget = false
+            switch result {
+            case .ready(let target):
+                onReady(target)
+                return
+            case .unavailable:
+                status = "Codex 未运行 · 请先打开目标聊天"
+            case .background:
+                status = "未能将 Codex 窗口切到前台"
+            case .noComposer:
+                status = "Codex 已在前台 · 未确认聊天输入框"
+            }
+            offerManualTypingTarget = true
+            release(.direct)
+        }
+    }
+
+    func selectTypingTarget(onReady: @MainActor @escaping (TypingTarget) -> Void) {
+        guard reserve(.direct) else { return }
+        guard AXIsProcessTrusted() else {
+            needsAccessibility = true
+            status = "实时打字需要辅助功能权限"
+            release(.direct)
+            return
+        }
+        selectingTypingTarget = true
+        status = "请在 6 秒内点一下目标输入框"
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(6))
+            selectingTypingTarget = false
+            guard let target = TypingTarget.selectedField() else {
+                status = "没有选到可输入文字的编辑框"
+                release(.direct)
+                return
+            }
+            offerManualTypingTarget = false
+            onReady(target)
+        }
+    }
+
+    func start(phrase: String, seconds: Int, options: [String], manualDictation: Bool, automaticDictation: Bool, thread: String?, typing: TypingTarget? = nil, handsFree: Bool = false) {
+        let requestedMode: InputMode? = typing != nil ? .direct : (thread != nil ? .assisted : nil)
+        guard process == nil, inputMode == requestedMode else { return }
+        defer {
+            if let requestedMode { release(requestedMode) }
+        }
+        guard phrase.range(of: #"^[\u3400-\u9fff]{2,12}$"#, options: .regularExpression) != nil else {
+            status = "请输入 2–12 个汉字作为结束词"
+            return
+        }
+
+        let root = Bundle.main.bundleURL.deletingLastPathComponent()
+        let launcher = root.appendingPathComponent("tools/start_codex_voice.sh")
+        guard FileManager.default.isExecutableFile(atPath: launcher.path) else {
+            status = "找不到测试脚本，请把 App 放在项目根目录"
+            return
+        }
+
+        let task = Process()
+        let pipe = Pipe()
+        task.executableURL = launcher
+        task.currentDirectoryURL = root
+        var mode = manualDictation ? ["--transcript-stdin"] : ["--seconds", String(thread == nil && typing == nil ? seconds : 0)]
+        if automaticDictation { mode.append("--doubao-auto") }
+        if let thread { mode += ["--send", "--thread", thread] }
+        if typing != nil { mode.append("--live-typing") }
+        if handsFree { mode.append("--hands-free") }
+        task.arguments = mode + ["--end-phrase", phrase] + options.filter { !handsFree || $0 != "--long-capture" }
+        typingTarget = typing
+        nativeSegments.removeAll()
+        lastNativeEdit = nil
+        nativeShortcutOptions = []
+        for (index, flag) in options.enumerated() where ["--delete-phrase", "--remove-last-phrase", "--clear-phrase", "--undo-phrase"].contains(flag) {
+            if options.indices.contains(index + 1) { nativeShortcutOptions += [flag, options[index + 1]] }
+        }
+        typingMode = typing != nil
+        directEndPhrase = phrase
+        draftSnapshot = nil
+        handsFreeRetryText = nil
+        savedDraft = nil
+        if manualDictation {
+            let input = Pipe()
+            task.standardInput = input
+            transcriptInput = input.fileHandleForWriting
+        } else if typing != nil {
+            let input = Pipe()
+            task.standardInput = input
+            directInput = input.fileHandleForWriting
+        } else {
+            task.standardInput = FileHandle.nullDevice
+        }
+        task.standardOutput = pipe
+        task.standardError = pipe
+        output = ""
+        needsAccessibility = false
+        formal = thread != nil
+        status = typingMode ? "正在启动实时打字" : (formal ? "正在启动正式监听" : "正在启动测试")
+        stopping = false
+        running = true
+        process = task
+
+        do {
+            try task.run()
+        } catch {
+            output = error.localizedDescription
+            status = "无法启动测试脚本"
+            try? transcriptInput?.close()
+            transcriptInput = nil
+            try? directInput?.close()
+            directInput = nil
+            process = nil
+            running = false
+            return
+        }
+
+        // Read on a single worker to preserve log order and split UTF-8 only at line boundaries.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var pending = Data()
+            while true {
+                let data = pipe.fileHandleForReading.availableData
+                if data.isEmpty { break }
+                pending.append(data)
+                if let newline = pending.lastIndex(of: 10) {
+                    let end = pending.index(after: newline)
+                    let lines = String(decoding: pending[..<end], as: UTF8.self)
+                    pending.removeSubrange(..<end)
+                    DispatchQueue.main.async { self?.append(lines) }
+                }
+            }
+            let tail = String(decoding: pending, as: UTF8.self)
+            task.waitUntilExit()
+            let succeeded = task.terminationStatus == 0
+            Task { @MainActor in
+                guard let self else { return }
+                self.append(tail)
+                if self.stopping {
+                    self.status = self.formal ? "正式监听已停止" : "测试已停止"
+                } else if succeeded {
+                    self.status = self.formal ? "正式监听已结束" : "测试结束"
+                } else if self.output.contains("豆包 Fn 工具需要 macOS 辅助功能权限") {
+                    self.needsAccessibility = true
+                    self.status = "豆包自动听写需要辅助功能权限"
+                } else if self.output.contains("BlockingIOError") {
+                    self.status = "已有 PTT 监听在运行，请先结束该监听"
+                } else {
+                    self.status = self.formal ? "正式监听失败，请查看日志" : "测试失败，请查看下方日志"
+                }
+                self.preparingDoubao = false
+                let pendingTyping = self.typingTask
+                pendingTyping?.cancel()
+                await pendingTyping?.value
+                _ = await self.endNativeInput()
+                self.handsFreeActive = false
+                self.handsFreeRetryText = nil
+                try? self.directInput?.close()
+                self.directInput = nil
+                self.typingTarget = nil
+                try? self.transcriptInput?.close()
+                self.transcriptInput = nil
+                self.process = nil
+                self.running = false
+                self.inputMode = nil
+            }
+        }
+
+
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func stop() {
+        guard !stopping, let process, process.isRunning else { return }
+        stopping = true
+        let pendingTyping = typingTask
+        pendingTyping?.cancel()
+        status = typingMode ? "正在停止实时打字" : (formal ? "正在停止正式监听" : "正在停止测试")
+        Task { @MainActor in
+            await pendingTyping?.value
+            _ = await self.endNativeInput()
+            if let transcriptInput {
+                // The manually entered transcript mode exits when its input pipe closes.
+                try? transcriptInput.close()
+                self.transcriptInput = nil
+            } else if process.isRunning {
+                process.terminate()
+            }
+        }
+    }
+
+    func submitDictation(_ text: String) -> Bool {
+        guard !stopping, process?.isRunning == true, let transcriptInput else { return false }
+        let segment = text.split(whereSeparator: \.isNewline).joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard !segment.isEmpty else { return false }
+        do {
+            try transcriptInput.write(contentsOf: Data((segment + "\n").utf8))
+            return true
+        } catch {
+            status = "无法加入听写文本"
+            return false
+        }
+    }
+
+    private func log(_ message: String) {
+        for line in message.split(whereSeparator: \.isNewline) {
+            output += "[\(logClock.string(from: Date()))] \(line)\n"
+        }
+        if output.count > 40_000 { output = String(output.suffix(40_000)) }
+    }
+
+    private func logFirstText(_ text: String) {
+        guard !loggedFirstText, !text.isEmpty else { return }
+        loggedFirstText = true
+        log("首次检测到文字上屏")
+    }
+
+    private func append(_ text: String) {
+        var visible = text
+        if typingMode {
+            visible = text.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line in
+                switch line {
+                case "PTT_DIRECT_BEGIN":
+                    loggedFirstText = false
+                    startNativeDictation()
+                case "PTT_DIRECT_RETRY_BEGIN": startNativeDictation(isRetry: true)
+                case "PTT_DIRECT_RETRY_CHECK": confirmRetryDraft()
+                case "PTT_HANDSFREE_BEGIN":
+                    loggedFirstText = false
+                    startNativeDictation(handsFree: true)
+                case "PTT_DIRECT_END": finishNativeDictation(allowEnding: true)
+                case "PTT_DIRECT_END_MORE": finishNativeDictation(allowEnding: false)
+                default: return String(line)
+                }
+                return nil
+            }.joined(separator: "\n")
+        }
+        if text.contains("PTT_DOUBAO_PREPARE\n") {
+            if !stopping {
+                preparingDoubao = true
+                doubaoFocusRequest += 1
+                status = "正在准备豆包听写"
+            }
+            visible = visible.replacingOccurrences(of: "PTT_DOUBAO_PREPARE\n", with: "")
+        }
+        if text.contains("PTT_DOUBAO_DONE\n") {
+            preparingDoubao = false
+            visible = visible.replacingOccurrences(of: "PTT_DOUBAO_DONE\n", with: "")
+        }
+        log(visible)
+        if stopping { return }
+        if text.contains("免按已待命") {
+            status = "已待命 · 等待对讲语音"
+        } else if text.contains("长段转写结束") {
+            status = "长段转写结束 · 可单独说结束词"
+        } else if text.contains("60 秒录音完成") {
+            status = "长段录音完成 · 正在转写"
+        } else if text.contains("长段录音开始") {
+            status = "正在连续录制 60 秒"
+        } else if text.contains("DRY RUN") {
+            status = transcriptInput == nil ? "已识别结束词 · 正在监听" : "已识别结束词 · 等待听写"
+        } else if text.contains("豆包正在听写") {
+            status = "豆包正在听写"
+        } else if text.contains("豆包未返回文字") || (status == "豆包正在听写" && text.contains("Transcript:")) {
+            status = "正在监听 BlackHole 2ch"
+        } else if text.contains("READY") {
+            if let typingTarget {
+                status = "实时打字 · \(typingTarget.name)"
+            } else {
+                status = transcriptInput == nil ? "正在监听 BlackHole 2ch" : "等待豆包听写"
+            }
+        }
+    }
+
+    private func replyToCapture(_ ok: Bool, unchanged: Bool = false) {
+        let response = ok ? "OK" : (unchanged ? "NO_TEXT" : "SKIP")
+        try? directInput?.write(contentsOf: Data((response + "\n").utf8))
+    }
+
+    private func endNativeInput() async -> Bool {
+        draftWatch?.cancel()
+        draftWatch = nil
+        if handsFreeActive {
+            handsFreeActive = false
+            let ended = await typingTarget?.pressHandsFreeShortcut() == true
+            if ended {
+                log("已按左 Option + 右 Shift 结束免按听写")
+            } else {
+                handsFreeActive = true
+            }
+            return ended
+        }
+        if fnHeld {
+            fnHeld = false
+            return typingTarget?.fn(false) == true
+        }
+        return true
+    }
+
+    private func startNativeDictation(handsFree: Bool = false, isRetry: Bool = false) {
+        guard let target = typingTarget, !stopping, !handsFreeActive else { replyToCapture(false); return }
+        typingTask = Task { @MainActor in
+            guard await target.activate(), !Task.isCancelled, !self.stopping,
+                  let text = target.text, let selection = target.selection,
+                  selection.length == 0, selection.location >= 0,
+                  selection.location <= (text as NSString).length else {
+                self.status = "请重新选中目标输入框并放置光标"
+                self.replyToCapture(false)
+                return
+            }
+            if isRetry {
+                let earlierText = self.handsFreeRetryText
+                self.handsFreeRetryText = nil
+                guard earlierText == text else {
+                    self.status = "豆包已落字 · 不再补听"
+                    self.log(self.status)
+                    self.replyToCapture(false)
+                    return
+                }
+            }
+            let value = text as NSString
+            if selection.location == 0, text == target.placeholder {
+                self.draftSnapshot = DraftSnapshot(prefix: "", suffix: "")
+            } else {
+                self.draftSnapshot = DraftSnapshot(prefix: value.substring(to: selection.location),
+                                                   suffix: value.substring(from: selection.location))
+            }
+            let started = handsFree ? await target.pressHandsFreeShortcut() : target.fn(true)
+            self.handsFreeActive = handsFree && started
+            self.fnHeld = !handsFree && started
+            self.status = started ? (handsFree ? "豆包免按听写 · 请开始说话" : "豆包正在目标输入框听写")
+                                  : "无法触发豆包听写"
+            self.replyToCapture(started)
+            if started { self.watchForDraftChanges(in: target) }
+        }
+    }
+
+    private func watchForDraftChanges(in target: TypingTarget) {
+        draftWatch?.cancel()
+        guard let before = draftSnapshot else { return }
+        draftWatch = Task { @MainActor in
+            while (self.handsFreeActive || self.fnHeld) && !self.stopping && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, !self.stopping else { return }
+                guard target.isFocused, let text = target.text,
+                      let range = before.addedRange(in: text, caret: target.selection) else { continue }
+                let added = (text as NSString).substring(with: range)
+                self.logFirstText(added)
+                guard self.handsFreeActive,
+                      self.withoutTrailingPunctuation(added).hasSuffix(self.directEndPhrase) else { continue }
+                do {
+                    try self.directInput?.write(contentsOf: Data("END\n".utf8))
+                    self.status = "已识别结束词 · 正在退出免按听写"
+                } catch {
+                    self.status = "无法立即结束免按 · 将按静音设定退出"
+                }
+                return
+            }
+        }
+    }
+
+    private func confirmRetryDraft() {
+        guard !stopping, let target = typingTarget, target.isFocused, let before = draftSnapshot,
+              target.text == before.prefix + before.suffix else {
+            status = "补听前草稿已变化 · 跳过回放"
+            log(status)
+            replyToCapture(false)
+            return
+        }
+        replyToCapture(true)
+    }
+
+    private func finishNativeDictation(allowEnding: Bool) {
+        let wasHandsFree = handsFreeActive
+        typingTask = Task { @MainActor in
+            var textReceived = false
+            var unchanged = false
+            defer { self.replyToCapture(textReceived, unchanged: unchanged) }
+            guard !self.stopping, await self.endNativeInput() else {
+                if !self.stopping {
+                    self.status = "输入框已失焦 · 无法结束豆包免按听写"
+                }
+                return
+            }
+            guard let target = self.typingTarget, let before = self.draftSnapshot, !self.stopping else { return }
+            self.draftSnapshot = nil
+            var previous = ""
+            var stableSamples = 0
+            var sawText = false
+            var sawChange = false
+            let started = ProcessInfo.processInfo.systemUptime
+            var readableUnchangedSince = started
+            for _ in 0..<60 {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, !self.stopping, target.isFocused else {
+                    self.status = "输入框已变化 · 未按回车"
+                    return
+                }
+                guard let text = target.text else {
+                    readableUnchangedSince = ProcessInfo.processInfo.systemUptime
+                    continue
+                }
+                sawText = true
+                if text != before.prefix + before.suffix { sawChange = true }
+                if wasHandsFree, !sawChange,
+                   ProcessInfo.processInfo.systemUptime - readableUnchangedSince >= 3 {
+                    self.handsFreeRetryText = text
+                    unchanged = true
+                    self.status = "听写退出后 3 秒没出字 · 准备补听"
+                    self.log(self.status)
+                    return
+                }
+                guard let range = before.addedRange(in: text, caret: target.selection) else { continue }
+                let added = (text as NSString).substring(with: range)
+                self.logFirstText(added)
+                if added.isEmpty || added != previous {
+                    previous = added
+                    stableSamples = 0
+                    continue
+                }
+                stableSamples += 1
+                if stableSamples < 6 { continue }
+                self.log("豆包已写入：\(added)")
+                textReceived = true
+                if allowEnding {
+                    let edited = await self.handleNativeShortcut(added, range: range, original: text, target: target)
+                    if !edited {
+                        if self.withoutTrailingPunctuation(added).hasSuffix(self.directEndPhrase) {
+                            await self.handleNativeEnding(added, at: range.location, original: text, target: target)
+                        } else {
+                            self.rememberNativeSegment(added, at: range)
+                            self.status = "豆包已写入草稿 · 等待结束词"
+                        }
+                    }
+                    self.log(self.status)
+                } else {
+                    self.rememberNativeSegment(added, at: range)
+                    self.status = "已写入草稿 · 继续转写长段"
+                }
+                return
+            }
+            if !sawText {
+                self.status = "无法从输入框回读草稿 · 未按回车"
+            } else if sawChange {
+                self.status = "无法确认新写入的范围 · 未按回车"
+            } else {
+                if wasHandsFree, target.isFocused, target.text == before.prefix + before.suffix {
+                    self.handsFreeRetryText = target.text
+                    unchanged = true
+                }
+                self.status = "等待超时 · 没读到草稿变化"
+            }
+            self.log(self.status)
+        }
+    }
+
+    private func rememberNativeSegment(_ text: String, at range: NSRange) {
+        lastNativeEdit = nil
+        nativeSegments.removeAll { NSMaxRange($0.range) > range.location }
+        nativeSegments.append(NativeSegment(range: range, text: text))
+    }
+
+    private func handleNativeShortcut(_ text: String, range: NSRange, original: String,
+                                      target: TypingTarget) async -> Bool {
+        guard !nativeShortcutOptions.isEmpty else { return false }
+        let root = Bundle.main.bundleURL.deletingLastPathComponent()
+        let options = nativeShortcutOptions
+        guard let action = await Task.detached(priority: .userInitiated, operation: {
+            NativeVoiceShortcut.classify(text, options: options, root: root)
+        }).value else { return false }
+        guard !stopping, !Task.isCancelled, target.isFocused, target.text == original else { return true }
+
+        let value = original as NSString
+        let body = value.substring(to: range.location)
+        let deletionStart: Int
+        let message: String
+        switch action.kind {
+        case .undo:
+            deletionStart = range.location
+            message = "没有可撤销的语音编辑"
+        case .clear:
+            deletionStart = 0
+            message = "已清空草稿"
+        case .delete:
+            let count = min(action.count, body.count)
+            deletionStart = body.dropLast(count).utf16.count
+            message = count == 0 ? "草稿为空" : "已删除 \(count) 个字"
+        case .removeLast:
+            if let last = nativeSegments.last, NSMaxRange(last.range) == range.location,
+               value.substring(with: last.range) == last.text {
+                deletionStart = last.range.location
+                message = "已删除上一段"
+            } else {
+                deletionStart = range.location
+                message = "没有可确认的上一段"
+            }
+        }
+
+        let end = NSMaxRange(range)
+        let removal = NSRange(location: deletionStart, length: end - deletionStart)
+        guard let caret = target.selection, caret.length == 0, caret.location == end,
+              value.substring(from: end).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            status = "检测到快捷指令，但光标不在草稿末尾"
+            return true
+        }
+        let draftBeforeEdit = value.replacingCharacters(in: range, with: "")
+        let draftAfterEdit = action.kind == .clear ? "" : value.replacingCharacters(in: removal, with: "")
+        savedDraft = draftBeforeEdit
+        guard await removeNativeText(removal, from: original, target: target, clear: action.kind == .clear),
+              !stopping, !Task.isCancelled, target.isFocused, target.text == draftAfterEdit else {
+            lastNativeEdit = nil
+            status = "快捷指令未完成 · 草稿已备份"
+            return true
+        }
+        savedDraft = nil
+        status = message
+        if action.kind == .undo {
+            let edit = lastNativeEdit
+            lastNativeEdit = nil
+            if let edit, edit.after == draftBeforeEdit {
+                savedDraft = edit.before
+                if await target.restoreDraft(edit.before, replacing: draftAfterEdit) {
+                    nativeSegments = edit.segments
+                    savedDraft = nil
+                    status = "已撤销上一次语音编辑"
+                } else {
+                    status = "未能恢复原草稿 · 草稿已备份"
+                }
+            } else if edit != nil {
+                status = "草稿已变化 · 未撤销"
+            }
+        } else {
+            if draftBeforeEdit != draftAfterEdit {
+                lastNativeEdit = NativeEdit(before: draftBeforeEdit, after: draftAfterEdit, segments: nativeSegments)
+            }
+            nativeSegments.removeAll { NSMaxRange($0.range) > deletionStart }
+        }
+        return true
+    }
+
+    private func removeNativeText(_ range: NSRange, from original: String, target: TypingTarget,
+                                  clear: Bool) async -> Bool {
+        if clear || range.length > 30 {
+            let selectAll = clear && range.location == 0
+            let selected = selectAll ? target.press(CGKeyCode(kVK_ANSI_A), flags: .maskCommand) : target.select(range)
+            if selected {
+                for _ in 0..<10 {
+                    guard !Task.isCancelled, !stopping, target.isFocused, target.text == original else { return false }
+                    if let selection = target.selection, selection.location == range.location,
+                       selection.length == range.length || (selectAll && selection.length == original.utf16.count) {
+                        let expected = selectAll ? "" : (original as NSString).replacingCharacters(in: range, with: "")
+                        guard target.press(CGKeyCode(kVK_Delete)) else { return false }
+                        return await waitForEditorText(expected, target: target)
+                    }
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+            }
+        }
+        return await removeEnding(range, from: original, target: target)
+    }
+
+    private func withoutTrailingPunctuation(_ text: String) -> Substring {
+        var spoken = text[...]
+        while let last = spoken.last, last.isWhitespace || last.isPunctuation { spoken.removeLast() }
+        return spoken
+    }
+
+    private func handleNativeEnding(_ added: String, at offset: Int, original: String,
+                                    target: TypingTarget) async {
+        let spoken = withoutTrailingPunctuation(added)
+        guard spoken.hasSuffix(directEndPhrase) else {
+            status = "豆包已写入草稿 · 等待结束词"
+            return
+        }
+        let content = spoken.dropLast(directEndPhrase.count)
+        let range = NSRange(location: offset + content.utf16.count,
+                            length: added.utf16.count - content.utf16.count)
+        let expected = (original as NSString).replacingCharacters(in: range, with: "")
+        let bodyExists = !expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        savedDraft = bodyExists ? expected : nil
+        guard await removeEnding(range, from: original, target: target) else {
+            guard !Task.isCancelled, !stopping else { return }
+            if bodyExists, target.isFocused,
+               target.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true,
+               await target.restoreEmptyDraft(expected) {
+                status = "已恢复正文 · 未发送"
+            } else {
+                status = "结束词未清除 · 未按回车"
+            }
+            log(status)
+            return
+        }
+        guard !Task.isCancelled, !stopping, target.isFocused, target.text == expected else { return }
+        if bodyExists {
+            let pressed = target.press(36)
+            status = pressed ? "已清除结束词并按回车" : "未能按回车"
+            if pressed {
+                savedDraft = nil
+                nativeSegments.removeAll()
+                lastNativeEdit = nil
+            }
+        } else {
+            status = "没有草稿 · 未按回车"
+        }
+    }
+
+    private func removeEnding(_ range: NSRange, from original: String, target: TypingTarget) async -> Bool {
+        guard !Task.isCancelled, !stopping, target.isFocused, target.text == original,
+              let caret = target.selection else { return false }
+        let expected = (original as NSString).replacingCharacters(in: range, with: "")
+
+        if caret.length == 0 && caret.location == NSMaxRange(range) {
+            // Web editors can expose a readable caret while rejecting AX selection writes.
+            // Backspace only the verified suffix and check the editor after every key.
+            let ending = (original as NSString).substring(with: range)
+            var current = original
+            var location = caret.location
+            for character in ending.reversed() {
+                guard target.isFocused, target.text == current, let caret = target.selection,
+                      caret.length == 0, caret.location == location, !stopping, !Task.isCancelled else {
+                    return false
+                }
+                let length = character.utf16.count
+                location -= length
+                let deletion = NSRange(location: location, length: length)
+                current = (current as NSString).replacingCharacters(in: deletion, with: "")
+                guard target.press(51), await waitForEditorText(current, target: target) else { return false }
+            }
+            return current == expected
+        }
+
+        // A failed selection write can leave the entire editor selected. Never delete in that state.
+        return false
+    }
+
+    private func waitForEditorText(_ expected: String, target: TypingTarget) async -> Bool {
+        for _ in 0..<12 {
+            guard !Task.isCancelled, !stopping, target.isFocused else { return false }
+            if target.text == expected { return true }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return false
+    }
+
+}
+
+struct AudioRoute {
+    var output = "无法读取"
+    var input = "无法读取"
+    var alerts = "无法读取"
+    var blackHoleInstalled = false
+
+    static func read() -> Self {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var route = Self()
+        route.output = defaultDeviceName(kAudioHardwarePropertyDefaultOutputDevice)
+        route.input = defaultDeviceName(kAudioHardwarePropertyDefaultInputDevice)
+        route.alerts = defaultDeviceName(kAudioHardwarePropertyDefaultSystemOutputDevice)
+        var address = property(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        if AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 {
+            var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.stride)
+            let status = devices.withUnsafeMutableBytes { buffer in
+                AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
+            }
+            route.blackHoleInstalled = status == noErr && devices.contains { name(of: $0) == "BlackHole 2ch" }
+        }
+        return route
+    }
+
+    func ready(requiresInput: Bool) -> Bool {
+        blackHoleInstalled && output == "BlackHole 2ch" && alerts == "BlackHole 2ch"
+            && (!requiresInput || input == "BlackHole 2ch")
+    }
+
+    private static func defaultDeviceName(_ selector: AudioObjectPropertySelector) -> String {
+        var address = property(selector)
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let result = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
+                                                &address, 0, nil, &size, &device)
+        guard result == noErr else { return "无法读取" }
+        return name(of: device) ?? "无法读取"
+    }
+
+    private static func name(of device: AudioDeviceID) -> String? {
+        var address = property(kAudioObjectPropertyName)
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: name))
+        let result = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name)
+        guard result == noErr else { return nil }
+        return name?.takeRetainedValue() as String?
+    }
+
+    private static func property(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+}
+
+struct GroupChannel: Decodable {
+    var name: String?
+    var detail: String?
+
+    static func read(from root: URL) -> Self {
+        let task = Process()
+        task.executableURL = root.appendingPathComponent(".ptt-runtime/venv/bin/python")
+        task.arguments = [root.appendingPathComponent("tools/ptt_group_channel.py").path]
+        let output = Pipe()
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            if task.terminationStatus == 0 {
+                return try JSONDecoder().decode(Self.self, from: data)
+            }
+        } catch {}
+        return Self(detail: "无法读取模拟器通道")
+    }
+}
+
+struct SettingsView: View {
+    enum Page: String, CaseIterable {
+        case connection = "连接与音频"
+        case parameters = "转写参数"
+        case shortcuts = "语音快捷指令"
+        case log = "测试日志"
+
+        var icon: String {
+            switch self {
+            case .connection: return "link"
+            case .parameters: return "slider.horizontal.3"
+            case .shortcuts: return "bolt"
+            case .log: return "text.alignleft"
+            }
+        }
+    }
+
+    enum Engine: String {
+        case local = "本地 Faster Whisper"
+        case doubaoAuto = "豆包输入法"
+        case doubao = "豆包手动听写"
+    }
+
+    @AppStorage("pttRecognitionEngine") private var engine = Engine.local
+    @State private var dictation = ""
+    @State private var showFormalSetup = false
+    @State private var lastRunWasFormal = false
+    @AppStorage("pttTargetChat") private var targetChat = "01a2597b-fc23-7cf1-8f79-669afbde7675"
+    @FocusState private var dictationFocused: Bool
+    @ObservedObject var session: TestSession
+    @AppStorage("endPhrase") private var phrase = "完毕"
+    @AppStorage("testSeconds") private var seconds = 60
+    @AppStorage("speechThreshold") private var threshold = 0.003
+    @AppStorage("speechSilenceMS") private var silenceMS = 840
+    @AppStorage("doubaoSilenceMS") private var doubaoSilenceMS = 1800
+    @AppStorage("doubaoLongCapture") private var doubaoLongCapture = false
+    @AppStorage("doubaoHandsFree") private var doubaoHandsFree = false
+    @AppStorage("doubaoHandsFreeIdleSeconds") private var doubaoHandsFreeIdleSeconds = 3
+    @AppStorage("minimumVoiceMS") private var minimumVoiceMS = 160
+    @AppStorage("mergeSeconds") private var mergeSeconds = 45
+    @AppStorage("beamSize") private var beamSize = 5
+    @AppStorage("voiceShortcutsEnabled") private var shortcutsEnabled = true
+    @AppStorage("deletePhrase") private var deletePhrase = "删除{数字}个字"
+    @AppStorage("removeLastPhrase") private var removeLastPhrase = "删除上一段"
+    @AppStorage("clearPhrase") private var clearPhrase = "清空草稿"
+    @AppStorage("undoPhrase") private var undoPhrase = "撤销上一次"
+    @State private var page = Page.connection
+    @State private var route = AudioRoute.read()
+    @State private var blueStacksRunning = Self.isBlueStacksRunning
+    @State private var groupChannel = GroupChannel()
+    @State private var checkingChannel = false
+
+    private static var isBlueStacksRunning: Bool {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.now.gg.BlueStacks")
+            .contains { !$0.isTerminated }
+    }
+
+    private func refreshConnection() {
+        blueStacksRunning = Self.isBlueStacksRunning
+        route = AudioRoute.read()
+    }
+
+    private func refreshChannel() async {
+        guard !checkingChannel else { return }
+        guard Self.isBlueStacksRunning else {
+            groupChannel = GroupChannel(detail: "BlueStacks 尚未运行")
+            return
+        }
+        checkingChannel = true
+        defer { checkingChannel = false }
+        let root = Bundle.main.bundleURL.deletingLastPathComponent()
+        let result = await Task.detached(priority: .utility) { GroupChannel.read(from: root) }.value
+        guard !Task.isCancelled else { return }
+        groupChannel = Self.isBlueStacksRunning ? result : GroupChannel(detail: "BlueStacks 尚未运行")
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("PTT 对讲机", systemImage: "waveform")
+                    .font(.headline)
+                    .padding(.bottom, 18)
+                ForEach(Page.allCases, id: \.self) { item in
+                    Button {
+                        page = item
+                        if item == .connection { refreshConnection() }
+                    } label: {
+                        Label(item == .log ? logTitle : item.rawValue, systemImage: item.icon)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .foregroundStyle(page == item ? Color.accentColor : .primary)
+                            .background(page == item ? Color.accentColor.opacity(0.13) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+                Label("本地测试", systemImage: "desktopcomputer")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .frame(width: 168)
+            .background(.regularMaterial)
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(page == .log ? logTitle : page.rawValue).font(.title2.bold())
+                    Spacer()
+                    Label(session.status, systemImage: session.running ? "waveform" : "circle")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("testStatus")
+                }
+                .padding(22)
+                Divider()
+                if page == .log {
+                    VStack(spacing: 0) {
+                        if session.needsAccessibility {
+                            HStack {
+                                Text("首次使用请授权「PTT 对讲机测试」。如果更新后开关仍开启却无法使用，请重新添加新版 App。")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("打开辅助功能设置") { session.openAccessibilitySettings() }
+                            }
+                            .padding(.horizontal, 22)
+                            .padding(.top, 16)
+                        }
+                        if session.offerManualTypingTarget && !session.running {
+                            HStack {
+                                Text("未能自动定位当前聊天的输入框。").foregroundStyle(.secondary)
+                                Spacer()
+                                Button("手动选择输入框") {
+                                    session.selectTypingTarget { target in startSession(typing: target) }
+                                }
+                                .disabled(session.inputMode != nil || engine != .doubaoAuto)
+                            }
+                            .padding(.horizontal, 22)
+                            .padding(.top, 12)
+                        }
+                        if session.savedDraft != nil {
+                            HStack {
+                                Text("草稿已备份").foregroundStyle(.secondary)
+                                Spacer()
+                                Button("复制草稿") { session.copySavedDraft() }
+                            }
+                            .padding(.horizontal, 22)
+                            .padding(.top, 12)
+                        }
+                        if !lastRunWasFormal && !session.typingMode && !session.offerManualTypingTarget
+                            && !session.selectingTypingTarget { testInstructions }
+                        if engine == .doubao { doubaoEditor }
+                        if session.preparingDoubao {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("豆包听写框 · 自动填入").font(.caption).foregroundStyle(.secondary)
+                                AutomaticDictationField()
+                                    .id(session.doubaoFocusRequest)
+                                    .frame(height: 38)
+                            }
+                            .padding(.horizontal, 22)
+                            .padding(.top, 12)
+                        }
+                        logs
+                    }
+                } else {
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            switch page {
+                            case .connection: connection
+                            case .parameters: parameters
+                            case .shortcuts: shortcuts
+                            case .log: EmptyView()
+                            }
+                        }
+                        .padding(22)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                }
+                Divider()
+                HStack(spacing: 8) {
+                    Text(session.inputMode.map { "已选\($0.label) · 切换前先停止" }
+                         ?? (session.running ? "测试进行中" : "输入方式二选一"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if session.running {
+                        Button("停止监听") { session.stop() }
+                            .buttonStyle(.bordered)
+                            .disabled(session.stopping)
+                    } else {
+                        Button("开始测试") { startSession() }
+                            .buttonStyle(.bordered)
+                            .disabled(session.inputMode != nil)
+                    }
+                    Divider().frame(height: 18).padding(.horizontal, 4)
+                    Button("启动") {
+                        page = .log
+                        session.selectCodexTypingTarget { target in startSession(typing: target) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(session.running || session.inputMode != nil || engine != .doubaoAuto)
+                    .help("使用豆包自动听写，定位当前 Codex 聊天的输入框")
+                    Button("软件辅助输入") {
+                        if session.reserve(.assisted) { showFormalSetup = true }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(session.running || session.inputMode != nil)
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 12)
+            }
+        }
+        .frame(minWidth: 720, minHeight: 470)
+        .task(id: page) { if page == .connection { await refreshChannel() } }
+        .sheet(isPresented: $showFormalSetup, onDismiss: { session.release(.assisted) }) {
+            formalSetup
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+            let wasRunning = blueStacksRunning
+            blueStacksRunning = Self.isBlueStacksRunning
+            if !wasRunning && blueStacksRunning && page == .connection {
+                Task { await refreshChannel() }
+            }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            blueStacksRunning = Self.isBlueStacksRunning
+            if !blueStacksRunning { groupChannel = GroupChannel(detail: "BlueStacks 尚未运行") }
+        }
+        .onChange(of: session.doubaoFocusRequest) { _ in page = .log }
+    }
+
+    private var logTitle: String {
+        session.typingMode ? "实时打字日志" : (lastRunWasFormal ? "正式监听日志" : "测试日志")
+    }
+
+    private var formalSetup: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("软件辅助输入", systemImage: "paperplane").font(.title2.bold())
+            if engine == .doubao {
+                Text("请先选择本地识别或豆包自动听写。手动听写用于测试。")
+                Button("打开转写参数") {
+                    showFormalSetup = false
+                    page = .parameters
+                }
+            } else {
+                Text("识别到结束词后，App 会把草稿发送到下面的 Codex 聊天。")
+                LabeledContent("识别引擎", value: engine == .doubaoAuto ? "豆包输入法（自动）" : engine.rawValue)
+                LabeledContent("结束词", value: phrase)
+                LabeledContent("目标聊天 ID") {
+                    TextField("Codex 聊天 UUID", text: $targetChat)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+                if formalTarget == nil {
+                    Text("请输入有效的 Codex 聊天 UUID。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Spacer()
+                    Button("取消") { showFormalSetup = false }.keyboardShortcut(.cancelAction)
+                    Button("确认并启动") {
+                        guard let thread = formalTarget else { return }
+                        showFormalSetup = false
+                        startSession(thread: thread)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(formalTarget == nil)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 480)
+    }
+
+    private var formalTarget: String? {
+        UUID(uuidString: targetChat.trimmingCharacters(in: .whitespacesAndNewlines))?
+            .uuidString.lowercased()
+    }
+
+    private func startSession(thread: String? = nil, typing: TypingTarget? = nil) {
+        page = .log
+        lastRunWasFormal = thread != nil
+        session.start(phrase: phrase, seconds: seconds, options: testOptions,
+                      manualDictation: engine == .doubao, automaticDictation: engine == .doubaoAuto,
+                      thread: thread, typing: typing, handsFree: typing != nil && doubaoHandsFree)
+        if engine == .doubao { dictationFocused = true }
+    }
+
+    private var connection: some View {
+        let requiresInput = engine != .local
+        let ready = route.ready(requiresInput: requiresInput)
+        return VStack(spacing: 14) {
+            card("连接状态", icon: "link") {
+                LabeledContent("BlueStacks Air") {
+                    Label(blueStacksRunning ? "正在运行" : "未运行",
+                          systemImage: blueStacksRunning ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(blueStacksRunning ? Color.green : .secondary)
+                }
+                Divider()
+                HStack {
+                    LabeledContent("当前通道", value: checkingChannel ? "读取中…" : (groupChannel.name ?? "未确认"))
+                        .help("显示模拟器当前打开的群聊，音频仍从 BlackHole 采集")
+                    Button("刷新通道") { Task { await refreshChannel() } }
+                        .disabled(!blueStacksRunning || checkingChannel)
+                }
+                if !checkingChannel, groupChannel.name == nil, let detail = groupChannel.detail {
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
+                LabeledContent("默认音频输入", value: route.input)
+                LabeledContent("媒体输出", value: route.output)
+                LabeledContent("系统提示音输出", value: route.alerts)
+                Divider()
+                LabeledContent("BlackHole 2ch", value: route.blackHoleInstalled ? "已检测到" : "未检测到")
+                let expected = requiresInput ? "输入、媒体和提示音需使用 BlackHole 2ch" : "媒体和提示音需使用 BlackHole 2ch"
+                Label(ready ? "音频路由正常" : expected,
+                      systemImage: ready ? "checkmark.circle" : "exclamationmark.circle")
+                    .foregroundStyle(ready ? Color.green : .secondary)
+                HStack {
+                    Button("检查音频") { refreshConnection() }
+                    Button("打开声音设置") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                }
+            }
+            card("对讲机测试", icon: "waveform") {
+                Text("在 BlueStacks 打开小米对讲机群并确认语音可自动播放。开始测试后按住对讲键说话，再单独说结束词。")
+                    .foregroundStyle(.secondary)
+                LabeledContent("结束词", value: phrase)
+                if engine != .doubao {
+                    LabeledContent("测试时长", value: "\(seconds) 秒")
+                }
+                Button("调整参数") { page = .parameters }
+            }
+        }
+    }
+
+    private var testOptions: [String] {
+        var tuning = [
+            "--threshold", String(threshold),
+            "--silence-ms", String(engine == .doubaoAuto ? doubaoSilenceMS : silenceMS),
+            "--minimum-voice-ms", String(minimumVoiceMS),
+            "--merge-seconds", String(mergeSeconds),
+            "--beam-size", String(beamSize)
+        ]
+        if engine == .doubaoAuto && doubaoLongCapture { tuning.append("--long-capture") }
+        if doubaoHandsFree { tuning += ["--hands-free-idle-seconds", String(doubaoHandsFreeIdleSeconds)] }
+        guard shortcutsEnabled else { return tuning }
+        return tuning + ["--delete-phrase", deletePhrase,
+                         "--remove-last-phrase", removeLastPhrase, "--clear-phrase", clearPhrase,
+                         "--undo-phrase", undoPhrase]
+    }
+
+    private var parameters: some View {
+        VStack(spacing: 14) {
+            card("语音识别", icon: "mic") {
+                Picker("识别引擎", selection: $engine) {
+                    Text(Engine.local.rawValue).tag(Engine.local)
+                    Text("豆包输入法（自动）").tag(Engine.doubaoAuto)
+                    Text(Engine.doubao.rawValue).tag(Engine.doubao)
+                }
+                if engine == .local {
+                    LabeledContent("识别模型", value: "Faster Whisper small")
+                    LabeledContent("转写语言", value: "普通话 · 简体中文")
+                } else if engine == .doubaoAuto {
+                    Text("App 在停顿后自动触发豆包听写，结果留在 App 内。默认等 1.8 秒停顿，每段最多 12 秒。等日志出字再说下一段，音频可能由豆包在线处理。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("使用已安装的豆包输入法手动听写。听写音频可能由豆包在线处理。")
+                        .foregroundStyle(.secondary)
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 12) {
+                    LabeledContent("结束词") {
+                        TextField("结束词", text: $phrase)
+                            .labelsHidden()
+                            .frame(width: 145)
+                    }
+                    Text("输入 2–12 个汉字。单独说出结束词可验证指令分段。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if engine != .doubao {
+                        LabeledContent("测试时长") {
+                            Stepper("\(seconds) 秒", value: $seconds, in: 15...300, step: 5).fixedSize()
+                        }
+                    }
+                }
+                .disabled(session.running)
+            }
+            if engine != .doubao {
+                card("收音与分段", icon: "waveform.path") {
+                    if engine == .doubaoAuto {
+                        Toggle("豆包免按实时上屏", isOn: $doubaoHandsFree)
+                        if doubaoHandsFree {
+                            LabeledContent("免按快捷键", value: TypingTarget.handsFreeShortcutLabel)
+                            LabeledContent("静音退出延时") {
+                                Stepper("\(doubaoHandsFreeIdleSeconds) 秒", value: $doubaoHandsFreeIdleSeconds,
+                                        in: 1...15).fixedSize()
+                            }
+                            Text("请在豆包设置相同快捷键。识别到「\(phrase)」立即退出听写。没有结束词时，静音到时退出并保留草稿。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Divider()
+                        Toggle("60 秒长段录音", isOn: $doubaoLongCapture)
+                        Text("从第一声起连续收满 60 秒，中途不回放。录完后依次转写，录音内可以停顿。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Divider()
+                    }
+                    LabeledContent("收音阈值") {
+                        Stepper(threshold.formatted(.number.precision(.fractionLength(4))),
+                                value: $threshold, in: 0.0005...0.020, step: 0.0005).fixedSize()
+                    }
+                    Text("阈值越低，越容易收进轻声和背景声。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Divider()
+                    LabeledContent("停顿分段时间") {
+                        if engine == .doubaoAuto {
+                            Stepper("\(doubaoSilenceMS) 毫秒", value: $doubaoSilenceMS,
+                                    in: 1200...4000, step: 100).fixedSize().disabled(doubaoLongCapture)
+                        } else {
+                            Stepper("\(silenceMS) 毫秒", value: $silenceMS,
+                                    in: 200...2500, step: 20).fixedSize()
+                        }
+                    }
+                    LabeledContent("最少有效语音") {
+                        Stepper("\(minimumVoiceMS) 毫秒", value: $minimumVoiceMS, in: 60...500, step: 20).fixedSize()
+                    }
+                    if engine == .local {
+                        LabeledContent("转写搜索宽度") {
+                            Stepper("\(beamSize)", value: $beamSize, in: 1...10).fixedSize()
+                        }
+                    }
+                    Button("恢复调校默认值") {
+                        threshold = 0.003
+                        silenceMS = 840
+                        doubaoSilenceMS = 1800
+                        doubaoLongCapture = false
+                        doubaoHandsFree = false
+                        doubaoHandsFreeIdleSeconds = 3
+                        minimumVoiceMS = 160
+                        mergeSeconds = 45
+                        beamSize = 5
+                    }
+                }
+            }
+            card("指令拼接", icon: "text.alignleft") {
+                LabeledContent("拼接间隔") {
+                    Stepper("\(mergeSeconds) 秒", value: $mergeSeconds, in: 5...180, step: 5).fixedSize()
+                }
+            }
+        }
+        .disabled(session.running)
+    }
+
+    private var shortcuts: some View {
+        card("编辑待发送文字", icon: "bolt") {
+            Toggle("启用语音快捷指令", isOn: $shortcutsEnabled)
+            Text("口令适用于实时打字和软件辅助输入。请把每条口令单独说一遍，编辑结果会显示在日志中。")
+                .foregroundStyle(.secondary)
+            Divider()
+            VStack(alignment: .leading, spacing: 12) {
+                shortcutField("从末尾删除指定字数", text: $deletePhrase)
+                Text("用 {数字} 表示 1–999，例如「删除5个字」或「删除十个字」。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                shortcutField("删除上一段语音", text: $removeLastPhrase)
+                shortcutField("清空待发送文字", text: $clearPhrase)
+                shortcutField("撤销上一次语音编辑", text: $undoPhrase)
+                Text("留空可停用单项。标点和空格也计入删除字数。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .disabled(!shortcutsEnabled)
+        }
+        .disabled(session.running)
+    }
+
+    private func shortcutField(_ title: String, text: Binding<String>) -> some View {
+        LabeledContent(title) {
+            TextField(title, text: text).labelsHidden().frame(width: 185)
+        }
+    }
+
+
+    private var testInstructions: some View {
+        let sample = deleteExample == nil ? "改标题" : "改标题一二三四五"
+        return card("怎么测试", icon: "questionmark.circle") {
+            if engine == .doubao {
+                Text("1. 点「开始测试」，用豆包听写「\(sample)」，然后点「加入这一段」。")
+            } else {
+                Text("1. 点「开始测试」。看到「正在监听」后，按对讲键说「\(sample)」，松开并等日志出字。")
+            }
+            if let example = deleteExample {
+                let prefix = engine == .doubao ? "单独听写" : "再按一次对讲键，单独说"
+                Text("2. \(prefix)「\(example)」\(engine == .doubao ? "并加入这一段" : "")，检查日志里的「待发送文字」是否少了末尾 5 个字符。标点也计数。")
+            }
+            let step = deleteExample == nil ? 2 : 3
+            let ending = phrase.isEmpty ? "完毕" : phrase
+            if engine == .doubao {
+                Text("\(step). 单独听写「\(ending)」，点「加入这一段」。看到 DRY RUN 后，核对日志中的最终草稿。")
+            } else {
+                Text("\(step). 等上一段出字后，再按一次对讲键单独说「\(ending)」。看到 DRY RUN 后，核对日志中的最终草稿。")
+            }
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 22)
+        .padding(.top, 16)
+    }
+
+    private var deleteExample: String? {
+        let parts = deletePhrase.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "{数字}")
+        guard shortcutsEnabled, parts.count == 2, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+        return parts.joined(separator: "五")
+    }
+
+    private var doubaoEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("豆包听写").font(.headline)
+            Text("在菜单栏切换到豆包输入法，把光标放在下方，用豆包的语音快捷键开始听写。要识别对讲机语音，请先将系统输入和输出都设为 BlackHole 2ch。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            TextField("听写结果", text: $dictation)
+                .focused($dictationFocused)
+                .disabled(!session.running)
+            Button("加入这一段") {
+                if session.submitDictation(dictation) {
+                    dictation = ""
+                    dictationFocused = true
+                }
+            }
+            .disabled(!session.running || dictation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 16)
+    }
+
+    private var logs: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                Text(session.output.isEmpty ? "测试开始后，这里会显示转写和结束词识别结果。" : session.output)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Color.clear.frame(height: 1).id("latest")
+            }
+            .padding(16)
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+            .padding(22)
+            .onChange(of: session.output) { _ in scroll.scrollTo("latest", anchor: .bottom) }
+        }
+    }
+
+    private func card<Content: View>(_ title: String, icon: String,
+                                    @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(title, systemImage: icon).font(.headline)
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
+    }
+}
+
+final class AutomaticDictationScrollView: NSScrollView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window, let editor = documentView as? NSTextView else { return }
+        DispatchQueue.main.async { [weak self, weak window, weak editor] in
+            guard let self, let window, let editor, self.window === window else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(editor)
+        }
+    }
+}
+
+struct AutomaticDictationField: NSViewRepresentable {
+    func makeNSView(context: Context) -> AutomaticDictationScrollView {
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 36))
+        editor.isRichText = false
+        editor.font = .systemFont(ofSize: NSFont.systemFontSize)
+        editor.setAccessibilityIdentifier("pttDoubaoInput")
+        editor.setAccessibilityLabel("豆包自动听写框")
+        editor.autoresizingMask = [.width]
+        let scroll = AutomaticDictationScrollView()
+        scroll.borderType = .bezelBorder
+        scroll.documentView = editor
+        return scroll
+    }
+
+    func updateNSView(_ nsView: AutomaticDictationScrollView, context: Context) {}
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let session = TestSession()
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard session.running else { return .terminateNow }
+        session.stop()
+        Task { @MainActor in
+            while session.running {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
+@main
+@MainActor
+struct PTTSettingsApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    var body: some Scene {
+        Window("PTT 对讲机测试", id: "ptt-test") {
+            SettingsView(session: delegate.session)
+        }
+        .defaultSize(width: 720, height: 510)
+    }
+}

@@ -1,0 +1,23 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local runtime, signing metadata and generated bundles
+/.ptt-runtime/
+/.ptt-settings-build.*/
+/PTT 对讲机测试.app/
+/state.json
+
+# Local capture, transcripts and diagnostic evidence
+/evidence-stage1/*
+!/evidence-stage1/decode_opencore.py
+!/evidence-stage1/transcribe_offline.py
+/evidence-stage2/
+/mac-ptt-verification/evidence/
+/transcripts/
