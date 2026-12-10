@@ -19,7 +19,7 @@
 
 - 在本机 BlueStacks Android 13（API 33、arm64）测试了官方 scrcpy 3.3.4 Android 服务端。纯音频、无控制、无主机播放模式下，`audio_source=output` 在创建 `AudioRecord` 时失败（AudioFlinger `getInputForAttr -22`）；`audio_source=playback` 注册音频策略返回 `-1`。两条路径均没有收到 PCM。
 - Android 的音频策略列出了 `r_submix`，但模块句柄是 0。系统日志报 `Unable to find audio module for submix`；镜像中仅找到策略 XML。这一镜像的标准捕获接口在当前配置下无法工作。未修改模拟器系统镜像。
-- 静音跟踪缓存与小米对讲机音轨的额外一轮没有观测到新片段，无法判断缓存会否在发话中增长。应用保留已验证的缓存 → Telemic 自动听写路线。
+- 静音复测中，小米对讲机音轨于 07:51:27 活跃，直至 07:51:43 才在同一秒观察到新缓存（17,698 字节）和音轨结束。该段发话途中未观察到缓存出现或增长。应用保留已验证的缓存 → Telemic 自动听写路线。
 
 ## 2026-12-10 本轮进展与未解决问题（接手优先读）
 
