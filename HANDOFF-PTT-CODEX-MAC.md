@@ -1,6 +1,6 @@
-# Mac 对讲机语音输入 Codex · 项目维护交接
+# Mac 对讲机语音输入（Codex / Antigravity）· 项目维护交接
 
-更新于 2026-12-10 01:50（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。历史报告保留每轮实验的原始边界。
+更新于 2026-12-10（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)；历史报告保留每轮实验的原始边界。
 
 ## 接手先做什么
 
@@ -18,9 +18,9 @@
 | cca6630 | Antigravity（Electron）退格后 `AXValue` 缓存不刷新，但光标已正确回退。对 Antigravity 改用 `AXStringForRange` 读实时文本，并在「输入框仍聚焦且光标逐字严格回退」时接受缓存滞后；删字口令后记录 `staleAntigravityDraft` 映射，避免下一句增量识别错位。Codex 路径不变 | 同上 |
 | d323db7 | [ptt_to_codex.py](tools/ptt_to_codex.py) 的 `PTTChime` 重写为 5 ms 步进、40/60 ms 双滑动窗 FFT 频带占比检测（主峰 855–902 Hz、±6 bin 带内占比 ≥0.80、带外 <0.06）。不再依赖上一轮「已松开」才启用短滴声匹配；收尾后 0.30 s 防抖；听写开始 12 帧内不检测松开。未命中按下滴声时日志打印前导频谱诊断 | Antigravity 群连续两轮（含 READY 后首句）按下、松开均命中 |
 
-### 未提交 / 未验证的改动（本次一并提交，标记待验证）
+### 已提交但待验证的改动（`7faf049`）
 
-- [PTTSettings.swift](tools/PTTSettings.swift)：对 Codex 也调用 `AXManualAccessibility` + `AXEnhancedUserInterface`；手动选框期间每 0.5 s 唤醒前台 App 的 Web 辅助功能树；聚焦子元素时向上找可编辑祖先；DOM 遍历上限 1200；定位失败时日志打印 `前台=…, 窗口=…, 焦点=…` 诊断。
+- [PTTSettings.swift](tools/PTTSettings.swift)：对 Codex 也调用 `AXManualAccessibility` + `AXEnhancedUserInterface`；手动选框期间每 0.5 s 唤醒前台 App 的 Web 辅助功能树；聚焦子元素时向上找可编辑祖先；DOM 遍历上限 1200；定位失败时日志打印 `前台=…, 窗口=…, 焦点=…` 诊断。已重建并沿用原签名校验通过，但尚未解决 Codex 36969 焦点为空的问题。
 - [ptt_group_channel.py](tools/ptt_group_channel.py)：读不到设备时自动 `hd-adb connect 127.0.0.1:5555` 一次（已验证能读到群名）。
 
 ### 未解决问题（按优先级）
@@ -38,46 +38,14 @@
 
 ### 下一阶段规划（用户已拍板，按顺序执行）
 
-用户决定：**保留在 Codex、Antigravity 各自界面逐字上屏**（不改成 PTT App 内草稿加 CLI/API 发送）；**保留「每个目标一个群」**，由 App 让 BlueStacks 自动跟随对讲机所在的群（不改成单群口令切换）。每个阶段验证后单独提交；全部通过后打 `v0.2.0`。
-
-#### 阶段 0：止血，恢复 Codex（阻塞项，先做）
-- 关闭 ChatGPT.app 的 Sparkle 自动更新，或记录可用版本并固定，避免后台更新再次破坏定位。改系统或 App 偏好前先征得用户同意。
-- 按「未解决问题 1」的排查顺序修复 Codex 输入框定位，日志须出现 READY。
-- 验收：Codex 群完成一轮完整回归（按下/松开滴声、上屏、「完毕」发送、删字与撤销口令），且 Antigravity 群不回归。
-
-#### 阶段 1：加固逐字上屏层（App 更新不再整体失效）
-既然保留界面逐字上屏，辅助功能这一层必须更稳：
-- **按 App 拆适配器**：把 `TypingTarget` 里分散的 `targetApp == .antigravity` 判断，收拢为每个 App 一份配置/适配器（bundle ID、输入框识别特征、点击区域、是否需要唤醒 Web 辅助功能、文本回读方式、退格后的确认策略、发送键）。新增目标 App 时只加一份适配器。
-- **定位分级兜底**：聚焦元素 → 窗口内点测试 → DOM 遍历 → 点击输入区后重试 → 提示手动选框。每级失败都写诊断日志（App 版本、窗口数、焦点角色、候选数量）。
-- **版本感知**：启动时记录目标 App 版本号；版本与上次成功时不同，就在日志里提示「目标 App 已更新，定位规则可能需要复核」。
-- **AX 探测工具入库**：把输入框结构探测做成 `tools/` 下的随包 helper（以 PTT App 签名身份运行，才有辅助功能授权），一条命令导出目标 App 输入框的角色、placeholder、frame、是否可回读。App 更新后先跑它。
-- **编辑操作统一确认**：删字、删段、清空、撤销、结束词删除，统一用「实时文本 + 光标位置」双重确认，并允许各 App 声明自己的回读延迟。禁止全选删除作为失败恢复。
-- 验收：Codex、Antigravity 各完成一轮完整回归；模拟一次「定位失败」时日志能指出卡在哪一级。
-
-#### 阶段 2：多群自动跟随（方案 B）
-目标：用户在实体对讲机切到某个频道说话时，BlueStacks 自动打开对应的群并播放，PTT 再按群名路由到 Codex 或 Antigravity。用户不需要动 Mac。
-- **2a 先做可行性调查，不写功能**。在 BlueStacks 停在 A 群时，用实体对讲机在 B 群说话，观察并记录：
-  - 小米对讲机是否在 B 群产生未读角标、通知（`dumpsys notification` 里 `com.ifengyu.intercom` 的条目）或群列表变化（uiautomator 布局）；
-  - B 群语音在用户不切群时是否会自动播放到 2ch，或是否完全丢失；
-  - 从语音到达到能检测到信号的延迟。
-  结论写进本文档，再决定检测方式。若没有任何可用信号，停下来向用户汇报，不要猜。
-- **2b 群切换器**：基于 2a 的信号，在 Python 侧（扩展 [ptt_group_channel.py](tools/ptt_group_channel.py) 或新模块）实现：检测到别的群有新语音 → 用 ADB 返回群列表并点开该群（按控件 resource-id 和群名定位，不用硬编码坐标）→ 确认标题已变 → 通知 App 更新「当前通道」和路由目标。
-  - 正在听写或补听时不切群，排队等本轮结束；
-  - 切群加防抖，避免两个群同时有人说话时来回跳；
-  - ADB 掉线时自动重连 `127.0.0.1:5555`（已有一次重连逻辑），失败在界面上提示。
-- **2c 首句不丢**：切群前到达的第一条语音可能已错过。需验证切群后能否点播或自动补播该条，否则在日志中标出「首句可能丢失」，并评估在小米 App 内点播最后一条语音。
-- **2d 路由与上屏衔接**：群切换后，免按监听使用新群对应的目标 App；切换期间不能把一个群的语音打进另一个 App 的输入框。保留两个 App 各自的草稿。
-- 验收：Codex 群与 Antigravity 群来回切换各至少 3 次，每次语音只进对应 App、首句完整或已按规则提示、无串台。
-
-#### 阶段 3：用真实录音做回归测试
-- 从 BlackHole 2ch 短采集真实的按下声、松开声、人声、底噪、群内他人语音，存为本机测试样本（音频留在本机，不提交原始语音；只提交测试脚本和可公开的合成样本）。
-- 为 `PTTChime`、`monitor_hands_free`、命令缓冲写自动测试，修改检测参数前后都跑一遍。
-- 收集豆包误识别实例（如「完毕」→「关闭」），再决定是否支持结束词别名；别名必须能防误发。
-
-#### 阶段 4：长时运行
-- 解决 SoundSource 试用版约 20 分钟加噪的问题（购买授权或换分流方案，由用户决定）。
-- 24 小时待命测试，记录内存、CPU、ADB 掉线次数、定位失败次数。
-- 通过后更新本文档并打 `v0.2.0`。
+完整任务拆解、涉及文件、验收标准与止损门禁见 **[PLAN-NEXT-PHASES.md](PLAN-NEXT-PHASES.md)**。核心决策摘要：
+- **用户硬性约束**：保留在 Codex、Antigravity **各自界面逐字上屏**（不改为 PTT 内草稿 + CLI/API 发送）；保留**「一目标一群」+ BlueStacks 自动跟随（方案 B）**（不改为单群口令切换）；转写继续使用豆包输入法。
+- **执行顺序**：
+  - **阶段 0（阻塞，先做）**：止血恢复 Codex（`com.openai.codex` 26.1204.51411 / build 36969）输入框定位与全量回归，评估固定版本或关闭后台自动更新。
+  - **阶段 1**：按 App 拆分 `TargetAdapter`、5 级定位兜底、App 版本变更感知、随包 AX 探测 helper 入库、统一退格与编辑确认。
+  - **阶段 2**：多群自动跟随（先做 2a 被动信号可行性实测并落盘结论，确认有可靠信号后再做 2b ADB 控件切群、2c 首句保障、2d 路由与草稿隔离）。
+  - **阶段 3**：本机短采集真实 BlackHole 2ch 样本（不入库）并补全 `PTTChime` / `monitor_hands_free` / 命令缓冲自动化测试；统计并评估「完毕 → 关闭」类误识别。
+  - **阶段 4**：解决 SoundSource 试用版 20 分钟加噪限制、完成补听/迟到文字与 24 小时待命验收，最终打 `v0.2.0` 标签。
 
 ### 稳定版标签
 
@@ -92,19 +60,20 @@
 | BlueStacks Air | SoundSource 将 BlueStacks 单独分流到 BlackHole 2ch。安卓系统、铃声和通知音为 0，多项界面提示音已关。媒体音量保留 15/15，闹钟最低只能设为 1 |
 | macOS | 默认媒体及系统提示音输出是 Mac mini 扬声器；默认输入为 BlackHole 16ch；两条回环均为 48 kHz |
 | 豆包 | 麦克风手动选 BlackHole 16ch。免按用左 Option + 右 Shift，Fn 为补听长按听写 |
-| PTT App | 选「豆包输入法（自动）」，启用「豆包免按实时上屏」「蓝叠与豆包使用独立音频通道」，点击「启动」 |
+| PTT App | 选「豆包输入法（自动）」，启用「豆包免按实时上屏」「蓝叠与豆包使用独立音频通道」；「目标客户端」默认「自动（按当前群名）」（可选 Codex / Antigravity），点击「启动」 |
+| 目标客户端 | Codex（`com.openai.codex`，`/Applications/ChatGPT.app`，26.1204.51411 / build 36969，当前定位受阻）与 Antigravity（`com.google.antigravity`，2.39.0，已验证通过） |
 | 分流工具 | SoundSource 已安装 ARK，用户已授权系统音频和麦克风。实际用的是试用版，约 20 分钟会开始在处理过的音频中加入噪声。长时间验收前须处理这个限制。未购买授权 |
 
-接手时先确认模拟器实际处于目标群。曾遇到 BlueStacks 进程在运行，但前台是应用中心，PTT 收到零音频。可单独核对群语音能否自动播放。本机 ADB 曾从模拟器序列号切到 127.0.0.1:5555，而现行群名查询只匹配 emulator- 开头的设备。群名显示失败与音频取不到是不同问题。模拟器内部使用媒体音量的其他音源仍可进入 2ch，群名本身不能给 PCM 标记来源。
+接手时先确认模拟器实际处于目标群（当前为 `codex` 或 `Antigravity`）。曾遇到 BlueStacks 进程在运行，但前台是应用中心，PTT 收到零音频。可单独核对群语音能否自动播放。本机 ADB 常以 `127.0.0.1:5555` 连接，[ptt_group_channel.py](tools/ptt_group_channel.py) 现已同时兼容 `emulator-\d+`、`127.0.0.1:\d+` 与 `localhost:\d+`，并在无设备时自动执行一次 `hd-adb connect 127.0.0.1:5555`。群名显示失败与音频取不到是不同问题。模拟器内部使用媒体音量的其他音源仍可进入 2ch，群名本身不能给 PCM 标记来源。
 
 ### 独立通道如何工作
 
-BlueStacks → BlackHole 2ch → PTT 持续采集、滴声识别和缓存 → BlackHole 16ch → 豆包 → Codex 草稿。补听写 16ch，2ch 继续采集下一条；共享回环旧模式仍会在回放时暂停同设备采集。
+BlueStacks → BlackHole 2ch → PTT 持续采集、滴声识别和缓存 → BlackHole 16ch → 豆包 → 目标客户端（Codex / Antigravity）输入框草稿。补听写 16ch，2ch 继续采集下一条；共享回环旧模式仍会在回放时暂停同设备采集。
 
 - 双通道实现见提交 7062e7f。[采集工具](tools/capture_blackhole.swift)以 capture_ptt_input 名称随 App 构建。[专用输出工具](tools/play_doubao_feed.swift)把立体声 PCM 送到 16ch 前两路。[豆包模块](tools/ptt_doubao.py)的 LiveAudioFeed 使用后台写入队列。[监听入口](tools/ptt_to_codex.py)的 buffer_capture 在补听时持续接收 2ch。
-- 滴声识别见监听入口的 PTTChime 与 monitor_hands_free。采到的按下、松开声主频约 879 Hz，通常 60–100 毫秒。典型按下有约 ±35 Hz 的侧峰，松开近似纯音；个别按下也近似纯音。普通人声默认连续有效 160 毫秒才触发，别为滴声把所有短声的门槛一起降下来。
-- 提交 4031d1c 接入松开结束；d932e06 改善切帧偏移；841cf87 和 04de3ff 增加最近一次确认松开的配对逻辑、0.25 秒防重复、60 秒配对窗口、窄带匹配，以及更长的句首缓存。滴声漏判回到人声触发，松开漏判回到默认 3 秒静音退出。松开只结束听写，说「完毕」才提交。
-- 实时打字绑定同一个 Codex 窗口。切到前台与获得输入框焦点是两步；窗口最小化恢复时可能需要重新定位已失效的 AX 输入框。相关修复是 30349b7、c8a07b2。App 明确返回跳过本段时，会等静音后恢复待命；底层进程或确认通道故障仍可能退出。历史曾实际待命约 6 小时 25 分钟后，下一次听写启动失败导致旧版退出。
+- 滴声识别见监听入口的 `PTTChime` 与 `monitor_hands_free`。采到的按下、松开声主频约 879 Hz，通常 60–100 毫秒。典型按下有约 ±35 Hz 的侧峰，松开近似纯音；个别按下也近似纯音。普通人声默认连续有效 160 毫秒才触发，别为滴声把所有短声的门槛一起降下来。
+- 演进记录：早期提交 `4031d1c`、`d932e06`、`841cf87`、`04de3ff` 引入松开结束与 60 秒配对窗口；最新提交 **`d323db7`** 重写为 **5 ms 步进、40/60 ms 双滑动窗 FFT 频带占比检测**（主峰 855–902 Hz、±6 bin 带内占比 ≥0.80、带外 <0.06），不再依赖上一轮松开才启用短滴声，收尾后 0.30 秒防抖，听写开始 12 帧内不检测松开，并剔除按下残留尾音与松开滴声；未命中按下滴声时日志打印前导频谱诊断。滴声漏判回到人声触发，松开漏判回到默认 3 秒静音退出。松开只结束听写，说「完毕」才提交。
+- 实时打字绑定当前选定的目标客户端窗口（Codex 或 Antigravity）。切到前台与获得输入框焦点是两步；窗口最小化恢复时可能需要重新定位已失效的 AX 输入框（相关修复 `30349b7`、`c8a07b2`、`cca6630`）。Antigravity（Electron）退格后 `AXValue` 缓存可能滞后，已通过 `AXStringForRange` 与严格光标回退确认适配。App 明确返回跳过本段时，会等静音后恢复待命；底层进程或确认通道故障仍可能退出。历史曾实际待命约 6 小时 25 分钟后，下一次听写启动失败导致旧版退出。
 
 ### 现场验收和剩余问题
 
@@ -116,29 +85,29 @@ BlueStacks → BlackHole 2ch → PTT 持续采集、滴声识别和缓存 → Bl
 | 补听与长时间运行 | 模拟通过补听第一段期间收第二段且按序转写，实机尚待验证。尚无 24 小时通过记录 |
 | 草稿编辑 | 最近一次「清空草稿」实机日志有「快捷指令未完成 · 草稿已备份」，尚未定位原因。复查时先取回备份，再查光标及选区，不要放宽输入目标检查 |
 
-下一轮优先用实体 PTT 做「补听中收到新段」和迟到文字防重复测试，再做长时待命。复现句首错误时，约定只录一条测试句，在 2ch、16ch 同时短采集，并留对应日志时间。2ch 缺字先查实体对讲和模拟器播放；2ch 有而 16ch 缺字再查预录、滴声剔除和转发；两路都能听到句首但落字错，再查豆包。波形对齐只说明音频是否到达，不能单独证明识别结果。分析后清理临时音频，真实录音和聊天资料留在本机。
+开发优先级按上方「下一阶段规划」及 [PLAN-NEXT-PHASES.md](PLAN-NEXT-PHASES.md)（阶段 0 → 4）执行。复现句首错字时的排查约定：只录一条测试句，在 2ch、16ch 同时短采集，并留对应日志时间。2ch 缺字先查实体对讲和模拟器播放；2ch 有而 16ch 缺字再查预录、滴声剔除和转发；两路都能听到句首但落字错，再查豆包。波形对齐只说明音频是否到达，不能单独证明识别结果。分析后清理临时音频，真实录音和聊天资料留在本机。
 
 ## 架构与交付内容
 
 ```text
-实体对讲机 → 小米对讲机群 → BlueStacks Air 内官方 Android App 自动播放
+实体对讲机 → 小米对讲机群（codex / Antigravity）→ BlueStacks Air 内官方 Android App 自动播放
                                        ↓
                           macOS BlackHole 2ch 虚拟回环
                                        ↓
-           PTT App 管理 Python 监听会话和 Core Audio 采集进程
+           PTT App 管理 Python 监听会话、群名路由和 Core Audio 采集进程
                          ↙                           ↘
-    豆包直接在已确认的 Codex 输入框听写       本地 Whisper 或豆包自动回放转写
-    读回文本，处理口令并按回车                拼接草稿，按实际聊天 UUID 交给 CLI
+  豆包在已确认的目标输入框听写（Codex/Antigravity）   本地 Whisper 或豆包自动回放转写
+  读回文本，处理口令并按回车                          拼接草稿，按实际聊天 UUID 交给 Codex CLI
 ```
 
 | 入口 | 维护内容 |
 | --- | --- |
-| [tools/PTTSettings.swift](tools/PTTSettings.swift) | SwiftUI、设置、模式互锁、BlueStacks 与音频状态、会话和日志、输入框定位、豆包按键、草稿核对和恢复 |
-| [tools/start_codex_voice.sh](tools/start_codex_voice.sh) / [tools/ptt_to_codex.py](tools/ptt_to_codex.py) | 使用项目 venv，管理监听独占锁、采集、切段、免按收尾队列、本地模型和 CLI 提交 |
+| [tools/PTTSettings.swift](tools/PTTSettings.swift) | SwiftUI、设置、模式互锁、目标客户端选择与群名路由、BlueStacks 与音频状态、会话和日志、Codex/Antigravity 输入框定位、豆包按键、草稿核对和恢复 |
+| [tools/start_codex_voice.sh](tools/start_codex_voice.sh) / [tools/ptt_to_codex.py](tools/ptt_to_codex.py) | 使用项目 venv，管理监听独占锁、采集、滑动窗滴声识别、切段、免按收尾队列、本地模型和 CLI 提交 |
 | [tools/ptt_command_buffer.py](tools/ptt_command_buffer.py) | 结束词、草稿缓冲、中文与阿拉伯数字口令解析。原生输入方式也用它分类，实际编辑由 Swift 完成 |
 | [tools/ptt_doubao.py](tools/ptt_doubao.py) / [tools/doubao_hotkey.swift](tools/doubao_hotkey.swift) | 豆包预检、音频回放、辅助功能和按键探测，App 随包签名 helper |
 | [tools/capture_blackhole.swift](tools/capture_blackhole.swift) / [tools/play_blackhole_sample.swift](tools/play_blackhole_sample.swift) | 48 kHz、双声道、Float32 PCM。20 ms 一帧，合计 384,000 字节/秒 |
-| [tools/ptt_group_channel.py](tools/ptt_group_channel.py) | 通过 BlueStacks 的 `hd-adb` 和 UI 布局读当前群名 |
+| [tools/ptt_group_channel.py](tools/ptt_group_channel.py) | 通过 BlueStacks 的 `hd-adb`（兼容 `127.0.0.1:N` 与断线自动重连）和 UI 布局读当前群名 |
 | [tools/build_ptt_settings.sh](tools/build_ptt_settings.sh) | 构建 App 与 helper，沿用签名、校验后复制到项目根目录 |
 | [tools/ptt_listener.py](tools/ptt_listener.py)、[tools/capture_bluestacks_audio.swift](tools/capture_bluestacks_audio.swift)、[tools/capture_process_tap.swift](tools/capture_process_tap.swift) | 历史 ADB 缓存、ScreenCaptureKit、Core Audio 进程 Tap 实验，供研究 |
 
@@ -156,7 +125,7 @@ BlueStacks → BlackHole 2ch → PTT 持续采集、滴声识别和缓存 → Bl
 | 界面入口 | 行为与前提 |
 | --- | --- |
 | 开始测试 | 不向 Codex 提交。默认测试时长 60 秒；本地转写、本 App 内豆包听写均可用。手动豆包模式需要将听写结果「加入这一段」，用来对照识别 |
-| 启动 | 主按钮。需选择「豆包输入法（自动）」，尝试自动激活 Codex 并聚焦当前聊天输入框。无需输入聊天 ID；自动定位失败时可从日志页点「手动选择输入框」 |
+| 启动 | 主按钮。需选择「豆包输入法（自动）」，按「目标客户端」设置（默认按 BlueStacks 当前群名自动匹配 Codex 或 Antigravity）激活目标窗口并聚焦当前聊天输入框。无需输入聊天 ID；自动定位失败时可从日志页点「手动选择输入框」 |
 | 软件辅助输入 | 用聊天 UUID 绑定目标，由 CLI 提交。可选离线 Faster Whisper small（CPU INT8、OpenCC 简体）或豆包自动转写。需核对 UUID，前台切换不会改变绑定目标 |
 
 - 「启动」「软件辅助输入」互斥。选择其中一种时另一种禁用，包括选框、确认和启动过程；停掉当前监听再切换。App 管理辅助进程生命周期，日常不要再跑终端常驻监听。若提示已有监听，找到原会话正常停止，别删正在使用的锁文件或直接杀 PID 文件里可能过时的进程。项目未配置开机自启。
@@ -180,6 +149,8 @@ BlueStacks → BlackHole 2ch → PTT 持续采集、滴声识别和缓存 → Bl
 | 日志写了 `queued`，又报已有 active writer 或恢复聊天失败 | CLI 接受队列与对话实际显示是两件事；查看目标聊天确认，避免重复入队。绑定模式要求本机桌面内置 CLI 与守护进程可用。CLI 路径在 Python 的 `CODEX`，旧脚本有默认目标 UUID，迁移时必须明确指定本次实际目标 |
 | 辅助功能开关已经开启，App 却再次要求授权 | 先确认启动的是同路径新版和同一签名身份。重新用临时签名构建或切换证书会改变系统识别身份。权限不足时看 App 内提示，按需打开设置；日常启动时别反复弹系统设置。首次授权、身份变动或系统权限记录失效时由用户处理 |
 | 点停止没反应，或下次显示已有监听 | 先看是否正等本次听写退出，并核对 App 管理的 Python 进程及采集子进程最终退出。Swift 会先取消正在操作输入框的任务、释放 Fn/免按，再结束 Python；不要另开一个监听掩盖旧进程。若要定位卡点，记录界面状态、进程树及日志末尾 |
+| Electron 富文本输入框退格后只删一个字，或删字口令后下一句「完毕」无反应 | Chromium/Lexical 输入框退格后，界面与 `AXSelectedTextRange` 已更新，但 `AXValue` 缓存仍停留在退格前文本，导致逐字校验中断或下一次增量快照后缀错位。Antigravity 已通过 `AXStringForRange`、严格光标回退确认和 `staleAntigravityDraft` 映射修复（`cca6630`） |
+| 目标 App（Electron）自动更新或冷启动后，连「手动选择输入框」也提示找不到编辑框 | Electron 渲染进程默认不展开 Web 辅助功能树，或更新后窗口焦点属性变化（如 Codex 26.1204.51411 / build 36969 出现 `窗口=1(focused=true), 焦点=nil`）。排查须在已授权的签名进程内探测 AX 树，未签名临时二进制会因 `AXIsProcessTrusted() == false` 读到 0 个窗口 |
 
 ## 构建、迁移和签名
 
