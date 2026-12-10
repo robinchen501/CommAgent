@@ -9,6 +9,7 @@ struct TypingTarget {
     let app: NSRunningApplication
     let window: AXUIElement
     let field: AXUIElement
+    var automaticallySelected = false
 
     var name: String { app.localizedName ?? "目标 App" }
 
@@ -36,26 +37,42 @@ struct TypingTarget {
         AXUIElementSetMessagingTimeout(application, 0.25)
         let window = element(application, kAXFocusedWindowAttribute) ?? element(application, kAXMainWindowAttribute)
         guard await bringToFront(app, window: window) else { return .background }
+        if let target = await locateCodexComposer(in: application, app: app) {
+            return .ready(target)
+        }
+        return .noComposer
+    }
+
+    private static func locateCodexComposer(in application: AXUIElement, app: NSRunningApplication,
+                                            matchingWindow: AXUIElement? = nil) async -> TypingTarget? {
         var triedComposerSurface = false
-        for attempt in 0..<8 {
+        let attempts = matchingWindow == nil ? 8 : 3
+        let deadline = matchingWindow.map { _ in ProcessInfo.processInfo.systemUptime + 2 }
+        for attempt in 0..<attempts {
+            guard !Task.isCancelled else { return nil }
+            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
                let window = element(application, kAXFocusedWindowAttribute),
+               matchingWindow.map({ CFEqual($0, window) }) ?? true,
+               (value(window, kAXMinimizedAttribute) as? Bool) != true,
                let frame = bounds(of: window) {
                 if let focused = element(application, kAXFocusedUIElementAttribute),
                    isComposerCandidate(focused, in: frame) {
-                    return .ready(Self(app: app, window: window, field: focused))
+                    return Self(app: app, window: window, field: focused, automaticallySelected: true)
                 }
-                let field = visibleComposer(in: application, window: window, frame: frame)
-                    ?? composer(in: window)
+                let field = visibleComposer(in: application, window: window, frame: frame, deadline: deadline)
+                    ?? composer(in: window, deadline: deadline)
+                if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
                 if let field {
-                    let target = Self(app: app, window: window, field: field)
-                    if target.isFocused { return .ready(target) }
+                    let target = Self(app: app, window: window, field: field, automaticallySelected: true)
+                    if target.isFocused { return target }
                     _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                     try? await Task.sleep(for: .milliseconds(250))
-                    if target.isFocused { return .ready(target) }
+                    if target.isFocused { return target }
+                    guard !Task.isCancelled else { return nil }
                     if target.clickVerifiedEditor(in: application) {
                         try? await Task.sleep(for: .milliseconds(250))
-                        if target.isFocused { return .ready(target) }
+                        if target.isFocused { return target }
                     }
                 }
                 // The web editor may only become an accessibility text area after a click.
@@ -64,16 +81,24 @@ struct TypingTarget {
                     triedComposerSurface = true
                     if clickComposerSurface(app: app, window: window, frame: frame) {
                         try? await Task.sleep(for: .milliseconds(350))
-                        if let focused = selectedField(), focused.app.processIdentifier == app.processIdentifier,
+                        if var focused = selectedField(), focused.app.processIdentifier == app.processIdentifier,
                            CFEqual(focused.window, window), isComposerCandidate(focused.field, in: frame) {
-                            return .ready(focused)
+                            focused.automaticallySelected = true
+                            return focused
                         }
                     }
                 }
             }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        return .noComposer
+        return nil
+    }
+
+    func recoverCodexComposer() async -> TypingTarget? {
+        guard automaticallySelected, app.bundleIdentifier == "com.openai.codex", !app.isTerminated else { return nil }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        return await Self.locateCodexComposer(in: application, app: app, matchingWindow: window)
     }
 
     private static func bringToFront(_ app: NSRunningApplication, window: AXUIElement?) async -> Bool {
@@ -125,10 +150,12 @@ struct TypingTarget {
         return true
     }
 
-    private static func visibleComposer(in application: AXUIElement, window: AXUIElement, frame: CGRect) -> AXUIElement? {
+    private static func visibleComposer(in application: AXUIElement, window: AXUIElement,
+                                        frame: CGRect, deadline: TimeInterval?) -> AXUIElement? {
         var candidates: [AXUIElement] = []
         for y in [0.88, 0.92, 0.84, 0.95] {
             for x in [0.52, 0.66, 0.78] {
+                if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
                 let point = CGPoint(x: frame.minX + frame.width * x, y: frame.minY + frame.height * y)
                 guard let hit = hitTest(application, at: point),
                       let field = ancestor(of: hit, matching: { isComposerCandidate($0, in: frame) }),
@@ -180,13 +207,14 @@ struct TypingTarget {
             ? hit : nil
     }
 
-    private static func composer(in window: AXUIElement) -> AXUIElement? {
+    private static func composer(in window: AXUIElement, deadline: TimeInterval?) -> AXUIElement? {
         var nodes = [window]
         var offset = 0
         var matches: [AXUIElement] = []
         var textAreas: [AXUIElement] = []
         let frame = bounds(of: window)
         while offset < nodes.count && offset < 480 {
+            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
             let node = nodes[offset]
             offset += 1
             if let role = value(node, kAXRoleAttribute) as? String,
@@ -283,7 +311,7 @@ struct TypingTarget {
         AXUIElementSetMessagingTimeout(application, 0.25)
         for _ in 0..<10 {
             guard !Task.isCancelled else { return false }
-            if isWindowFocused(in: application) {
+            if isWindowFocused(in: application), (Self.value(window, kAXMinimizedAttribute) as? Bool) != true {
                 return await focusEditor(in: application)
             }
             try? await Task.sleep(for: .milliseconds(100))
@@ -899,18 +927,29 @@ final class TestSession: ObservableObject {
 
     private func startNativeDictation(handsFree: Bool = false, isRetry: Bool = false) {
         guard !stopping else { replyToCapture(false); return }
-        guard let target = typingTarget else {
+        guard let originalTarget = typingTarget else {
             skipNativeDictation("未找到已选的目标输入框")
             return
         }
         typingTask = Task { @MainActor in
+            var target = originalTarget
             let focused = await target.activate()
+            if !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping,
+               let recovered = await target.recoverCodexComposer(), recovered.isFocused,
+               !Task.isCancelled, !self.stopping {
+                target = recovered
+                self.typingTarget = recovered
+                self.nativeSegments.removeAll()
+                self.lastNativeEdit = nil
+                self.handsFreeRetryText = nil
+                self.log("已在原 Codex 窗口重新定位聊天输入框")
+            }
             guard !Task.isCancelled, !self.stopping else {
                 self.replyToCapture(false)
                 return
             }
-            guard focused else {
-                self.skipNativeDictation("未能恢复已选输入框的焦点 · 本段已跳过")
+            guard target.isFocused else {
+                self.skipNativeDictation("未能恢复或重新定位原窗口的输入框 · 本段已跳过")
                 return
             }
             if self.handsFreeActive {
