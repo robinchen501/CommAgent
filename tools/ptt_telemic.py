@@ -191,10 +191,13 @@ def run_telemic(stopping):
                     break
                 if name in seen:
                     continue
-                observed, last_size, changed = pending.setdefault(name, (now, size, now))
+                if name not in pending:
+                    print("检测到新的语音缓存", flush=True)
+                    pending[name] = now, size, now
+                observed, last_size, changed = pending[name]
                 if size != last_size:
                     pending[name] = observed, size, now
-                if now - changed < 1.15 or (size <= 8 and now - observed < 5):
+                if now - changed < 0.75 or (size <= 8 and now - observed < 5):
                     break
                 if size <= 8:
                     print("语音缓存为空 · 已跳过", flush=True)
@@ -210,6 +213,7 @@ def run_telemic(stopping):
                         print("无法解码本段语音缓存 · 已跳过", flush=True)
                     else:
                         if pcm and not stopping.is_set():
+                            print(f"语音缓存可用 · 文件大小已稳定 · {time.monotonic() - observed:.2f} 秒", flush=True)
                             dictate(pcm, observed, stopping)
                 seen.add(name)
                 del pending[name]
