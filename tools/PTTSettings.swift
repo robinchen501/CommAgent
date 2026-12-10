@@ -1723,8 +1723,17 @@ struct SettingsView: View {
     @State private var page = Page.connection
     @State private var route = AudioRoute.read()
     @State private var blueStacksRunning = Self.isBlueStacksRunning
+    @State private var androidLiveEnabled = Self.isAndroidLiveEnabled
     @State private var groupChannel = GroupChannel()
     @State private var checkingChannel = false
+
+    private static var projectRoot: URL {
+        Bundle.main.bundleURL.deletingLastPathComponent()
+    }
+
+    private static var isAndroidLiveEnabled: Bool {
+        FileManager.default.fileExists(atPath: projectRoot.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path)
+    }
 
     private static var isBlueStacksRunning: Bool {
         NSRunningApplication.runningApplications(withBundleIdentifier: "com.now.gg.BlueStacks")
@@ -1733,21 +1742,27 @@ struct SettingsView: View {
 
     private func refreshConnection() {
         blueStacksRunning = Self.isBlueStacksRunning
+        androidLiveEnabled = Self.isAndroidLiveEnabled
         route = AudioRoute.read()
     }
 
     private func refreshChannel() async {
         guard !checkingChannel else { return }
-        guard Self.isBlueStacksRunning else {
+        androidLiveEnabled = Self.isAndroidLiveEnabled
+        if !androidLiveEnabled && !Self.isBlueStacksRunning {
             groupChannel = GroupChannel(detail: "BlueStacks 尚未运行")
             return
         }
         checkingChannel = true
         defer { checkingChannel = false }
-        let root = Bundle.main.bundleURL.deletingLastPathComponent()
+        let root = Self.projectRoot
         let result = await Task.detached(priority: .utility) { GroupChannel.read(from: root) }.value
         guard !Task.isCancelled else { return }
-        groupChannel = Self.isBlueStacksRunning ? result : GroupChannel(detail: "BlueStacks 尚未运行")
+        if !androidLiveEnabled && !Self.isBlueStacksRunning {
+            groupChannel = GroupChannel(detail: "BlueStacks 尚未运行")
+        } else {
+            groupChannel = result
+        }
     }
 
     var body: some View {
@@ -1873,10 +1888,12 @@ struct SettingsView: View {
                     Divider().frame(height: 18).padding(.horizontal, 4)
                     Button("启动") {
                         page = .log
-                        let root = Bundle.main.bundleURL.deletingLastPathComponent()
+                        let root = Self.projectRoot
                         session.selectTypingTarget(for: targetSelection, root: root,
                                                    onChannelResolved: { channel in
-                                                       if Self.isBlueStacksRunning { groupChannel = channel }
+                                                       if Self.isAndroidLiveEnabled || Self.isBlueStacksRunning {
+                                                           groupChannel = channel
+                                                       }
                                                    }) { target in
                             startSession(typing: target)
                         }
@@ -1908,7 +1925,9 @@ struct SettingsView: View {
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
             blueStacksRunning = Self.isBlueStacksRunning
-            if !blueStacksRunning { groupChannel = GroupChannel(detail: "BlueStacks 尚未运行") }
+            if !androidLiveEnabled && !blueStacksRunning {
+                groupChannel = GroupChannel(detail: "BlueStacks 尚未运行")
+            }
         }
         .onChange(of: session.doubaoFocusRequest) { _ in page = .log }
     }
@@ -2005,17 +2024,27 @@ struct SettingsView: View {
         let ready = route.ready(requiresInput: requiresInput)
         return VStack(spacing: 14) {
             card("连接状态", icon: "link") {
-                LabeledContent("BlueStacks Air") {
-                    Label(blueStacksRunning ? "正在运行" : "未运行",
-                          systemImage: blueStacksRunning ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(blueStacksRunning ? Color.green : .secondary)
+                if androidLiveEnabled {
+                    let emulatorConnected = groupChannel.name != nil
+                        || (groupChannel.detail?.contains("打开小米对讲机群聊") == true)
+                    LabeledContent("Android 35 实时模拟器") {
+                        Label(checkingChannel ? "检查中…" : (emulatorConnected ? "已连接（emulator-5566）" : "未连接"),
+                              systemImage: emulatorConnected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(emulatorConnected ? Color.green : .secondary)
+                    }
+                } else {
+                    LabeledContent("BlueStacks Air") {
+                        Label(blueStacksRunning ? "正在运行" : "未运行",
+                              systemImage: blueStacksRunning ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(blueStacksRunning ? Color.green : .secondary)
+                    }
                 }
                 Divider()
                 HStack {
                     LabeledContent("当前通道", value: checkingChannel ? "读取中…" : (groupChannel.name ?? "未确认"))
                         .help("显示模拟器当前打开的群聊，用于选择上屏目标")
                     Button("刷新通道") { Task { await refreshChannel() } }
-                        .disabled(!blueStacksRunning || checkingChannel)
+                        .disabled((!androidLiveEnabled && !blueStacksRunning) || checkingChannel)
                 }
                 if !checkingChannel, groupChannel.name == nil, let detail = groupChannel.detail {
                     Text(detail).font(.caption).foregroundStyle(.secondary)
@@ -2037,7 +2066,9 @@ struct SettingsView: View {
                 Divider()
                 LabeledContent("BlackHole 2ch", value: route.blackHoleInstalled ? "已检测到" : "未检测到")
                 LabeledContent("启动 · 豆包麦克风", value: route.telemicInstalled ? "Telemic" : "未检测到 Telemic")
-                Text("豆包麦克风选 Telemic。启动会静音 BlueStacks 并读取小米对讲机语音缓存，停止时恢复音量。")
+                Text(androidLiveEnabled
+                     ? "豆包麦克风选 Telemic。启动会实时读取 Android 35（emulator-5566）无外放音频并送入豆包，不干扰 Mac / UU 声音。"
+                     : "豆包麦克风选 Telemic。启动会静音 BlueStacks 并读取小米对讲机语音缓存，停止时恢复音量。")
                     .font(.caption).foregroundStyle(.secondary)
                 if !ready {
                     Text(requiresInput ? "传统测试和辅助输入使用 BlackHole 2ch 输入与输出。"
