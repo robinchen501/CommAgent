@@ -54,14 +54,16 @@ env ANDROID_HOME="$lab/sdk" ANDROID_SDK_ROOT="$lab/sdk" \
 2. **scrcpy → Telemic 实时转发与松手前上屏已通过**：
    - 新增 [tools/ptt_android_live.py](tools/ptt_android_live.py)：从 `emulator-5566`（端口 5039）拉取 scrcpy 3.3.4 原始 PCM（48 kHz 双声道 s16le），转换为 48 kHz 单声道 float32（3.5× 增益、±0.95 限幅），保留 360 ms 预缓冲，按 10 ms（1920 字节）实时节奏经 UDP `127.0.0.1:47811` 送入 Telemic，检测到连续 1.5 秒静音后停止追加新静音帧并排空队列，发送 `PTT_DIRECT_END` 自动退出豆包免按。
    - 在 [tools/ptt_telemic.py](tools/ptt_telemic.py) 加入本机实验开关 `.ptt-runtime/avd-lab/use-live`：存在该文件时「启动」自动走 Android 35 实时取音，删除该文件即回退旧 BlueStacks 缓存路径（无需重编 App）。
-   - 实测首轮时间戳：`08:27:53.383` Android 首个有效音频帧（`RMS=0.0748`）→ `08:27:54.042` 开始实时送入 Telemic（+0.66 秒）→ **`08:27:56.549` 首次检测到文字上屏（首帧后 3.17 秒，送入 Telemic 后 2.51 秒，松开实体 PTT 前即逐字上屏）**；修复静音排空后完成第二轮自动退出免按复测。
+   - 连续 4 轮实测稳定（`08:34:41–08:36:06`）：每轮首帧到送入 Telemic 稳定 `0.66–0.68 s`，首帧到首次上屏 `3.18–4.06 s`（松手前即逐字上屏），每轮均在 1.5 s 静音后 `0.48 s` 内自动按 `左 Option + 右 Shift` 退出免按、写入完整叠字并回到待命。
 3. **UU 音频隔离对照已通过**：全程保持 `emulator-5566` 的 `-no-audio` 且关闭旧 BlueStacks，实测播发普通 Mac 提示音（`Glass.aiff` / `Ping.aiff`），Robin 确认 **UU 可清晰听到 Mac 提示音，且完全听不到群语音**。
+4. **转正三件套已落地（纯 Python，无需重编 App）**：
+   - [tools/ptt_android_live.py](tools/ptt_android_live.py)：建立 scrcpy 流后自动检查并保底 `remote_submix(8000)` 音量 ≥ 13/15（防止重启 AVD 回落到 5/15）；流式发送期间接入 `PTTChime` 879 Hz 松开滴声检测，识别到松手滴声时立即削掉滴声帧并排空末尾人声退出豆包免按（未命中时自动兜底 1.5 秒静音收尾）。
+   - [tools/ptt_group_channel.py](tools/ptt_group_channel.py)：存在 `.ptt-runtime/avd-lab/use-live` 时优先从 `emulator-5566`（5039 端口）读取当前群名，已实测在 BlueStacks 关闭状态下返回 `{"name": "codex"}`，恢复「自动（按当前群名）」路由。
 
-### 下一步待办（实时取音转正）
+### 下一步待办
 
-1. **启动自动保底 `remote_submix` 音量**：在 `ptt_android_live.py` 建立 `scrcpy` 会话后检查并自动确保 `remote_submix(8000)` 媒体音量 ≥ 13/15（避免重启 AVD 后回落到 `5/15`）。
-2. **群名读取兼容 `emulator-5566`**：目前 [ptt_group_channel.py](tools/ptt_group_channel.py) 仍查 BlueStacks `hd-adb`，在仅运行 Android 35 模拟器时需手动在「目标客户端」选 Codex / Antigravity；后续可扩展按端口 5039 / `emulator-5566` 读当前群名，恢复「自动（按当前群名）」路由。
-3. **正式接入「启动」选项与长时验证**：验证 `scrcpy` 仅采集小米对讲机或明确前台独占约束；加入正式 UI 开关（不再依赖 `.ptt-runtime/avd-lab/use-live`）；结合 879 Hz 松开滴声进一步缩短松手到退出免按的延迟；再按 [PLAN-NEXT-PHASES.md](PLAN-NEXT-PHASES.md) 推进多群跟随与长时稳定性测试。
+1. 实机复测新版「自动（按当前群名）」启动与 879 Hz 松开滴声加速收尾；
+2. 正式在 Swift 设置页提供 Android 35 实时取音开关（替代 `.ptt-runtime/avd-lab/use-live` 文件开关），并按 [PLAN-NEXT-PHASES.md](PLAN-NEXT-PHASES.md) 推进多群自动跟随与长时稳定性测试。
 
 ## 2026-12-10 本轮进展与未解决问题（接手优先读）
 

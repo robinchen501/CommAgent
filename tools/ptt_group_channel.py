@@ -6,7 +6,13 @@ import subprocess
 import xml.etree.ElementTree as XML
 
 
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = ROOT / ".ptt-runtime"
 ADB = Path("/Applications/BlueStacks.app/Contents/MacOS/hd-adb")
+LAB_USE_LIVE = RUNTIME / "avd-lab/use-live"
+LAB_ADB = RUNTIME / "avd-lab/sdk/platform-tools/adb"
+LAB_PORT = "5039"
+LAB_SERIAL = "emulator-5566"
 PACKAGE = "com.ifengyu.intercom"
 RESOURCE = PACKAGE + ":id/"
 DUMP = """p=/data/local/tmp/ptt-channel-$$.xml
@@ -41,7 +47,26 @@ def connected_devices():
     return re.findall(DEVICE_PATTERN, adb("devices"), flags=re.M)
 
 
+def read_lab_channel():
+    if not LAB_ADB.is_file():
+        return {"detail": "未找到实验模拟器的 adb 工具"}
+    out = subprocess.run(
+        [str(LAB_ADB), "-P", LAB_PORT, "devices"],
+        capture_output=True, text=True, check=True, timeout=5,
+    ).stdout
+    if not re.search(rf"^{re.escape(LAB_SERIAL)}\s+device(?:\s|$)", out, flags=re.M):
+        return {"detail": f"未连接到 Android 35 实验模拟器（{LAB_SERIAL}）"}
+    layout = subprocess.run(
+        [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", DUMP],
+        capture_output=True, text=True, check=True, timeout=8,
+    ).stdout
+    title = group_title(layout) if layout.strip().startswith("<") else None
+    return {"name": title} if title else {"detail": "请在 Android 35 模拟器中打开小米对讲机群聊后刷新"}
+
+
 def read_channel():
+    if LAB_USE_LIVE.is_file():
+        return read_lab_channel()
     if not ADB.is_file():
         return {"detail": "未找到 BlueStacks 的设备连接工具"}
     devices = connected_devices()

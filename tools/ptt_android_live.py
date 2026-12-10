@@ -3,6 +3,7 @@
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
+import re
 import secrets
 import select
 import socket
@@ -12,6 +13,7 @@ import time
 import numpy as np
 
 from ptt_telemic import PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, wait_for_app
+from ptt_to_codex import PTTChime, PTT_RELEASE_GUARD_FRAMES
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / ".ptt-runtime"
@@ -42,13 +44,43 @@ def lab_adb(*args, timeout=8):
     ).stdout
 
 
+def submix_volume():
+    """Read current remote_submix(8000) volume index under STREAM_MUSIC, or None if unavailable."""
+    out = lab_adb("shell", "dumpsys", "audio", timeout=8)
+    section = re.search(r"- STREAM_MUSIC:(.*?)(?:\n- STREAM_|\Z)", out, flags=re.S)
+    if not section:
+        return None
+    block = section.group(1)
+    match = re.search(r"8000\s*\(remote_submix\):\s*(\d+)", block)
+    if match:
+        return int(match.group(1))
+    fallback = re.search(r"streamVolume:(\d+)", block)
+    return int(fallback.group(1)) if fallback else None
+
+
+def ensure_submix_volume(min_level=13):
+    """Ensure Android 35 remote_submix media volume is high enough for clean PCM capture."""
+    current = submix_volume()
+    if current is not None and current >= min_level:
+        return current
+    for _ in range(10):
+        lab_adb("shell", "input", "keyevent", "24", timeout=5)
+        updated = submix_volume()
+        if updated is not None and updated >= min_level:
+            return updated
+        if updated is not None and current is not None and updated == current:
+            break
+        current = updated
+    return current
+
+
 def s16_stereo_to_f32_mono(raw_bytes, gain=PCM_GAIN):
-    """Convert 48 kHz stereo s16le bytes into 48 kHz mono float32 bytes and return (pcm_bytes, rms)."""
+    """Convert 48 kHz stereo s16le bytes into 48 kHz mono float32 array, bytes, and rms."""
     stereo = np.frombuffer(raw_bytes, dtype="<i2").reshape(-1, 2).astype(np.float32)
     mono = stereo.mean(axis=1) * (gain / 32768.0)
     np.clip(mono, -0.95, 0.95, out=mono)
     rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
-    return mono.astype("<f4").tobytes(), rms
+    return mono, mono.astype("<f4").tobytes(), rms
 
 
 @contextmanager
@@ -144,7 +176,7 @@ def wait_for_app_draining(stream, raw_pending, stopping, seconds, capture_frames
     while not stopping.is_set() and time.monotonic() < deadline:
         for raw in drain_raw_frames(stream, raw_pending, timeout=0.02):
             if capture_frames is not None:
-                pcm, rms = s16_stereo_to_f32_mono(raw)
+                _, pcm, rms = s16_stereo_to_f32_mono(raw)
                 capture_frames.append((pcm, rms))
         message = app_message(0)
         if message in ("OK", "SKIP", "NO_TEXT"):
@@ -168,6 +200,9 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
     max_frames_limit = int(MAX_UTTERANCE_SECONDS * 50)
 
     with scrcpy_raw_pcm_stream() as (stream, raw_pending), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        level = ensure_submix_volume()
+        if level is not None:
+            print(f"Android 35 remote_submix 媒体音量：{level}/15", flush=True)
         udp.connect(("127.0.0.1", 47811))
         pre_roll = deque(maxlen=PRE_ROLL_FRAMES)
         active_streak = 0
@@ -180,7 +215,7 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
             for raw in frames:
                 if stopping.is_set():
                     break
-                pcm, rms = s16_stereo_to_f32_mono(raw)
+                _, pcm, rms = s16_stereo_to_f32_mono(raw)
                 pre_roll.append(pcm)
                 if rms >= VOICE_RMS_THRESHOLD:
                     active_streak += 1
@@ -205,7 +240,7 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
                 lead_until = time.monotonic() + DOUBAO_ARM_LEAD_SECONDS
                 while not stopping.is_set() and time.monotonic() < lead_until:
                     for extra in drain_raw_frames(stream, raw_pending, timeout=0.02):
-                        epcm, erms = s16_stereo_to_f32_mono(extra)
+                        _, epcm, erms = s16_stereo_to_f32_mono(extra)
                         queued.append((epcm, erms))
 
                 if stopping.is_set():
@@ -221,7 +256,8 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
                 quiet_frames = 0
                 total_frames = 0
                 ended_early = False
-                draining_silence = False
+                draining_reason = None
+                chime = PTTChime()
 
                 try:
                     while not stopping.is_set() and total_frames < max_frames_limit:
@@ -229,17 +265,30 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
                             ended_early = True
                             break
                         for live_raw in drain_raw_frames(stream, raw_pending, timeout=0.005):
-                            lpcm, lrms = s16_stereo_to_f32_mono(live_raw)
+                            lmono, lpcm, lrms = s16_stereo_to_f32_mono(live_raw)
                             total_frames += 1
+                            if draining_reason is not None:
+                                continue
+                            tone, tone_frames = chime.observe(
+                                lmono, lrms, check_press=False,
+                                check_release=total_frames > PTT_RELEASE_GUARD_FRAMES,
+                            )
+                            if tone == "release":
+                                trim_bytes = min(len(pcm_queue), max(0, tone_frames - 1) * FRAME_SAMPLES * 4)
+                                if trim_bytes:
+                                    del pcm_queue[-trim_bytes:]
+                                draining_reason = "released"
+                                print("识别到 PTT 松开滴声 · 正在结束豆包免按", flush=True)
+                                continue
                             if lrms >= VOICE_RMS_THRESHOLD:
                                 quiet_frames = 0
-                                draining_silence = False
                                 pcm_queue.extend(lpcm)
                             else:
                                 quiet_frames += 1
                                 if quiet_frames >= silence_frames_limit:
-                                    draining_silence = True
-                                if not draining_silence:
+                                    draining_reason = "idle"
+                                    print(f"检测到连续静音 {idle_seconds:.1f} 秒 · 正在结束豆包免按", flush=True)
+                                else:
                                     pcm_queue.extend(lpcm)
 
                         while len(pcm_queue) >= TELEMIC_PACKET_BYTES:
@@ -252,8 +301,7 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
                             udp.send(PCM_HEADER + packet)
                             sent_bytes += len(packet)
 
-                        if draining_silence and len(pcm_queue) < TELEMIC_PACKET_BYTES:
-                            print(f"检测到连续静音 {idle_seconds:.1f} 秒 · 正在结束豆包免按", flush=True)
+                        if draining_reason is not None and len(pcm_queue) < TELEMIC_PACKET_BYTES:
                             break
 
                     # Brief quiet tail so Doubao flushes final syllables cleanly.
