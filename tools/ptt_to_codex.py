@@ -124,24 +124,35 @@ class PTTChime:
     def __init__(self):
         self.frames = []
 
-    def observe(self, mono, level):
+    def observe(self, mono, level, *, check_press=False):
         if level >= 0.001:
             if len(self.frames) <= self.max_frames:
                 self.frames.append(mono)
+            # The caller can start talking immediately after the press sound.
+            # Check the expected chime length without waiting for a quiet frame.
+            if check_press and 4 <= len(self.frames) <= self.max_frames:
+                if self.analyze(self.frames) == "press":
+                    length = len(self.frames)
+                    self.frames.clear()
+                    return "press", length
             return None, 0
 
         frames, self.frames = self.frames, []
         if not 3 <= len(frames) <= self.max_frames:
             return None, 0
+        return self.analyze(frames), len(frames)
+
+    @classmethod
+    def analyze(cls, frames):
         audio = np.concatenate(frames)
         power = np.abs(np.fft.rfft(audio * np.hanning(audio.size), n=4096)) ** 2
-        return self.classify(power), len(frames)
+        return cls.classify(power)
 
     @staticmethod
     def classify(power):
         # At 48 kHz, bin 75 is about 879 Hz; the press tone has peaks 35 Hz on either side.
         center = int(np.argmax(power))
-        if center != 75:
+        if not 74 <= center <= 76:
             return None
         strength = power[center]
         if not np.isfinite(strength) or strength <= 0:
@@ -152,9 +163,16 @@ class PTTChime:
         ratios = [power[side] / strength for side in sides]
         if max(ratios) <= 0.018:
             return "release"
-        if all(0.06 <= ratio <= 0.32
-               and power[side] > max(power[side - 1], power[side + 1])
-               for side, ratio in zip(sides, ratios)):
+        # Restrict matches to symmetrical, distinct side peaks near ±35 Hz.
+        side_peaks = []
+        for direction in (-1, 1):
+            candidates = [center + direction * offset for offset in (2, 3, 4)]
+            peaks = [index for index in candidates
+                     if power[index] > max(power[index - 1], power[index + 1])]
+            if not peaks:
+                return None
+            side_peaks.append(max(power[index] for index in peaks) / strength)
+        if all(0.055 <= ratio <= 0.35 for ratio in side_peaks) and min(side_peaks) >= max(side_peaks) * 0.5:
             return "press"
         return None
 
@@ -209,7 +227,8 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                 mono = frame.reshape(-1, 2).mean(axis=1, dtype=np.float32)
                 level = float(np.sqrt(np.mean(mono ** 2))) if np.isfinite(mono).all() else 0
                 audible = level > threshold
-                tone, tone_frames = chime.observe(mono, level) if chime is not None else (None, 0)
+                tone, tone_frames = (chime.observe(mono, level, check_press=captured == 0)
+                                     if chime is not None else (None, 0))
                 if captured and not queued_round and not rejected and tone == "release":
                     if not waiting_for_speech and len(trailing) >= tone_frames:
                         for _ in range(tone_frames):
