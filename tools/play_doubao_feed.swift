@@ -68,7 +68,7 @@ private final class StereoFeed {
     }
 }
 
-private func outputDevice() -> AudioDeviceID {
+private func virtualDevice(named name: String) -> AudioDeviceID {
     let system = AudioObjectID(kAudioObjectSystemObject)
     var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
                                              mScope: globalScope, mElement: mainElement)
@@ -79,11 +79,11 @@ private func outputDevice() -> AudioDeviceID {
         AudioObjectGetPropertyData(system, &address, 0, nil, &size, $0.baseAddress!)
     }, "读取音频设备")
     let matches = devices.filter { device in
-        var name = "" as CFString
-        return readProperty(device, kAudioObjectPropertyName, globalScope, into: &name) == noErr
-            && name as String == deviceName
+        var candidate = "" as CFString
+        return readProperty(device, kAudioObjectPropertyName, globalScope, into: &candidate) == noErr
+            && candidate as String == name
     }
-    guard matches.count == 1, let device = matches.first else { fail("未找到唯一的 BlackHole 16ch") }
+    guard matches.count == 1, let device = matches.first else { fail("未找到唯一的 \(name) 设备") }
     var transport: UInt32 = 0
     check(readProperty(device, kAudioDevicePropertyTransportType, globalScope, into: &transport), "检查设备类型")
     guard transport == kAudioDeviceTransportTypeVirtual else { fail("豆包设备必须是虚拟回环") }
@@ -91,7 +91,21 @@ private func outputDevice() -> AudioDeviceID {
 }
 
 private func play() throws {
-    let device = outputDevice()
+    if CommandLine.arguments.dropFirst().elementsEqual(["--probe-telemic"]) {
+        let device = virtualDevice(named: "Telemic")
+        var input = AudioStreamBasicDescription()
+        check(readProperty(device, kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeInput,
+                           into: &input), "读取 Telemic 输入格式")
+        var output = AudioStreamBasicDescription()
+        guard input.mSampleRate == 48_000, input.mChannelsPerFrame == 1,
+              input.mFormatID == kAudioFormatLinearPCM,
+              input.mBitsPerChannel == 32, input.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              readProperty(device, kAudioDevicePropertyStreamFormat,
+                           kAudioDevicePropertyScopeOutput, into: &output) != noErr
+        else { fail("Telemic 需使用 48 kHz 单声道纯输入格式") }
+        return
+    }
+    let device = virtualDevice(named: deviceName)
     var format = AudioStreamBasicDescription()
     check(readProperty(device, kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeOutput, into: &format),
           "检查豆包回环格式")

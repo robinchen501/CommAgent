@@ -546,6 +546,11 @@ def run_hands_free(args, doubao):
 
 
 def run(args):
+    if getattr(args, "telemic", False):
+        from ptt_telemic import run_telemic
+
+        run_telemic(args.stopping)
+        return
     if not args.live_typing:
         print(f"Target Codex chat: {args.thread}", flush=True)
     if args.send:
@@ -744,6 +749,8 @@ def main():
                         help="Replay audio for native Doubao dictation in the selected editor")
     parser.add_argument("--hands-free", action="store_true",
                         help="Use live BlackHole audio in the native Doubao hands-free editor")
+    parser.add_argument("--telemic", action="store_true",
+                        help="Read Xiaomi Intercom cache and feed the input-only Telemic device")
     parser.add_argument("--isolated-audio", action="store_true",
                         help="Capture BlackHole 2ch and send live and replay audio to BlackHole 16ch")
     parser.add_argument("--hands-free-idle-seconds", type=int, default=3,
@@ -764,6 +771,8 @@ def main():
         parser.error("--thread requires a Codex chat UUID")
     if not 1 <= args.hands_free_idle_seconds <= 15:
         parser.error("--hands-free-idle-seconds must be between 1 and 15")
+    if args.telemic and (not args.hands_free or args.isolated_audio):
+        parser.error("--telemic requires hands-free live typing without BlackHole isolated mode")
     if args.isolated_audio and not args.hands_free:
         parser.error("--isolated-audio requires --hands-free")
     if args.hands_free and (not args.live_typing or args.long_capture):
@@ -798,7 +807,8 @@ def main():
         return
     def stop(*_):
         args.stopping.set()
-        raise KeyboardInterrupt
+        if not args.telemic:
+            raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -808,6 +818,9 @@ def main():
             run(args)
         except KeyboardInterrupt:
             pass
+        except BrokenPipeError:
+            if not args.telemic:
+                raise
 
 
 if __name__ == "__main__":

@@ -959,8 +959,10 @@ final class TestSession: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.append(tail)
-                if self.stopping {
-                    self.status = self.formal ? "正式监听已停止" : "测试已停止"
+                if self.output.contains("未能恢复模拟器音量") {
+                    self.status = "未能恢复模拟器音量 · 请查看日志"
+                } else if self.stopping {
+                    self.status = self.typingMode ? "实时打字已停止" : (self.formal ? "正式监听已停止" : "测试已停止")
                 } else if succeeded {
                     self.status = self.formal ? "正式监听已结束" : "测试结束"
                 } else if self.output.contains("豆包 Fn 工具需要 macOS 辅助功能权限") {
@@ -1078,7 +1080,11 @@ final class TestSession: ObservableObject {
         }
         log(visible)
         if stopping { return }
-        if text.contains("免按已待命") {
+        if text.contains("等待小米对讲机语音缓存") {
+            status = "已待命 · BlueStacks 已静音"
+        } else if text.contains("开始送入 Telemic") {
+            status = "豆包正在听写 · Telemic"
+        } else if text.contains("免按已待命") {
             status = "已待命 · 等待对讲语音"
         } else if text.contains("长段转写结束") {
             status = "长段转写结束 · 可单独说结束词"
@@ -1592,7 +1598,7 @@ struct AudioRoute {
     var input = "无法读取"
     var alerts = "无法读取"
     var blackHoleInstalled = false
-    var doubaoFeedInstalled = false
+    var telemicInstalled = false
 
     static func read() -> Self {
         let system = AudioObjectID(kAudioObjectSystemObject)
@@ -1610,16 +1616,10 @@ struct AudioRoute {
             if status == noErr {
                 let names = devices.map { name(of: $0) }
                 route.blackHoleInstalled = names.contains("BlackHole 2ch")
-                route.doubaoFeedInstalled = names.contains("BlackHole 16ch")
+                route.telemicInstalled = names.contains("Telemic")
             }
         }
         return route
-    }
-
-    var isolatedReady: Bool {
-        blackHoleInstalled && doubaoFeedInstalled && input == "BlackHole 16ch"
-            && output != "无法读取" && alerts != "无法读取"
-            && !output.hasPrefix("BlackHole") && !alerts.hasPrefix("BlackHole")
     }
 
     func ready(requiresInput: Bool) -> Bool {
@@ -1712,9 +1712,6 @@ struct SettingsView: View {
     @AppStorage("speechSilenceMS") private var silenceMS = 840
     @AppStorage("doubaoSilenceMS") private var doubaoSilenceMS = 1800
     @AppStorage("doubaoLongCapture") private var doubaoLongCapture = false
-    @AppStorage("doubaoHandsFree") private var doubaoHandsFree = false
-    @AppStorage("doubaoIsolatedAudio") private var doubaoIsolatedAudio = false
-    @AppStorage("doubaoHandsFreeIdleSeconds") private var doubaoHandsFreeIdleSeconds = 3
     @AppStorage("minimumVoiceMS") private var minimumVoiceMS = 160
     @AppStorage("mergeSeconds") private var mergeSeconds = 45
     @AppStorage("beamSize") private var beamSize = 5
@@ -1996,17 +1993,16 @@ struct SettingsView: View {
     private func startSession(thread: String? = nil, typing: TypingTarget? = nil) {
         page = .log
         lastRunWasFormal = thread != nil
-        let options = testOptions + (typing != nil && doubaoHandsFree && doubaoIsolatedAudio ? ["--isolated-audio"] : [])
+        let options = testOptions + (typing == nil ? [] : ["--telemic"])
         session.start(phrase: phrase, seconds: seconds, options: options,
                       manualDictation: engine == .doubao, automaticDictation: engine == .doubaoAuto,
-                      thread: thread, typing: typing, handsFree: typing != nil && doubaoHandsFree)
+                      thread: thread, typing: typing, handsFree: typing != nil)
         if engine == .doubao { dictationFocused = true }
     }
 
     private var connection: some View {
         let requiresInput = engine != .local
-        let isolated = engine == .doubaoAuto && doubaoHandsFree && doubaoIsolatedAudio
-        let ready = isolated ? route.isolatedReady : route.ready(requiresInput: requiresInput)
+        let ready = route.ready(requiresInput: requiresInput)
         return VStack(spacing: 14) {
             card("连接状态", icon: "link") {
                 LabeledContent("BlueStacks Air") {
@@ -2017,7 +2013,7 @@ struct SettingsView: View {
                 Divider()
                 HStack {
                     LabeledContent("当前通道", value: checkingChannel ? "读取中…" : (groupChannel.name ?? "未确认"))
-                        .help("显示模拟器当前打开的群聊，音频仍从 BlackHole 采集")
+                        .help("显示模拟器当前打开的群聊，用于选择上屏目标")
                     Button("刷新通道") { Task { await refreshChannel() } }
                         .disabled(!blueStacksRunning || checkingChannel)
                 }
@@ -2040,14 +2036,14 @@ struct SettingsView: View {
                 LabeledContent("系统提示音输出", value: route.alerts)
                 Divider()
                 LabeledContent("BlackHole 2ch", value: route.blackHoleInstalled ? "已检测到" : "未检测到")
-                if isolated {
-                    LabeledContent("豆包专用设备", value: route.doubaoFeedInstalled ? "BlackHole 16ch" : "未检测到 BlackHole 16ch")
+                LabeledContent("启动 · 豆包麦克风", value: route.telemicInstalled ? "Telemic" : "未检测到 Telemic")
+                Text("豆包麦克风选 Telemic。启动会静音 BlueStacks 并读取小米对讲机语音缓存，停止时恢复音量。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !ready {
+                    Text(requiresInput ? "传统测试和辅助输入使用 BlackHole 2ch 输入与输出。"
+                                       : "传统测试和辅助输入使用 BlackHole 2ch 输出。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                let expected = isolated ? "默认输入选 16ch；媒体和提示音输出选扬声器或耳机"
-                    : (requiresInput ? "输入、媒体和提示音需使用 BlackHole 2ch" : "媒体和提示音需使用 BlackHole 2ch")
-                Label(ready ? (isolated ? "设备就绪 · 请验证群语音分流" : "音频路由正常") : expected,
-                      systemImage: ready ? "checkmark.circle" : "exclamationmark.circle")
-                    .foregroundStyle(ready ? Color.green : .secondary)
                 HStack {
                     Button("检查音频") { refreshConnection() }
                     Button("打开声音设置") {
@@ -2078,7 +2074,6 @@ struct SettingsView: View {
             "--beam-size", String(beamSize)
         ]
         if engine == .doubaoAuto && doubaoLongCapture { tuning.append("--long-capture") }
-        if doubaoHandsFree { tuning += ["--hands-free-idle-seconds", String(doubaoHandsFreeIdleSeconds)] }
         guard shortcutsEnabled else { return tuning }
         return tuning + ["--delete-phrase", deletePhrase,
                          "--remove-last-phrase", removeLastPhrase, "--clear-phrase", clearPhrase,
@@ -2124,23 +2119,9 @@ struct SettingsView: View {
             if engine != .doubao {
                 card("收音与分段", icon: "waveform.path") {
                     if engine == .doubaoAuto {
-                        Toggle("豆包免按实时上屏", isOn: $doubaoHandsFree)
-                        if doubaoHandsFree {
-                            Toggle("蓝叠与豆包使用独立音频通道", isOn: $doubaoIsolatedAudio)
-                            if doubaoIsolatedAudio {
-                                Text("BlueStacks 输出走 BlackHole 2ch，豆包麦克风选 BlackHole 16ch。Mac 媒体和提示音使用扬声器或耳机。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            LabeledContent("免按快捷键", value: TypingTarget.handsFreeShortcutLabel)
-                            LabeledContent("静音退出延时") {
-                                Stepper("\(doubaoHandsFreeIdleSeconds) 秒", value: $doubaoHandsFreeIdleSeconds,
-                                        in: 1...15).fixedSize()
-                            }
-                            Text("请在豆包设置相同快捷键。识别到「\(phrase)」立即退出听写。没有结束词时，静音到时退出并保留草稿。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        LabeledContent("免按快捷键", value: TypingTarget.handsFreeShortcutLabel)
+                        Text("「启动」在收到完整语音缓存后自动听写。请在豆包选 Telemic 并设置相同的免按快捷键。下方调校适用于传统测试和软件辅助输入。")
+                            .font(.caption).foregroundStyle(.secondary)
                         Divider()
                         Toggle("60 秒长段录音", isOn: $doubaoLongCapture)
                         Text("从第一声起连续收满 60 秒，中途不回放。录完后依次转写，录音内可以停顿。")
@@ -2178,9 +2159,6 @@ struct SettingsView: View {
                         silenceMS = 840
                         doubaoSilenceMS = 1800
                         doubaoLongCapture = false
-                        doubaoHandsFree = false
-                        doubaoIsolatedAudio = false
-                        doubaoHandsFreeIdleSeconds = 3
                         minimumVoiceMS = 160
                         mergeSeconds = 45
                         beamSize = 5
