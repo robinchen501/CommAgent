@@ -1,7 +1,9 @@
 """Replay short PTT segments into an explicitly selected Doubao input source."""
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import os
 from pathlib import Path
+from queue import Queue
 import subprocess
 import select
 import sys
@@ -34,11 +36,52 @@ class DictationFocusError(RuntimeError):
     """The PTT dictation surface is temporarily unavailable."""
 
 
+class LiveAudioFeed:
+    """Write audio on a worker so the BlackHole reader never waits for the player."""
+
+    def __init__(self, executable):
+        self.process = subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        self.frames = Queue()
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.finished = self.worker.submit(self.write_audio)
+
+    def write_audio(self):
+        with self.process.stdin as stream:
+            while True:
+                chunk = self.frames.get()
+                if chunk is None:
+                    break
+                stream.write(chunk)
+                stream.flush()
+
+    def send(self, chunk):
+        if self.finished.done():
+            self.finished.result()
+        self.frames.put_nowait(chunk)
+
+    def close(self, *, abort=False):
+        self.frames.put_nowait(None)
+        try:
+            if abort:
+                self.process.terminate()
+            self.process.wait(timeout=12)
+            if not abort:
+                self.finished.result(timeout=1)
+                if self.process.returncode:
+                    raise RuntimeError("豆包专用音频输出失败")
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            self.worker.shutdown(wait=True)
+
+
 class DoubaoTranscriber:
-    def __init__(self, runtime):
+    def __init__(self, runtime, isolated=False):
         self.hotkey = (runtime.parent / "PTT 对讲机测试.app" / "Contents" /
                        "Helpers" / "doubao_hotkey")
-        self.play = runtime / "play_blackhole_sample"
+        self.isolated = isolated
+        self.play = self.hotkey.with_name("play_doubao_feed") if isolated else runtime / "play_blackhole_sample"
         if not self.hotkey.is_file() or not self.play.is_file():
             raise RuntimeError("缺少豆包 Fn 或 BlackHole 回放工具")
         if self.invoke(self.hotkey, "--check", check=False).returncode != 0:
@@ -47,7 +90,18 @@ class DoubaoTranscriber:
         if not any(line.startswith("Current input source: com.bytedance.inputmethod.doubaoime")
                    for line in sources.splitlines()):
             raise RuntimeError("请先将系统输入法切换为豆包")
-        verify_audio_routes()
+        self.verify_routes()
+
+    def verify_routes(self):
+        if self.isolated:
+            probe = self.invoke(self.play, "--probe", check=False)
+            if probe.returncode:
+                raise RuntimeError(probe.stderr.strip() or "豆包专用音频设备不可用")
+        else:
+            verify_audio_routes()
+
+    def live_feed(self):
+        return LiveAudioFeed(self.play)
 
     @staticmethod
     def invoke(*command, check=True, timeout=10):
@@ -60,7 +114,7 @@ class DoubaoTranscriber:
         with tempfile.TemporaryDirectory(prefix="ptt-direct-") as directory:
             pcm = Path(directory) / "audio.pcm"
             pcm.write_bytes(audio.astype("<f4", copy=False).tobytes())
-            verify_audio_routes()
+            self.verify_routes()
             marker = "PTT_DIRECT_RETRY_BEGIN" if check_unchanged else "PTT_DIRECT_BEGIN"
             print(marker, flush=True)
             if not self.wait_for_app(stopping, 8):
@@ -79,7 +133,11 @@ class DoubaoTranscriber:
                         try:
                             mode = "正在回放排队语音给豆包（Fn）" if queued else "正在回放给豆包"
                             print(f"{mode} · 请等待草稿确认", flush=True)
-                            self.invoke(self.play, pcm, timeout=duration + 5)
+                            if self.isolated:
+                                with pcm.open("rb") as stream:
+                                    subprocess.run([self.play], stdin=stream, check=True, timeout=duration + 5)
+                            else:
+                                self.invoke(self.play, pcm, timeout=duration + 5)
                             played = True
                         finally:
                             replaying.clear()

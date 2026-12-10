@@ -38,12 +38,19 @@ let args = CommandLine.arguments
 guard (2...3).contains(args.count),
       let seconds = args.count == 3 ? Double(args[2]) : 9,
       (1...120).contains(seconds) else { exit(2) }
+let isolated = args[1] == "--isolated-stream"
 for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice] {
     var route = AudioObjectID(0)
     var routeSize = UInt32(MemoryLayout<AudioObjectID>.size)
     var routeAddress = AudioObjectPropertyAddress(mSelector: selector, mScope: global, mElement: main)
     check(AudioObjectGetPropertyData(system, &routeAddress, 0, nil, &routeSize, &route))
-    guard route == device else { fatalError("Default audio route is not BlackHole") }
+    if isolated {
+        guard !deviceName(route).hasPrefix("BlackHole") else {
+            fatalError("Dedicated mode requires system and media output outside BlackHole")
+        }
+    } else {
+        guard route == device else { fatalError("Default audio route is not BlackHole") }
+    }
 }
 var format = AudioStreamBasicDescription()
 property(kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeInput, &format)
@@ -51,7 +58,7 @@ guard format.mChannelsPerFrame == 2, format.mBytesPerFrame == 8, format.mSampleR
 else { fatalError("Expected interleaved 48 kHz stereo float") }
 let q = DispatchQueue(label: "blackhole-record")
 var io: AudioDeviceIOProcID?
-let streaming = args[1] == "--stream"
+let streaming = args[1] == "--stream" || isolated
 var audio = Data()
 if !streaming { audio.reserveCapacity(Int(seconds * 384_000) + 384_000) }
 let downstream = FileHandle.standardOutput

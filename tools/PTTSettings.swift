@@ -1310,6 +1310,7 @@ struct AudioRoute {
     var input = "无法读取"
     var alerts = "无法读取"
     var blackHoleInstalled = false
+    var doubaoFeedInstalled = false
 
     static func read() -> Self {
         let system = AudioObjectID(kAudioObjectSystemObject)
@@ -1324,9 +1325,19 @@ struct AudioRoute {
             let status = devices.withUnsafeMutableBytes { buffer in
                 AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
             }
-            route.blackHoleInstalled = status == noErr && devices.contains { name(of: $0) == "BlackHole 2ch" }
+            if status == noErr {
+                let names = devices.map { name(of: $0) }
+                route.blackHoleInstalled = names.contains("BlackHole 2ch")
+                route.doubaoFeedInstalled = names.contains("BlackHole 16ch")
+            }
         }
         return route
+    }
+
+    var isolatedReady: Bool {
+        blackHoleInstalled && doubaoFeedInstalled && input == "BlackHole 16ch"
+            && output != "无法读取" && alerts != "无法读取"
+            && !output.hasPrefix("BlackHole") && !alerts.hasPrefix("BlackHole")
     }
 
     func ready(requiresInput: Bool) -> Bool {
@@ -1419,6 +1430,7 @@ struct SettingsView: View {
     @AppStorage("doubaoSilenceMS") private var doubaoSilenceMS = 1800
     @AppStorage("doubaoLongCapture") private var doubaoLongCapture = false
     @AppStorage("doubaoHandsFree") private var doubaoHandsFree = false
+    @AppStorage("doubaoIsolatedAudio") private var doubaoIsolatedAudio = false
     @AppStorage("doubaoHandsFreeIdleSeconds") private var doubaoHandsFreeIdleSeconds = 3
     @AppStorage("minimumVoiceMS") private var minimumVoiceMS = 160
     @AppStorage("mergeSeconds") private var mergeSeconds = 45
@@ -1667,7 +1679,8 @@ struct SettingsView: View {
     private func startSession(thread: String? = nil, typing: TypingTarget? = nil) {
         page = .log
         lastRunWasFormal = thread != nil
-        session.start(phrase: phrase, seconds: seconds, options: testOptions,
+        let options = testOptions + (typing != nil && doubaoHandsFree && doubaoIsolatedAudio ? ["--isolated-audio"] : [])
+        session.start(phrase: phrase, seconds: seconds, options: options,
                       manualDictation: engine == .doubao, automaticDictation: engine == .doubaoAuto,
                       thread: thread, typing: typing, handsFree: typing != nil && doubaoHandsFree)
         if engine == .doubao { dictationFocused = true }
@@ -1675,7 +1688,8 @@ struct SettingsView: View {
 
     private var connection: some View {
         let requiresInput = engine != .local
-        let ready = route.ready(requiresInput: requiresInput)
+        let isolated = engine == .doubaoAuto && doubaoHandsFree && doubaoIsolatedAudio
+        let ready = isolated ? route.isolatedReady : route.ready(requiresInput: requiresInput)
         return VStack(spacing: 14) {
             card("连接状态", icon: "link") {
                 LabeledContent("BlueStacks Air") {
@@ -1699,8 +1713,12 @@ struct SettingsView: View {
                 LabeledContent("系统提示音输出", value: route.alerts)
                 Divider()
                 LabeledContent("BlackHole 2ch", value: route.blackHoleInstalled ? "已检测到" : "未检测到")
-                let expected = requiresInput ? "输入、媒体和提示音需使用 BlackHole 2ch" : "媒体和提示音需使用 BlackHole 2ch"
-                Label(ready ? "音频路由正常" : expected,
+                if isolated {
+                    LabeledContent("豆包专用设备", value: route.doubaoFeedInstalled ? "BlackHole 16ch" : "未检测到 BlackHole 16ch")
+                }
+                let expected = isolated ? "默认输入选 16ch；媒体和提示音输出选扬声器或耳机"
+                    : (requiresInput ? "输入、媒体和提示音需使用 BlackHole 2ch" : "媒体和提示音需使用 BlackHole 2ch")
+                Label(ready ? (isolated ? "设备就绪 · 请验证群语音分流" : "音频路由正常") : expected,
                       systemImage: ready ? "checkmark.circle" : "exclamationmark.circle")
                     .foregroundStyle(ready ? Color.green : .secondary)
                 HStack {
@@ -1781,6 +1799,12 @@ struct SettingsView: View {
                     if engine == .doubaoAuto {
                         Toggle("豆包免按实时上屏", isOn: $doubaoHandsFree)
                         if doubaoHandsFree {
+                            Toggle("蓝叠与豆包使用独立音频通道", isOn: $doubaoIsolatedAudio)
+                            if doubaoIsolatedAudio {
+                                Text("BlueStacks 输出走 BlackHole 2ch，豆包麦克风选 BlackHole 16ch。Mac 媒体和提示音使用扬声器或耳机。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             LabeledContent("免按快捷键", value: TypingTarget.handsFreeShortcutLabel)
                             LabeledContent("静音退出延时") {
                                 Stepper("\(doubaoHandsFreeIdleSeconds) 秒", value: $doubaoHandsFreeIdleSeconds,
@@ -1828,6 +1852,7 @@ struct SettingsView: View {
                         doubaoSilenceMS = 1800
                         doubaoLongCapture = false
                         doubaoHandsFree = false
+                        doubaoIsolatedAudio = false
                         doubaoHandsFreeIdleSeconds = 3
                         minimumVoiceMS = 160
                         mergeSeconds = 45

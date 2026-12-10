@@ -57,6 +57,13 @@ mkdir -p "$build/Contents/Helpers"
 xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -module-cache-path "$build/cache" \
     tools/doubao_hotkey.swift -o "$build/Contents/Helpers/doubao_hotkey"
 sign_code local.ptt.test-settings.doubao-hotkey "$build/Contents/Helpers/doubao_hotkey"
+for helper in capture_ptt_input play_doubao_feed; do
+    source=$helper
+    if [ "$helper" = capture_ptt_input ]; then source=capture_blackhole; fi
+    xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -module-cache-path "$build/cache" \
+        "tools/$source.swift" -o "$build/Contents/Helpers/$helper"
+    sign_code "local.ptt.test-settings.$helper" "$build/Contents/Helpers/$helper"
+done
 rm -rf "$build/cache"
 sign_code local.ptt.test-settings "$build"
 codesign --verify --deep --strict "$build"

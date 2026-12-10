@@ -2,6 +2,7 @@
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import fcntl
 import os
 from pathlib import Path
@@ -117,7 +118,7 @@ def replay_segments(audio, threshold):
 
 def monitor_hands_free(source, threshold, on_signal, end_requested,
                        recording, idle_seconds=3, clock=time.monotonic, pending=None,
-                       queued_idle_seconds=None, minimum_voice_ms=160):
+                       queued_idle_seconds=None, minimum_voice_ms=160, forward_audio=None):
     """Wait for audio before arming the IME, then count one minute without replay."""
     latest = None
     voice_frames = (minimum_voice_ms * FRAMES_PER_SECOND + 999) // 1000
@@ -174,12 +175,18 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                             latest = None
                             print("本段未启动豆包听写 · 等待静音后恢复待命", flush=True)
                         else:
-                            print("听写已开始 · 豆包直接收听 BlackHole", flush=True)
+                            path = "从专用通道送入豆包" if forward_audio else "豆包直接收听 BlackHole"
+                            print(f"听写已开始 · {path}", flush=True)
                     captured = active_frames - 1
                     if not rejected:
-                        recording.extend(b"".join(leading))
+                        initial = b"".join(leading)
+                        recording.extend(initial)
+                        if forward_audio and not queued_round:
+                            forward_audio(initial)
                 elif not rejected:
                     recording.extend(raw)
+                    if forward_audio and not queued_round:
+                        forward_audio(raw)
                 quiet_frames = 0 if audible else quiet_frames + 1
                 captured += 1
                 if rejected:
@@ -195,19 +202,53 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
     return "queued" if queued_round and captured else "timeout"
 
 
+@contextmanager
+def buffer_capture(source, pending):
+    """Keep receiving BlackHole 2ch while a different device is playing."""
+    finished = Event()
+
+    def collect():
+        while not finished.is_set():
+            if select.select([source], [], [], 0.1)[0]:
+                data = os.read(source.fileno(), 65536)
+                if not data:
+                    raise RuntimeError("BlackHole capture stopped")
+                pending.extend(data)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        future = worker.submit(collect)
+        try:
+            yield
+        finally:
+            finished.set()
+            future.result()
+
+
 def run_hands_free(args, doubao):
-    child = subprocess.Popen([RUNTIME / "capture_blackhole", "--stream"], stdout=subprocess.PIPE)
+    isolated = args.isolated_audio
+    capture = ([doubao.play.with_name("capture_ptt_input"), "--isolated-stream"] if isolated
+               else [RUNTIME / "capture_blackhole", "--stream"])
+    child = subprocess.Popen(capture, stdout=subprocess.PIPE)
     armed = False
     pending = bytearray()
+    feed = None
 
     def on_signal(buffered_audio):
-        nonlocal armed
+        nonlocal armed, feed
         print("检测到对讲语音 · 正在触发豆包免按", flush=True)
         print("PTT_HANDSFREE_BEGIN", flush=True)
         reply = doubao.wait_for_app_message(args.stopping, 8, drain_audio=child.stdout,
                                             buffered_audio=buffered_audio)
         armed = reply == "OK"
+        if armed and isolated:
+            feed = doubao.live_feed()
+            # Give the activated input method a short silent lead before the cached speech.
+            feed.send(bytes(12 * FRAME_BYTES))
         return reply
+
+    def forward_audio(chunk):
+        if feed is not None:
+            feed.send(chunk)
 
     def end_requested():
         return bool(select.select([sys.stdin], [], [], 0)[0]) and doubao.read_control_message() == "END"
@@ -236,6 +277,7 @@ def run_hands_free(args, doubao):
                 child.stdout, args.threshold, on_signal, end_requested, recording,
                 idle_seconds=args.hands_free_idle_seconds, pending=pending,
                 queued_idle_seconds=args.silence_ms / 1000, minimum_voice_ms=args.minimum_voice_ms,
+                forward_audio=forward_audio if isolated else None,
             )
             if result == "skipped":
                 # The bytes left after the quiet boundary belong to the next listening round.
@@ -251,6 +293,10 @@ def run_hands_free(args, doubao):
             elif armed:
                 print("免按听写已结束 · 未收到完整音频", flush=True)
             reply = None
+            if feed is not None:
+                closing_feed, feed = feed, None
+                with buffer_capture(child.stdout, pending):
+                    closing_feed.close()
             if armed:
                 end_round()
                 reply = doubao.wait_for_app_message(args.stopping, 30, ignore_end=True,
@@ -260,31 +306,41 @@ def run_hands_free(args, doubao):
             if (result == "queued" or reply == "NO_TEXT") and not args.stopping.is_set():
                 clips = replay_segments(np.frombuffer(recording, dtype="<f4"), args.threshold)
                 if clips:
-                    # Stop the capture producer before replaying to the same audio device.
-                    stop_capture()
-                    if reply == "NO_TEXT":
-                        print("免按未写入文字 · 用本轮音频补听一次", flush=True)
-                    complete = True
-                    for index, clip in enumerate(clips, 1):
-                        if args.stopping.is_set():
-                            break
-                        success = doubao.dictate_in_target(clip, Event(), args.stopping,
-                                                           complete and index == len(clips),
-                                                           check_unchanged=reply == "NO_TEXT" and index == 1,
-                                                           queued=result == "queued")
-                        complete = complete and success
-                        if index == 1 and not success:
-                            break
-                    if not complete and not args.stopping.is_set():
-                        mode = "排队回放" if result == "queued" else "补听"
-                        print(f"{mode}未完整成功 · 已保留草稿", flush=True)
+                    if not isolated:
+                        # The legacy mode shares the device with the player.
+                        stop_capture()
+                    background = buffer_capture(child.stdout, pending) if isolated else nullcontext()
+                    with background:
+                        if reply == "NO_TEXT":
+                            print("免按未写入文字 · 用本轮音频补听一次", flush=True)
+                        complete = True
+                        for index, clip in enumerate(clips, 1):
+                            if args.stopping.is_set():
+                                break
+                            success = doubao.dictate_in_target(
+                                clip, Event(), args.stopping, complete and index == len(clips),
+                                check_unchanged=reply == "NO_TEXT" and index == 1,
+                                queued=result == "queued",
+                            )
+                            complete = complete and success
+                            if index == 1 and not success:
+                                break
+                        if not complete and not args.stopping.is_set():
+                            mode = "排队回放" if result == "queued" else "补听"
+                            print(f"{mode}未完整成功 · 已保留草稿", flush=True)
                     if args.stopping.is_set():
                         return
-                    del pending[len(pending) // FRAME_BYTES * FRAME_BYTES:]
-                    child = subprocess.Popen([RUNTIME / "capture_blackhole", "--stream"], stdout=subprocess.PIPE)
+                    if not isolated:
+                        del pending[len(pending) // FRAME_BYTES * FRAME_BYTES:]
+                        child = subprocess.Popen(capture, stdout=subprocess.PIPE)
+
     finally:
-        end_round()
-        stop_capture()
+        try:
+            if feed is not None:
+                feed.close(abort=True)
+        finally:
+            end_round()
+            stop_capture()
 
 
 def run(args):
@@ -364,7 +420,7 @@ def run(args):
     if args.doubao_auto:
         from ptt_doubao import DictationFocusError, DoubaoTranscriber
 
-        doubao = DoubaoTranscriber(RUNTIME)
+        doubao = DoubaoTranscriber(RUNTIME, isolated=args.isolated_audio)
         if args.hands_free:
             run_hands_free(args, doubao)
             return
@@ -485,6 +541,8 @@ def main():
                         help="Replay audio for native Doubao dictation in the selected editor")
     parser.add_argument("--hands-free", action="store_true",
                         help="Use live BlackHole audio in the native Doubao hands-free editor")
+    parser.add_argument("--isolated-audio", action="store_true",
+                        help="Capture BlackHole 2ch and send live and replay audio to BlackHole 16ch")
     parser.add_argument("--hands-free-idle-seconds", type=int, default=3,
                         help="End hands-free dictation after this many seconds of silence")
     parser.add_argument("--long-capture", action="store_true",
@@ -503,6 +561,8 @@ def main():
         parser.error("--thread requires a Codex chat UUID")
     if not 1 <= args.hands_free_idle_seconds <= 15:
         parser.error("--hands-free-idle-seconds must be between 1 and 15")
+    if args.isolated_audio and not args.hands_free:
+        parser.error("--isolated-audio requires --hands-free")
     if args.hands_free and (not args.live_typing or args.long_capture):
         parser.error("--hands-free requires live typing and replaces recording/replay")
     if args.long_capture and not args.doubao_auto:
