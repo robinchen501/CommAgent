@@ -116,39 +116,47 @@ def replay_segments(audio, threshold):
     return segments
 
 
-class PTTPressTone:
-    """Recognize the measured press chime while rejecting the nearly pure release tone."""
+class PTTChime:
+    """Distinguish the press chime's side peaks from the nearly pure release tone."""
+
+    max_frames = 5
 
     def __init__(self):
         self.frames = []
 
     def observe(self, mono, level):
         if level >= 0.001:
-            if len(self.frames) < 6:
+            if len(self.frames) <= self.max_frames:
                 self.frames.append(mono)
-            return False
+            return None, 0
 
         frames, self.frames = self.frames, []
-        if not 3 <= len(frames) <= 5:
-            return False
+        if not 3 <= len(frames) <= self.max_frames:
+            return None, 0
         audio = np.concatenate(frames)
         power = np.abs(np.fft.rfft(audio * np.hanning(audio.size), n=4096)) ** 2
-        return self.matches(power)
+        return self.classify(power), len(frames)
 
     @staticmethod
-    def matches(power):
+    def classify(power):
         # At 48 kHz, bin 75 is about 879 Hz; the press tone has peaks 35 Hz on either side.
         center = int(np.argmax(power))
         if center != 75:
-            return False
+            return None
         strength = power[center]
         if not np.isfinite(strength) or strength <= 0:
-            return False
-        for side in (center - 3, center + 3):
-            ratio = power[side] / strength
-            if not 0.06 <= ratio <= 0.32 or power[side] <= max(power[side - 1], power[side + 1]):
-                return False
-        return max(np.max(power[:68]), np.max(power[83:])) < 0.045 * strength
+            return None
+        if max(np.max(power[:68]), np.max(power[83:])) >= 0.045 * strength:
+            return None
+        sides = (center - 3, center + 3)
+        ratios = [power[side] / strength for side in sides]
+        if max(ratios) <= 0.018:
+            return "release"
+        if all(0.06 <= ratio <= 0.32
+               and power[side] > max(power[side - 1], power[side + 1])
+               for side, ratio in zip(sides, ratios)):
+            return "press"
+        return None
 
 
 def monitor_hands_free(source, threshold, on_signal, end_requested,
@@ -171,13 +179,20 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
     quiet_frames = 0
     after_press_voice_frames = max(voice_frames, 6)
     leading = deque(maxlen=after_press_voice_frames + 7)
-    press_tone = PTTPressTone() if forward_audio is not None else None
+    chime = PTTChime() if forward_audio is not None else None
     waiting_for_speech = False
+    trailing = deque()
+
+    def finish(reason):
+        if trailing:
+            forward_audio(b"".join(trailing))
+        return reason
+
     with selectors.DefaultSelector() as reads:
         reads.register(source, selectors.EVENT_READ)
         while latest is None or clock() < latest:
             if captured and not queued_round and not rejected and end_requested():
-                return "ending"
+                return finish("ending")
             if len(pending) < FRAME_BYTES:
                 if not reads.select(timeout=0.25):
                     continue
@@ -194,13 +209,19 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                 mono = frame.reshape(-1, 2).mean(axis=1, dtype=np.float32)
                 level = float(np.sqrt(np.mean(mono ** 2))) if np.isfinite(mono).all() else 0
                 audible = level > threshold
+                tone, tone_frames = chime.observe(mono, level) if chime is not None else (None, 0)
+                if captured and not queued_round and not rejected and tone == "release":
+                    if not waiting_for_speech and len(trailing) >= tone_frames:
+                        for _ in range(tone_frames):
+                            trailing.pop()
+                        del recording[-tone_frames * FRAME_BYTES:]
+                    return finish("released")
                 if captured == 0:
                     leading.append(raw)
                     if active_frames == 0:
                         queued_round = from_queue
                     active_frames = active_frames + 1 if audible else 0
-                    pressed = press_tone is not None and press_tone.observe(mono, level)
-                    if pressed:
+                    if tone == "press":
                         leading.clear()
                         active_frames = 0
                         if queued_round:
@@ -241,7 +262,10 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                 elif not rejected:
                     recording.extend(raw)
                     if forward_audio and not queued_round:
-                        forward_audio(raw)
+                        # Hold up to a chime length so the release sound need not reach Doubao.
+                        trailing.append(raw)
+                        if len(trailing) > PTTChime.max_frames:
+                            forward_audio(trailing.popleft())
                 quiet_frames = 0 if audible else quiet_frames + 1
                 captured += 1
                 if rejected:
@@ -251,10 +275,10 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                 if not queued_round and captured % (15 * FRAMES_PER_SECOND) == 0:
                     print(f"免按听写 · {captured // FRAMES_PER_SECOND}/60 秒", flush=True)
                 if quiet_frames >= (queued_idle_frames if queued_round else idle_frames):
-                    return "queued" if queued_round else "idle"
+                    return finish("queued" if queued_round else "idle")
                 if captured == LONG_CAPTURE_SECONDS * FRAMES_PER_SECOND:
-                    return "queued" if queued_round and captured else "limit"
-    return "queued" if queued_round and captured else "timeout"
+                    return finish("queued" if queued_round else "limit")
+    return finish("queued" if queued_round and captured else "timeout")
 
 
 @contextmanager
@@ -341,6 +365,8 @@ def run_hands_free(args, doubao):
                 print("排队语音已录完 · 正在准备豆包 Fn 回放", flush=True)
             elif result == "ending":
                 print("免按听写 · 检测到结束词，正在退出听写", flush=True)
+            elif result == "released":
+                print("识别到 PTT 松开滴声 · 正在结束豆包免按", flush=True)
             elif result == "idle":
                 print(f"免按听写 · 连续静音 {args.hands_free_idle_seconds} 秒，正在退出听写", flush=True)
             elif result == "limit":
