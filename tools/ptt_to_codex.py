@@ -116,9 +116,14 @@ def replay_segments(audio, threshold):
 
 
 def monitor_hands_free(source, threshold, on_signal, end_requested,
-                       recording, idle_seconds=3, clock=time.monotonic, pending=None):
+                       recording, idle_seconds=3, clock=time.monotonic, pending=None,
+                       queued_idle_seconds=None):
     """Wait for audio before arming the IME, then count one minute without replay."""
     latest = None
+    idle_frames = idle_seconds * FRAMES_PER_SECOND
+    queued_idle_frames = idle_frames
+    if queued_idle_seconds is not None:
+        queued_idle_frames = min(idle_frames, queued_idle_seconds * FRAMES_PER_SECOND)
     if pending is None:
         pending = bytearray()
     queued_bytes = len(pending)
@@ -177,13 +182,13 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                 quiet_frames = 0 if audible else quiet_frames + 1
                 captured += 1
                 if rejected:
-                    if quiet_frames >= idle_seconds * FRAMES_PER_SECOND:
+                    if quiet_frames >= idle_frames:
                         return "skipped"
                     continue
                 if not queued_round and captured % (15 * FRAMES_PER_SECOND) == 0:
                     print(f"免按听写 · {captured // FRAMES_PER_SECOND}/60 秒", flush=True)
-                if quiet_frames >= idle_seconds * FRAMES_PER_SECOND:
-                    return "queued" if queued_round and captured else "idle"
+                if quiet_frames >= (queued_idle_frames if queued_round else idle_frames):
+                    return "queued" if queued_round else "idle"
                 if captured == LONG_CAPTURE_SECONDS * FRAMES_PER_SECOND:
                     return "queued" if queued_round and captured else "limit"
     return "queued" if queued_round and captured else "timeout"
@@ -226,13 +231,16 @@ def run_hands_free(args, doubao):
         while not args.stopping.is_set():
             print("免按已待命 · 等待 BlackHole 收到对讲语音", flush=True)
             recording = bytearray()
-            result = monitor_hands_free(child.stdout, args.threshold, on_signal, end_requested,
-                                       recording, idle_seconds=args.hands_free_idle_seconds, pending=pending)
+            result = monitor_hands_free(
+                child.stdout, args.threshold, on_signal, end_requested, recording,
+                idle_seconds=args.hands_free_idle_seconds, pending=pending,
+                queued_idle_seconds=args.silence_ms / 1000,
+            )
             if result == "skipped":
                 # The bytes left after the quiet boundary belong to the next listening round.
                 continue
             if result == "queued":
-                print("正在处理排队语音 · 回放给豆包", flush=True)
+                print("排队语音已录完 · 正在准备豆包 Fn 回放", flush=True)
             elif result == "ending":
                 print("免按听写 · 检测到结束词，正在退出听写", flush=True)
             elif result == "idle":
@@ -261,12 +269,14 @@ def run_hands_free(args, doubao):
                             break
                         success = doubao.dictate_in_target(clip, Event(), args.stopping,
                                                            complete and index == len(clips),
-                                                           check_unchanged=reply == "NO_TEXT" and index == 1)
+                                                           check_unchanged=reply == "NO_TEXT" and index == 1,
+                                                           queued=result == "queued")
                         complete = complete and success
                         if index == 1 and not success:
                             break
                     if not complete and not args.stopping.is_set():
-                        print("补听未完整成功 · 已保留草稿", flush=True)
+                        mode = "排队回放" if result == "queued" else "补听"
+                        print(f"{mode}未完整成功 · 已保留草稿", flush=True)
                     if args.stopping.is_set():
                         return
                     del pending[len(pending) // FRAME_BYTES * FRAME_BYTES:]

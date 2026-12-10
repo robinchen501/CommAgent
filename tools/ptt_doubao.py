@@ -54,7 +54,8 @@ class DoubaoTranscriber:
         return subprocess.run(command, check=check, timeout=timeout,
                               capture_output=True, text=True)
 
-    def dictate_in_target(self, audio, replaying, stopping, allow_ending=True, check_unchanged=False):
+    def dictate_in_target(self, audio, replaying, stopping, allow_ending=True,
+                          check_unchanged=False, *, queued=False):
         """Replay a segment while the App operates the native IME in the chosen editor."""
         with tempfile.TemporaryDirectory(prefix="ptt-direct-") as directory:
             pcm = Path(directory) / "audio.pcm"
@@ -76,13 +77,17 @@ class DoubaoTranscriber:
                     if ready:
                         replaying.set()
                         try:
-                            print("正在回放给豆包 · 请等回放结束", flush=True)
+                            mode = "正在回放排队语音给豆包（Fn）" if queued else "正在回放给豆包"
+                            print(f"{mode} · 请等待草稿确认", flush=True)
                             self.invoke(self.play, pcm, timeout=duration + 5)
                             played = True
                         finally:
                             replaying.clear()
-                        print("回放结束 · 可以继续说下一段", flush=True)
-                        stopping.wait(max(0, max(6.5, duration + 2.5) - (time.monotonic() - started)))
+                        print("音频回放结束 · 正在确认写入结果", flush=True)
+                        if not queued:
+                            stopping.wait(max(0, max(6.5, duration + 2.5) - (time.monotonic() - started)))
+                        # The player already drains its output before returning. For queued clips,
+                        # release Fn now and let the App wait for the editor text to settle.
             finally:
                 marker = "PTT_DIRECT_END" if allow_ending and played else "PTT_DIRECT_END_MORE"
                 print(marker, flush=True)
