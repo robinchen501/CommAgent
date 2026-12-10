@@ -28,8 +28,8 @@ CODEX = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.ap
 FRAME_SAMPLES = 960
 FRAME_BYTES = FRAME_SAMPLES * 8
 FRAMES_PER_SECOND = 50
-PTT_CHIME_DEBOUNCE_SECONDS = 0.25
-PTT_CHIME_PAIR_WINDOW_SECONDS = 60
+PTT_CHIME_DEBOUNCE_SECONDS = 0.30
+PTT_RELEASE_GUARD_FRAMES = 12
 LONG_CAPTURE_SECONDS = 60
 DOUBAO_SEGMENT_SECONDS = 12
 
@@ -118,94 +118,140 @@ def replay_segments(audio, threshold):
     return segments
 
 
+def _orthonormal_tone_basis(samples, frequencies):
+    t = np.arange(samples, dtype=np.float64) / 48_000
+    columns = [fn(2 * np.pi * hz * t) for hz in frequencies for fn in (np.sin, np.cos)]
+    basis, _ = np.linalg.qr(np.column_stack(columns))
+    return basis.astype(np.float32)
+
+
 class PTTChime:
-    """Distinguish the press chime's side peaks from the nearly pure release tone."""
+    """Detect ~879 Hz press/release chimes with 5 ms-stepped 40/60 ms sliding FFT band checks."""
 
     max_frames = 5
-    # Independent 20 ms windows tolerate a chime straddling the capture's frame boundaries.
-    _phase = 2 * np.pi * 879 * np.arange(FRAME_SAMPLES) / 48_000
-    _carrier = np.vstack((np.sin(_phase), np.cos(_phase)))
+    step_samples = FRAME_SAMPLES // 4  # 5 ms step (240 samples)
+    press_windows = (FRAME_SAMPLES * 3, FRAME_SAMPLES * 2)  # 60 ms and 40 ms
+    release_window = FRAME_SAMPLES * 3  # 60 ms
+    _windows = {
+        size: np.hanning(size).astype(np.float32)
+        for size in (FRAME_SAMPLES * 2, FRAME_SAMPLES * 3)
+    }
+    _q1_band = _orthonormal_tone_basis(FRAME_SAMPLES, (844.0, 868.0, 879.0, 890.0, 914.0))
 
     def __init__(self):
-        self.frames = []
+        self.buffer = np.zeros(0, dtype=np.float32)
+        self.diag_history = deque(maxlen=75)
 
-    def observe(self, mono, level, *, check_press=False, check_pair=False):
-        if level >= 0.001:
-            if len(self.frames) <= self.max_frames:
-                self.frames.append(mono)
-            # Check during the chime so immediate speech does not hide the press.
-            if check_press and 4 <= len(self.frames) <= self.max_frames:
-                if self.analyze(self.frames) == "press" or self.shifted_press(mono):
-                    length = len(self.frames)
-                    self.frames.clear()
-                    return "press", length
-            if check_pair and 3 <= len(self.frames) <= self.max_frames:
-                if all(self.carrier_share(frame) >= 0.78 for frame in self.frames[-3:]):
-                    length = len(self.frames)
-                    self.frames.clear()
-                    return "paired-press", length
-            return None, 0
+    def reset(self):
+        self.buffer = np.zeros(0, dtype=np.float32)
+        self.diag_history.clear()
 
-        frames, self.frames = self.frames, []
-        if not 3 <= len(frames) <= self.max_frames:
-            return None, 0
-        kind = self.analyze(frames)
-        if kind is None and check_press and 3 <= len(frames) <= 4 and self.shifted_press(mono, frames):
-            kind = "press"
-        return kind, len(frames)
-
-    @classmethod
-    def carrier_share(cls, frame):
-        energy = float(np.sum(frame * frame))
-        if energy <= 0:
-            return 0
-        projections = np.sum(cls._carrier * frame, axis=1)
-        return float(np.sum(projections * projections)) * 2 / (FRAME_SAMPLES * energy)
-
-    def shifted_press(self, mono, frames=None):
-        # The Core Audio callback and the remote chime start on independent clocks.
-        # Shift the analysis by half a 20 ms frame before deciding it is a different sound.
-        if frames is None:
-            frames = self.frames[:-1]
-        half = FRAME_SAMPLES // 2
-        if len(frames) < 3:
-            return False
-        samples = np.concatenate([frames[0][half:], *frames[1:], mono[:half]])
-        return self.analyze((samples,)) == "press"
-
-    @classmethod
-    def analyze(cls, frames):
-        audio = np.concatenate(frames)
-        power = np.abs(np.fft.rfft(audio * np.hanning(audio.size), n=4096)) ** 2
-        return cls.classify(power)
+    def pop_diagnostic(self):
+        if not self.diag_history:
+            return None
+        candidates = [item for item in self.diag_history if item is not None]
+        self.diag_history.clear()
+        return max(candidates, key=lambda item: item[2]) if candidates else None
 
     @staticmethod
-    def classify(power):
-        # At 48 kHz, bin 75 is about 879 Hz; the press tone has peaks 35 Hz on either side.
+    def _subspace_share(samples, basis):
+        energy = float(np.dot(samples, samples))
+        if energy <= 0:
+            return 0.0
+        projection = samples @ basis
+        return float(np.dot(projection, projection)) / energy
+
+    @classmethod
+    def is_tone_frame(cls, mono, level):
+        return level >= 0.001 and cls._subspace_share(mono, cls._q1_band) >= 0.70
+
+    def observe(self, mono, level, *, check_press=False, check_release=False):
+        keep = FRAME_SAMPLES * (self.max_frames - 1)
+        self.buffer = np.concatenate((self.buffer[-keep:], mono)) if self.buffer.size else mono.copy()
+        if not (check_press or check_release):
+            return None, 0
+
+        if check_press:
+            best_frame_diag = None
+            for win_samples in self.press_windows:
+                if self.buffer.size < win_samples:
+                    continue
+                base_frames = win_samples // FRAME_SAMPLES
+                for step_index in range(4):
+                    offset = step_index * self.step_samples
+                    end = self.buffer.size - offset
+                    if end < win_samples:
+                        break
+                    matched, diag = self._check_press_window(self.buffer[end - win_samples:end])
+                    if diag is not None and (best_frame_diag is None or diag[2] > best_frame_diag[2]):
+                        best_frame_diag = diag
+                    if matched:
+                        self.reset()
+                        return "press", base_frames + int(offset > 0)
+            self.diag_history.append(best_frame_diag)
+
+        if check_release and self.buffer.size >= self.release_window:
+            base_frames = self.release_window // FRAME_SAMPLES
+            for step_index in range(4):
+                offset = step_index * self.step_samples
+                end = self.buffer.size - offset
+                if end < self.release_window:
+                    break
+                if self._is_release_window(self.buffer[end - self.release_window:end]):
+                    self.reset()
+                    return "release", base_frames + int(offset > 0)
+
+        return None, 0
+
+    @classmethod
+    def _check_press_window(cls, samples):
+        n = samples.size
+        rms = float(np.sqrt(float(np.dot(samples, samples)) / n))
+        if rms < 0.0008:
+            return False, None
+        half = n // 2
+        if (np.sqrt(float(np.dot(samples[:half], samples[:half])) / half) < 0.0006
+                or np.sqrt(float(np.dot(samples[half:], samples[half:])) / (n - half)) < 0.0006):
+            return False, None
+        power = np.abs(np.fft.rfft(samples * cls._windows[n], n=4096)) ** 2
+        total = float(np.sum(power))
+        if not np.isfinite(total) or total <= 0:
+            return False, None
+        center = int(np.argmax(power))
+        strength = float(power[center])
+        if strength <= 0:
+            return False, None
+        lo = max(0, center - 6)
+        hi = min(len(power), center + 7)
+        band_share = float(np.sum(power[lo:hi])) / total
+        oob = max(float(np.max(power[:max(1, lo - 1)])), float(np.max(power[min(len(power) - 1, hi + 1):])))
+        oob_ratio = oob / strength
+        peak_hz = int(round(center * 48_000 / 4096))
+        diag = (peak_hz, rms, band_share, oob_ratio) if 68 <= center <= 82 else None
+        matched = 73 <= center <= 77 and band_share >= 0.80 and oob_ratio < 0.060
+        return matched, diag
+
+    @classmethod
+    def _is_release_window(cls, samples):
+        n = samples.size
+        if np.sqrt(float(np.dot(samples, samples)) / n) < 0.001:
+            return False
+        for index in range(n // FRAME_SAMPLES):
+            segment = samples[index * FRAME_SAMPLES:(index + 1) * FRAME_SAMPLES]
+            seg_rms = np.sqrt(float(np.dot(segment, segment)) / FRAME_SAMPLES)
+            if seg_rms < 0.0007 or cls._subspace_share(segment, cls._q1_band) < 0.75:
+                return False
+        power = np.abs(np.fft.rfft(samples * cls._windows[n], n=4096)) ** 2
         center = int(np.argmax(power))
         if not 74 <= center <= 76:
-            return None
-        strength = power[center]
+            return False
+        strength = float(power[center])
         if not np.isfinite(strength) or strength <= 0:
-            return None
-        if max(np.max(power[:68]), np.max(power[83:])) >= 0.045 * strength:
-            return None
-        sides = (center - 3, center + 3)
-        ratios = [power[side] / strength for side in sides]
-        if max(ratios) <= 0.018:
-            return "release"
-        # Restrict matches to symmetrical, distinct side peaks near ±35 Hz.
-        side_peaks = []
-        for direction in (-1, 1):
-            candidates = [center + direction * offset for offset in (2, 3, 4)]
-            peaks = [index for index in candidates
-                     if power[index] > max(power[index - 1], power[index + 1])]
-            if not peaks:
-                return None
-            side_peaks.append(max(power[index] for index in peaks) / strength)
-        if all(0.055 <= ratio <= 0.35 for ratio in side_peaks) and min(side_peaks) >= max(side_peaks) * 0.5:
-            return "press"
-        return None
+            return False
+        if max(float(np.max(power[:68])), float(np.max(power[83:]))) >= 0.038 * strength:
+            return False
+        ratios = (power[center - 3] / strength, power[center + 3] / strength)
+        return max(ratios) <= 0.018
 
 
 def monitor_hands_free(source, threshold, on_signal, end_requested,
@@ -260,36 +306,44 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                 mono = frame.reshape(-1, 2).mean(axis=1, dtype=np.float32)
                 level = float(np.sqrt(np.mean(mono ** 2))) if np.isfinite(mono).all() else 0
                 audible = level > threshold
-                pair_window = False
-                if captured == 0 and last_release_at is not None and not from_queue:
-                    elapsed = clock() - last_release_at
-                    pair_window = PTT_CHIME_DEBOUNCE_SECONDS <= elapsed <= PTT_CHIME_PAIR_WINDOW_SECONDS
-                tone, tone_frames = (chime.observe(mono, level, check_press=captured == 0, check_pair=pair_window)
-                                     if chime is not None else (None, 0))
-                if captured and not queued_round and not rejected and tone == "release":
-                    if not waiting_for_speech and len(trailing) >= tone_frames:
-                        for _ in range(tone_frames):
+                in_debounce = (last_release_at is not None
+                               and (clock() - last_release_at) < PTT_CHIME_DEBOUNCE_SECONDS)
+                can_check_press = captured == 0 and not from_queue and not in_debounce
+                can_check_release = captured > PTT_RELEASE_GUARD_FRAMES and not queued_round and not rejected
+                tone, tone_frames = (
+                    chime.observe(mono, level, check_press=can_check_press, check_release=can_check_release)
+                    if chime is not None else (None, 0)
+                )
+                if can_check_release and tone == "release":
+                    prior_chime_frames = min(len(trailing), max(0, tone_frames - 1))
+                    if not waiting_for_speech and prior_chime_frames:
+                        for _ in range(prior_chime_frames):
                             trailing.pop()
-                        del recording[-tone_frames * FRAME_BYTES:]
+                        del recording[-prior_chime_frames * FRAME_BYTES:]
                     return finish("released")
                 if captured == 0:
                     leading.append(raw)
                     if active_frames == 0:
                         queued_round = from_queue
                     active_frames = active_frames + 1 if audible else 0
-                    paired_press = pair_window and tone in ("release", "paired-press")
-                    if tone == "press" or paired_press:
+                    if tone == "press":
                         leading.clear()
                         active_frames = 0
                         if queued_round:
                             continue
                         waiting_for_speech = True
-                        if paired_press:
-                            print("上轮已确认松开 · 本轮匹配到短滴声，提前唤起豆包", flush=True)
-                        else:
-                            print("识别到 PTT 按下滴声 · 提前唤起豆包", flush=True)
+                        print("识别到 PTT 按下滴声 · 提前唤起豆包", flush=True)
                     elif active_frames < voice_frames:
                         continue
+                    else:
+                        if not queued_round and chime is not None:
+                            diag = chime.pop_diagnostic()
+                            if diag is not None:
+                                hz, rms, share, oob = diag
+                                print(f"未检出按下滴声（前导候选 {hz} Hz, RMS={rms:.4f}, 频带占比={share:.2f}, 带外比={oob:.3f}）",
+                                      flush=True)
+                            else:
+                                print("未检出按下滴声（前导无 ~879 Hz 窄带信号）", flush=True)
                     latest = clock() + LONG_CAPTURE_SECONDS + 5
                     if queued_round:
                         print("检测到收尾期间的对讲语音 · 已排队", flush=True)
@@ -312,6 +366,10 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                         if forward_audio and not queued_round:
                             forward_audio(initial)
                 elif waiting_for_speech and not rejected:
+                    if active_frames == 0 and captured <= 6 and chime is not None and chime.is_tone_frame(mono, level):
+                        quiet_frames = 0
+                        captured += 1
+                        continue
                     leading.append(raw)
                     active_frames = active_frames + 1 if audible else 0
                     if active_frames >= after_press_voice_frames:
