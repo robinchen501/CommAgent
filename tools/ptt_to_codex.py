@@ -116,6 +116,41 @@ def replay_segments(audio, threshold):
     return segments
 
 
+class PTTPressTone:
+    """Recognize the measured press chime while rejecting the nearly pure release tone."""
+
+    def __init__(self):
+        self.frames = []
+
+    def observe(self, mono, level):
+        if level >= 0.001:
+            if len(self.frames) < 6:
+                self.frames.append(mono)
+            return False
+
+        frames, self.frames = self.frames, []
+        if not 3 <= len(frames) <= 5:
+            return False
+        audio = np.concatenate(frames)
+        power = np.abs(np.fft.rfft(audio * np.hanning(audio.size), n=4096)) ** 2
+        return self.matches(power)
+
+    @staticmethod
+    def matches(power):
+        # At 48 kHz, bin 75 is about 879 Hz; the press tone has peaks 35 Hz on either side.
+        center = int(np.argmax(power))
+        if center != 75:
+            return False
+        strength = power[center]
+        if not np.isfinite(strength) or strength <= 0:
+            return False
+        for side in (center - 3, center + 3):
+            ratio = power[side] / strength
+            if not 0.06 <= ratio <= 0.32 or power[side] <= max(power[side - 1], power[side + 1]):
+                return False
+        return max(np.max(power[:68]), np.max(power[83:])) < 0.045 * strength
+
+
 def monitor_hands_free(source, threshold, on_signal, end_requested,
                        recording, idle_seconds=3, clock=time.monotonic, pending=None,
                        queued_idle_seconds=None, minimum_voice_ms=160, forward_audio=None):
@@ -134,7 +169,10 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
     captured = 0
     active_frames = 0
     quiet_frames = 0
-    leading = deque(maxlen=voice_frames + 7)
+    after_press_voice_frames = max(voice_frames, 6)
+    leading = deque(maxlen=after_press_voice_frames + 7)
+    press_tone = PTTPressTone() if forward_audio is not None else None
+    waiting_for_speech = False
     with selectors.DefaultSelector() as reads:
         reads.register(source, selectors.EVENT_READ)
         while latest is None or clock() < latest:
@@ -154,13 +192,22 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                 frame = np.frombuffer(raw, dtype="<f4")
                 del pending[:FRAME_BYTES]
                 mono = frame.reshape(-1, 2).mean(axis=1, dtype=np.float32)
-                audible = np.isfinite(mono).all() and np.sqrt(np.mean(mono ** 2)) > threshold
+                level = float(np.sqrt(np.mean(mono ** 2))) if np.isfinite(mono).all() else 0
+                audible = level > threshold
                 if captured == 0:
                     leading.append(raw)
                     if active_frames == 0:
                         queued_round = from_queue
                     active_frames = active_frames + 1 if audible else 0
-                    if active_frames < voice_frames:
+                    pressed = press_tone is not None and press_tone.observe(mono, level)
+                    if pressed:
+                        leading.clear()
+                        active_frames = 0
+                        if queued_round:
+                            continue
+                        waiting_for_speech = True
+                        print("识别到 PTT 按下滴声 · 提前唤起豆包", flush=True)
+                    elif active_frames < voice_frames:
                         continue
                     latest = clock() + LONG_CAPTURE_SECONDS + 5
                     if queued_round:
@@ -177,12 +224,20 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                         else:
                             path = "从专用通道送入豆包" if forward_audio else "豆包直接收听 BlackHole"
                             print(f"听写已开始 · {path}", flush=True)
-                    captured = active_frames - 1
-                    if not rejected:
+                    captured = max(0, active_frames - 1)
+                    if not rejected and not waiting_for_speech:
                         initial = b"".join(leading)
                         recording.extend(initial)
                         if forward_audio and not queued_round:
                             forward_audio(initial)
+                elif waiting_for_speech and not rejected:
+                    leading.append(raw)
+                    active_frames = active_frames + 1 if audible else 0
+                    if active_frames >= after_press_voice_frames:
+                        waiting_for_speech = False
+                        initial = b"".join(leading)
+                        recording.extend(initial)
+                        forward_audio(initial)
                 elif not rejected:
                     recording.extend(raw)
                     if forward_audio and not queued_round:
