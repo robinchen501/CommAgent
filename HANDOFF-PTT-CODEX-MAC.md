@@ -62,8 +62,13 @@ env ANDROID_HOME="$lab/sdk" ANDROID_SDK_ROOT="$lab/sdk" \
 
 ### 下一步待办
 
-1. 实机复测新版「自动（按当前群名）」启动与 879 Hz 松开滴声加速收尾；
-2. 正式在 Swift 设置页提供 Android 35 实时取音开关（替代 `.ptt-runtime/avd-lab/use-live` 文件开关），并按 [PLAN-NEXT-PHASES.md](PLAN-NEXT-PHASES.md) 推进多群自动跟随与长时稳定性测试。
+- **优化 1–5 已于 `6e4d587` 及最新提交落地**：
+  1. 实时首字延迟优化（`DOUBAO_ARM_LEAD_SECONDS = 0.28 s`、`1.20×` 温和追平缓冲、句首 879 Hz 按下滴声剥离）；
+  2. App 内可自定义开关「播放发送与异常提示音」（含试听，发送成功 `Tink`、切群 `Pop`、失败/跳过 `Basso`）；
+  3. App 内正式开关「使用 Android 35 实时取音（无外放）」与一键「启动模拟器」按钮；
+  4. `scrcpy` 断流指数退避自动重连 + `remote_submix` 音量自动保底；
+  5. **多群自动跟随（方案 B，阶段 2a–2d）**：实测小米对讲机在非当前群来语音时会在 `logcat`（`LogUtils-A`）实时输出 `MediaHelper onSpeakEvent :SpeakEvent{... _groupName='...', sid=..., _speakType=MEMBER_STARTED}`，并在松手后约 0.8 s 自动完成缓存下载（`ExternalMsgHelper taskEnd... /cache/speech/<sid>, cause: COMPLETED`）。现已接入后台 `GroupFollowMonitor`、基于实时 XML `tv_name` 的零硬编码切群（`codex` ↔ `Antigravity` 双向已验证通过）、`PTT_SWITCH_GROUP:<group>` 自动切换上屏目标（保留两客户端各自草稿）以及切群首条语音自动补播。
+- **剩余待实机回归**：重启新版 `PTT 对讲机测试.app` 后，实机验收跨群说话自动切群 + 首条补播 + 后续实时上屏，以及按 [PLAN-NEXT-PHASES.md](PLAN-NEXT-PHASES.md) 修复 Codex 36969 输入框定位与 24 小时待命压测。
 
 ## 2026-12-10 本轮进展与未解决问题（接手优先读）
 

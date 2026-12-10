@@ -47,6 +47,60 @@ def connected_devices():
     return re.findall(DEVICE_PATTERN, adb("devices"), flags=re.M)
 
 
+BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def _lab_dump():
+    return subprocess.run(
+        [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", DUMP],
+        capture_output=True, text=True, check=True, timeout=8,
+    ).stdout
+
+
+def switch_lab_group(target_name):
+    """Switch Android 35 Xiaomi Intercom to target_name using live UI XML (no hardcoded coords)."""
+    if not LAB_ADB.is_file():
+        return False
+    wanted = target_name.strip().lower()
+    if not wanted:
+        return False
+    layout = _lab_dump()
+    current = group_title(layout) if layout.strip().startswith("<") else None
+    if current and current.strip().lower() == wanted:
+        return True
+    if current is not None:
+        subprocess.run(
+            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "keyevent", "4"],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        import time
+        time.sleep(0.55)
+        layout = _lab_dump()
+    if not layout.strip().startswith("<"):
+        return False
+    root = XML.fromstring(layout.strip())
+    target_bounds = None
+    for node in root.iter("node"):
+        if node.get("resource-id") == RESOURCE + "tv_name":
+            if (node.get("text") or "").strip().lower() == wanted:
+                target_bounds = node.get("bounds") or ""
+                break
+    match = BOUNDS_RE.fullmatch(target_bounds or "")
+    if not match:
+        return False
+    x1, y1, x2, y2 = map(int, match.groups())
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    subprocess.run(
+        [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "tap", str(cx), str(cy)],
+        capture_output=True, text=True, check=True, timeout=5,
+    )
+    import time
+    time.sleep(0.6)
+    after = _lab_dump()
+    confirmed = group_title(after) if after.strip().startswith("<") else None
+    return bool(confirmed and confirmed.strip().lower() == wanted)
+
+
 def read_lab_channel():
     if not LAB_ADB.is_file():
         return {"detail": "未找到实验模拟器的 adb 工具"}
@@ -56,10 +110,7 @@ def read_lab_channel():
     ).stdout
     if not re.search(rf"^{re.escape(LAB_SERIAL)}\s+device(?:\s|$)", out, flags=re.M):
         return {"detail": f"未连接到 Android 35 实验模拟器（{LAB_SERIAL}）"}
-    layout = subprocess.run(
-        [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", DUMP],
-        capture_output=True, text=True, check=True, timeout=8,
-    ).stdout
+    layout = _lab_dump()
     title = group_title(layout) if layout.strip().startswith("<") else None
     return {"name": title} if title else {"detail": "请在 Android 35 模拟器中打开小米对讲机群聊后刷新"}
 

@@ -756,6 +756,7 @@ final class TestSession: ObservableObject {
     @Published private(set) var offerManualTypingTarget = false
     @Published private(set) var typingMode = false
     @Published private(set) var savedDraft: String?
+    @Published private(set) var activeChannelName: String?
 
     func copySavedDraft() {
         guard let savedDraft else { return }
@@ -1061,7 +1062,13 @@ final class TestSession: ObservableObject {
                     startNativeDictation(handsFree: true)
                 case "PTT_DIRECT_END": finishNativeDictation(allowEnding: true)
                 case "PTT_DIRECT_END_MORE": finishNativeDictation(allowEnding: false)
-                default: return String(line)
+                default:
+                    if line.hasPrefix("PTT_SWITCH_GROUP:") {
+                        let groupName = String(line.dropFirst("PTT_SWITCH_GROUP:".count))
+                        switchTypingTarget(forChannel: groupName)
+                        return nil
+                    }
+                    return String(line)
                 }
                 return nil
             }.joined(separator: "\n")
@@ -1137,6 +1144,49 @@ final class TestSession: ObservableObject {
         if let sound = NSSound(named: NSSound.Name(name)) {
             sound.volume = 0.45
             sound.play()
+        }
+    }
+
+    private func switchTypingTarget(forChannel channelName: String) {
+        activeChannelName = channelName
+        let selectionRaw = UserDefaults.standard.string(forKey: "pttTargetSelection") ?? TargetSelection.auto.rawValue
+        let selection = TargetSelection(rawValue: selectionRaw) ?? .auto
+        guard selection == .auto else {
+            log("群已切到「\(channelName)」，当前保持固定目标：\(selection.label)")
+            replyToCapture(true)
+            return
+        }
+        guard let nextApp = TypingApp.matching(channelName: channelName) else {
+            log("群「\(channelName)」未匹配 Codex 或 Antigravity，保持原上屏目标")
+            replyToCapture(false)
+            return
+        }
+        if typingTarget?.targetApp == nextApp {
+            replyToCapture(true)
+            return
+        }
+        typingTask = Task { @MainActor in
+            let result = await TypingTarget.currentComposer(for: nextApp)
+            guard !Task.isCancelled, !self.stopping else {
+                self.replyToCapture(false)
+                return
+            }
+            if case .ready(let newTarget) = result {
+                self.typingTarget = newTarget
+                self.staleAntigravityDraft = nil
+                self.nativeSegments.removeAll()
+                self.lastNativeEdit = nil
+                self.handsFreeRetryText = nil
+                self.status = "已自动切换到 \(nextApp.label)"
+                self.log("已自动切换上屏目标：\(nextApp.label)")
+                self.playFeedbackSound("Pop")
+                self.replyToCapture(true)
+            } else {
+                self.status = "切群后未能定位 \(nextApp.label) 输入框"
+                self.log(self.status)
+                self.playFeedbackSound("Basso")
+                self.replyToCapture(false)
+            }
         }
     }
 
@@ -2009,6 +2059,9 @@ struct SettingsView: View {
             }
         }
         .onChange(of: session.doubaoFocusRequest) { _ in page = .log }
+        .onChange(of: session.activeChannelName) { name in
+            if let name { groupChannel = GroupChannel(name: name) }
+        }
     }
 
     private var directStartHelp: String {
