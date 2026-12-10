@@ -34,11 +34,20 @@ def group_title(layout):
     return None
 
 
+DEVICE_PATTERN = r"^((?:emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+))\s+device(?:\s|$)"
+
+
+def connected_devices():
+    return re.findall(DEVICE_PATTERN, adb("devices"), flags=re.M)
+
+
 def read_channel():
     if not ADB.is_file():
         return {"detail": "未找到 BlueStacks 的设备连接工具"}
-    devices = re.findall(r"^((?:emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+))\s+device(?:\s|$)",
-                         adb("devices"), flags=re.M)
+    devices = connected_devices()
+    if not devices:
+        subprocess.run([ADB, "connect", "127.0.0.1:5555"], capture_output=True, text=True, timeout=4)
+        devices = connected_devices()
     if not devices:
         return {"detail": "未连接到本机 BlueStacks 模拟器"}
     if len(devices) != 1:

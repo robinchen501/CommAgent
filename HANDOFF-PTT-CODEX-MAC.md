@@ -1,6 +1,6 @@
 # Mac 对讲机语音输入 Codex · 项目维护交接
 
-更新于 2026-12-09（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。历史报告保留每轮实验的原始边界。
+更新于 2026-12-10 01:50（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。历史报告保留每轮实验的原始边界。
 
 ## 接手先做什么
 
@@ -8,9 +8,41 @@
 2. 核对下节的独立音频路由与目标群。打开测试聊天，在 PTT App 点「启动」，等日志显示 READY。按住实体 PTT 说一句测试语音，松开并核对句首和尾字。第一轮先不要说「完毕」。
 3. 若要测试按聊天 ID 提交，切换「软件辅助输入」并核对实际 UUID。旧分流和其他模式按各自的路由要求运行。不要并行启动两个监听。
 
+## 2026-12-10 本轮进展与未解决问题（接手优先读）
+
+### 已完成并实测
+
+| 提交 | 内容 | 实测 |
+| --- | --- | --- |
+| cca6630 | 新增 Antigravity 目标（`com.google.antigravity`）。「连接与音频」页新增「目标客户端」：自动（按当前群名）/ Codex / Antigravity。群名含 `antigravity` 或 `codex`（不分大小写）时自动匹配。[ptt_group_channel.py](tools/ptt_group_channel.py) 兼容 `127.0.0.1:N` 设备。实时打字模式不再打印误导的 `Target Codex chat` | BlueStacks「Antigravity」群 → Antigravity 输入框上屏、说「完毕」删字并回车，已通过 |
+| cca6630 | Antigravity（Electron）退格后 `AXValue` 缓存不刷新，但光标已正确回退。对 Antigravity 改用 `AXStringForRange` 读实时文本，并在「输入框仍聚焦且光标逐字严格回退」时接受缓存滞后；删字口令后记录 `staleAntigravityDraft` 映射，避免下一句增量识别错位。Codex 路径不变 | 同上 |
+| d323db7 | [ptt_to_codex.py](tools/ptt_to_codex.py) 的 `PTTChime` 重写为 5 ms 步进、40/60 ms 双滑动窗 FFT 频带占比检测（主峰 855–902 Hz、±6 bin 带内占比 ≥0.80、带外 <0.06）。不再依赖上一轮「已松开」才启用短滴声匹配；收尾后 0.30 s 防抖；听写开始 12 帧内不检测松开。未命中按下滴声时日志打印前导频谱诊断 | Antigravity 群连续两轮（含 READY 后首句）按下、松开均命中 |
+
+### 未提交 / 未验证的改动（本次一并提交，标记待验证）
+
+- [PTTSettings.swift](tools/PTTSettings.swift)：对 Codex 也调用 `AXManualAccessibility` + `AXEnhancedUserInterface`；手动选框期间每 0.5 s 唤醒前台 App 的 Web 辅助功能树；聚焦子元素时向上找可编辑祖先；DOM 遍历上限 1200；定位失败时日志打印 `前台=…, 窗口=…, 焦点=…` 诊断。
+- [ptt_group_channel.py](tools/ptt_group_channel.py)：读不到设备时自动 `hd-adb connect 127.0.0.1:5555` 一次（已验证能读到群名）。
+
+### 未解决问题（按优先级）
+
+1. **Codex 群回归失败：无法定位 Codex 输入框（阻塞）。** ChatGPT.app（`com.openai.codex`，版本 26.1204.51411，内部 build 36969）在 01:19 被 Sparkle 自动更新并重启。之后「启动」与「手动选择输入框」都失败。最新诊断：`前台=ChatGPT(com.openai.codex), 窗口=1(focused=true), 焦点=nil`，即窗口可见但 `AXFocusedUIElement` 为空，加了 `AXManualAccessibility` / `AXEnhancedUserInterface` 后仍为 nil。建议排查顺序：
+   - 先确认 PTT App 的辅助功能授权仍有效（本轮多次重建，签名身份未变，但仍需看系统设置）；
+   - 用独立探测工具（参考 scratch 中 `probe_antigravity_ax.swift` 思路，需在有辅助功能授权的进程中跑）遍历 Codex 窗口 AX 树，确认新版是否仍暴露 `AXTextArea`、placeholder 文案是否变化（旧匹配为「和 Codex 一起工作」「work with codex」「ask codex」）；
+   - 若新版输入框改为 contenteditable 且不报告焦点，考虑用 `AXFocusedUIElement` 以外的方式（窗口内 hitTest、`AXSelectedTextMarkerRange`）或回退到旧版 Codex；
+   - 不要用硬编码坐标盲点。
+2. **Codex 群完整回归未做**：按下/松开滴声、上屏、「完毕」发送、删字口令在 Codex 上需重测，确认新滴声算法与 Antigravity 改动无回归。
+3. **豆包把「完毕」误识别为「关闭」**（00:04 实测一次）。目前不做相似音映射；如频繁出现，考虑可配置的结束词别名，需防误发。
+4. **Antigravity 的 AX 适配基于实测推断**：缓存滞后仅在单轮测试中观察到，长段、多段续写、撤销口令在 Antigravity 上未系统验证。
+5. **滴声新算法仅在一台对讲机、两轮实测**：误触发（如群内他人语音含 ~880 Hz 长音）与 24 小时待命未测。
+6. 交接中原有遗留项仍有效：补听期间收新段、迟到文字防重复、长时待命、SoundSource 试用版 20 分钟加噪、「清空草稿」偶发「快捷指令未完成」（Antigravity 上已修一种原因，Codex 上未复查）。
+
+### 稳定版标签
+
+因 Codex 回归未通过，本轮**未打新标签**。确认 Codex、Antigravity 均通过后再打 `v0.2.0`。如需回到 Antigravity 已验证状态，用 `d323db7`。
+
 ## 当前版本和实机配置
 
-当前功能基线为 **04de3ff**，部署的是支持独立双通道的签名版 App。旧回滚标签为 **v0.1.0**。现场主用豆包输入法的实时打字；正常听写、排队回放和补听都使用豆包。用户已明确要求这个模式不要改用本地模型。
+当前功能基线为 **d323db7**（此前为 04de3ff），部署的是支持独立双通道的签名版 App。旧回滚标签为 **v0.1.0**。现场主用豆包输入法的实时打字；正常听写、排队回放和补听都使用豆包。用户已明确要求这个模式不要改用本地模型。
 
 | 部件 | 实测配置 |
 | --- | --- |

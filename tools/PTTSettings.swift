@@ -25,7 +25,7 @@ enum TypingApp: String, CaseIterable, Identifiable {
     }
 
     var enablesManualAccessibility: Bool {
-        self == .antigravity
+        true
     }
 
     static func matching(bundleIdentifier: String?) -> Self? {
@@ -78,13 +78,44 @@ struct TypingTarget {
 
     var name: String { targetApp?.label ?? app.localizedName ?? "目标 App" }
 
+    static func enableWebAccessibility(for application: AXUIElement) {
+        _ = AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(application, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
+
+    static func enableFrontmostWebAccessibility() {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        enableWebAccessibility(for: application)
+    }
+
+    static func frontmostFocusDiagnostic() -> String {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return "无前台应用" }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        let windows = (value(application, kAXWindowsAttribute) as? [AXUIElement])?.count ?? 0
+        let hasWin = element(application, kAXFocusedWindowAttribute) != nil
+        if let focus = element(application, kAXFocusedUIElementAttribute) {
+            let role = value(focus, kAXRoleAttribute) as? String ?? "nil"
+            let sub = value(focus, kAXSubroleAttribute) as? String ?? ""
+            let hasRange = value(focus, kAXSelectedTextRangeAttribute) != nil
+            return "前台=\(app.localizedName ?? "?")(\(app.bundleIdentifier ?? "?")), 窗口=\(windows)(focused=\(hasWin)), 焦点=\(role)/\(sub)(range=\(hasRange))"
+        }
+        return "前台=\(app.localizedName ?? "?")(\(app.bundleIdentifier ?? "?")), 窗口=\(windows)(focused=\(hasWin)), 焦点=nil"
+    }
+
     static func selectedField() -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
         let application = AXUIElementCreateApplication(app.processIdentifier)
-        guard let window = element(application, kAXFocusedWindowAttribute),
-              let field = element(application, kAXFocusedUIElementAttribute),
-              isEditable(field) else { return nil }
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        enableWebAccessibility(for: application)
+        guard let window = element(application, kAXFocusedWindowAttribute) ?? element(application, kAXMainWindowAttribute),
+              let focused = element(application, kAXFocusedUIElementAttribute),
+              let field = isEditable(focused) ? focused : ancestor(of: focused, matching: { isEditable($0) }, limit: 6)
+        else { return nil }
         return Self(app: app, window: window, field: field,
                     targetApp: TypingApp.matching(bundleIdentifier: app.bundleIdentifier))
     }
@@ -102,10 +133,13 @@ struct TypingTarget {
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
         if targetApp.enablesManualAccessibility {
-            _ = AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            enableWebAccessibility(for: application)
         }
         let window = element(application, kAXFocusedWindowAttribute) ?? element(application, kAXMainWindowAttribute)
         guard await bringToFront(app, window: window) else { return .background }
+        if targetApp.enablesManualAccessibility {
+            enableWebAccessibility(for: application)
+        }
         if let target = await locateComposer(for: targetApp, in: application, app: app) {
             return .ready(target)
         }
@@ -126,7 +160,9 @@ struct TypingTarget {
                matchingWindow.map({ CFEqual($0, window) }) ?? true,
                (value(window, kAXMinimizedAttribute) as? Bool) != true,
                let frame = bounds(of: window) {
-                if let focused = element(application, kAXFocusedUIElementAttribute),
+                if let rawFocused = element(application, kAXFocusedUIElementAttribute),
+                   let focused = isEditable(rawFocused) ? rawFocused
+                       : ancestor(of: rawFocused, matching: { isEditable($0) }, limit: 6),
                    isComposerCandidate(focused, for: targetApp, in: frame) {
                     return Self(app: app, window: window, field: focused,
                                 automaticallySelected: true, targetApp: targetApp)
@@ -176,7 +212,7 @@ struct TypingTarget {
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
         if resolved.enablesManualAccessibility {
-            _ = AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            Self.enableWebAccessibility(for: application)
         }
         return await Self.locateComposer(for: resolved, in: application, app: app, matchingWindow: window)
     }
@@ -312,7 +348,7 @@ struct TypingTarget {
         var matches: [AXUIElement] = []
         var textAreas: [AXUIElement] = []
         let frame = bounds(of: window)
-        let limit = targetApp == .antigravity ? 960 : 480
+        let limit = 1200
         while offset < nodes.count && offset < limit {
             if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
             let node = nodes[offset]
@@ -436,6 +472,7 @@ struct TypingTarget {
         guard isWindowFocused(in: application),
               let focus = Self.element(application, kAXFocusedUIElementAttribute) else { return false }
         return CFEqual(focus, field)
+            || Self.ancestor(of: focus, matching: { CFEqual($0, field) }, limit: 6) != nil
     }
 
     var text: String? { Self.value(field, kAXValueAttribute) as? String }
@@ -787,10 +824,13 @@ final class TestSession: ObservableObject {
                 return
             case .unavailable:
                 status = "\(app.label) 未运行 · 请先打开目标聊天"
+                self.log(status)
             case .background:
                 status = "未能将 \(app.label) 窗口切到前台"
+                self.log(status)
             case .noComposer:
                 status = "\(app.label) 已在前台 · 未确认聊天输入框"
+                self.log("\(status)（\(TypingTarget.frontmostFocusDiagnostic())）")
             }
             offerManualTypingTarget = true
             release(.direct)
@@ -808,10 +848,14 @@ final class TestSession: ObservableObject {
         selectingTypingTarget = true
         status = "请在 6 秒内点一下目标输入框"
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(6))
+            for _ in 0..<12 {
+                TypingTarget.enableFrontmostWebAccessibility()
+                try? await Task.sleep(for: .milliseconds(500))
+            }
             selectingTypingTarget = false
             guard let target = TypingTarget.selectedField() else {
                 status = "没有选到可输入文字的编辑框"
+                self.log("\(status)（\(TypingTarget.frontmostFocusDiagnostic())）")
                 release(.direct)
                 return
             }
