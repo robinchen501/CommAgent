@@ -117,9 +117,10 @@ def replay_segments(audio, threshold):
 
 def monitor_hands_free(source, threshold, on_signal, end_requested,
                        recording, idle_seconds=3, clock=time.monotonic, pending=None,
-                       queued_idle_seconds=None):
+                       queued_idle_seconds=None, minimum_voice_ms=160):
     """Wait for audio before arming the IME, then count one minute without replay."""
     latest = None
+    voice_frames = (minimum_voice_ms * FRAMES_PER_SECOND + 999) // 1000
     idle_frames = idle_seconds * FRAMES_PER_SECOND
     queued_idle_frames = idle_frames
     if queued_idle_seconds is not None:
@@ -132,7 +133,7 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
     captured = 0
     active_frames = 0
     quiet_frames = 0
-    leading = deque(maxlen=10)
+    leading = deque(maxlen=voice_frames + 7)
     with selectors.DefaultSelector() as reads:
         reads.register(source, selectors.EVENT_READ)
         while latest is None or clock() < latest:
@@ -158,7 +159,7 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                     if active_frames == 0:
                         queued_round = from_queue
                     active_frames = active_frames + 1 if audible else 0
-                    if active_frames < 3:
+                    if active_frames < voice_frames:
                         continue
                     latest = clock() + LONG_CAPTURE_SECONDS + 5
                     if queued_round:
@@ -234,7 +235,7 @@ def run_hands_free(args, doubao):
             result = monitor_hands_free(
                 child.stdout, args.threshold, on_signal, end_requested, recording,
                 idle_seconds=args.hands_free_idle_seconds, pending=pending,
-                queued_idle_seconds=args.silence_ms / 1000,
+                queued_idle_seconds=args.silence_ms / 1000, minimum_voice_ms=args.minimum_voice_ms,
             )
             if result == "skipped":
                 # The bytes left after the quiet boundary belong to the next listening round.

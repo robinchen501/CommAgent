@@ -13,7 +13,7 @@ if (( sample_bytes > 1536000 )); then
     print -u2 'Sample must be at most 4 seconds (48 kHz stereo float PCM)'
     exit 2
 fi
-hot=.ptt-runtime/doubao_hotkey
+hot="./PTT 对讲机测试.app/Contents/Helpers/doubao_hotkey"
 "$hot" --check >/dev/null
 routes=$(/tmp/duijiangji-all-audio-status)
 for kind in input media alerts; do

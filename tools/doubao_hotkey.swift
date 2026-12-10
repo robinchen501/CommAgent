@@ -79,8 +79,8 @@ if arguments.count == 2, arguments[0] == "--read" {
     print(attribute(editor, kAXValueAttribute) as? String ?? "")
     exit(0)
 }
-guard (3...4).contains(arguments.count), let count = Int(arguments[1]), (1...2).contains(count) else {
-    fail("Usage: doubao_hotkey fn/right-option/left-option 1/2 scratch-document-title")
+guard (3...4).contains(arguments.count), arguments[0] == "fn", arguments[1] == "1" else {
+    fail("Usage: doubao_hotkey fn 1 scratch-document-title [hold-seconds]")
 }
 guard AXIsProcessTrusted() else { fail("Accessibility permission is required for synthetic keyboard input.") }
 let title = arguments[2]
@@ -91,23 +91,12 @@ let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
 guard inputSourceProperty(current, kTISPropertyBundleID) as? String == doubao
 else { fail("Doubao IME is not the active input source.") }
 
-let keyCode: CGKeyCode
-let flag: CGEventFlags
-switch arguments[0] {
-case "fn": (keyCode, flag) = (63, .maskSecondaryFn)
-case "right-option": (keyCode, flag) = (61, [.maskAlternate, CGEventFlags(rawValue: 0x40)])
-case "left-option": (keyCode, flag) = (58, [.maskAlternate, CGEventFlags(rawValue: 0x20)])
-default: fail("Unrecognized configured hotkey.")
-}
-for _ in 0..<count {
-    _ = checkedEditor(title)
-    for pressed in [true, false] {
-        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: pressed) else {
-            fail("Could not create the modifier event.")
-        }
-        event.type = .flagsChanged
-        event.flags = pressed ? flag : []
-        event.post(tap: .cghidEventTap)
-        Thread.sleep(forTimeInterval: pressed ? hold : 0.06)
+for pressed in [true, false] {
+    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 63, keyDown: pressed) else {
+        fail("Could not create the Fn event.")
     }
+    event.type = .flagsChanged
+    event.flags = pressed ? .maskSecondaryFn : []
+    event.post(tap: .cghidEventTap)
+    Thread.sleep(forTimeInterval: pressed ? hold : 0.06)
 }
