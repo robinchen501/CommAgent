@@ -28,6 +28,8 @@ CODEX = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.ap
 FRAME_SAMPLES = 960
 FRAME_BYTES = FRAME_SAMPLES * 8
 FRAMES_PER_SECOND = 50
+PTT_CHIME_DEBOUNCE_SECONDS = 0.25
+PTT_CHIME_PAIR_WINDOW_SECONDS = 60
 LONG_CAPTURE_SECONDS = 60
 DOUBAO_SEGMENT_SECONDS = 12
 
@@ -192,7 +194,8 @@ class PTTChime:
 
 def monitor_hands_free(source, threshold, on_signal, end_requested,
                        recording, idle_seconds=3, clock=time.monotonic, pending=None,
-                       queued_idle_seconds=None, minimum_voice_ms=160, forward_audio=None):
+                       queued_idle_seconds=None, minimum_voice_ms=160, forward_audio=None,
+                       last_release_at=None):
     """Wait for audio before arming the IME, then count one minute without replay."""
     latest = None
     voice_frames = (minimum_voice_ms * FRAMES_PER_SECOND + 999) // 1000
@@ -209,7 +212,8 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
     active_frames = 0
     quiet_frames = 0
     after_press_voice_frames = max(voice_frames, 6)
-    leading = deque(maxlen=after_press_voice_frames + 7)
+    pre_roll = 14 if forward_audio is not None else 7
+    leading = deque(maxlen=after_press_voice_frames + pre_roll)
     chime = PTTChime() if forward_audio is not None else None
     waiting_for_speech = False
     trailing = deque()
@@ -253,13 +257,21 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                     if active_frames == 0:
                         queued_round = from_queue
                     active_frames = active_frames + 1 if audible else 0
-                    if tone == "press":
+                    if tone == "release" and last_release_at is not None and not queued_round:
+                        elapsed = clock() - last_release_at
+                        paired_press = PTT_CHIME_DEBOUNCE_SECONDS <= elapsed <= PTT_CHIME_PAIR_WINDOW_SECONDS
+                    else:
+                        paired_press = False
+                    if tone == "press" or paired_press:
                         leading.clear()
                         active_frames = 0
                         if queued_round:
                             continue
                         waiting_for_speech = True
-                        print("识别到 PTT 按下滴声 · 提前唤起豆包", flush=True)
+                        if paired_press:
+                            print("上轮已确认松开 · 本轮匹配到短滴声，提前唤起豆包", flush=True)
+                        else:
+                            print("识别到 PTT 按下滴声 · 提前唤起豆包", flush=True)
                     elif active_frames < voice_frames:
                         continue
                     latest = clock() + LONG_CAPTURE_SECONDS + 5
@@ -343,6 +355,7 @@ def run_hands_free(args, doubao):
     armed = False
     pending = bytearray()
     feed = None
+    last_release_at = None
 
     def on_signal(buffered_audio):
         nonlocal armed, feed
@@ -389,7 +402,9 @@ def run_hands_free(args, doubao):
                 idle_seconds=args.hands_free_idle_seconds, pending=pending,
                 queued_idle_seconds=args.silence_ms / 1000, minimum_voice_ms=args.minimum_voice_ms,
                 forward_audio=forward_audio if isolated else None,
+                last_release_at=last_release_at,
             )
+            last_release_at = time.monotonic() if result == "released" else None
             if result == "skipped":
                 # The bytes left after the quiet boundary belong to the next listening round.
                 continue
