@@ -48,12 +48,20 @@ env ANDROID_HOME="$lab/sdk" ANDROID_SDK_ROOT="$lab/sdk" \
 
 读取电平可从项目根目录运行 `python3 -u .ptt-runtime/avd-lab/probe.py`。脚本显式使用 5039 与 `emulator-5566`，临时推送 scrcpy 服务端并使用 ADB 分配的本地 TCP 端口。没有主机播放器，也没有保存 PCM。退出时清理转发和临时 JAR。
 
-### 下一位 Agent 的验收顺序
+### 实测验收进展（2026-12-10 08:38）
 
-1. 等 Robin 确认新实例已登录并打开 codex 群。复查当前 ADB 目标。为避免一条语音写入两遍，在真实转写测试前用 App 的「停止监听」停掉旧 BlueStacks 缓存监听，核对音量恢复。旧实例可暂时退出群或关闭自身媒体音量，避免它把同一段群语音送到 UU。保留旧音量以便恢复。
-2. 先用 `probe.py` 收新实例的真实群语音，让 Robin 按住 PTT 约 10 秒。核对松键前 PCM 就已非零。scrcpy 的 `output` 会采集整个 Android 媒体输出，实验时前台只保留小米对讲机并关闭其他声音。若需保证正式模式只采集小米对讲机包，须另行验证按应用筛选，不能用群名或音量阈值替代来源识别。
-3. 实时转发尚未实现。现有 [ptt_telemic.py](tools/ptt_telemic.py) 内有已验证的 Telemic 封包、发送节奏及与 App 的豆包免按握手。新流是 48 kHz 双声道有符号 16 位 PCM，送入 Telemic 前转为 48 kHz 单声道 float32。保持首包预缓冲，确认输入框和豆包就绪后才送音，按静音收尾。参考 `PTT_HANDSFREE_BEGIN`、`PTT_DIRECT_END` 和现有「首次检测到文字上屏」日志。测试阶段不要自动提交聊天。
-4. 联测时保持新实例的 `-no-audio`，不要给 scrcpy 加主机播放。记录 Android 首个有效音频帧、送入 Telemic 和 Codex 首字时间，核对首字是否在实体 PTT 松开前出现。另播一次普通 Mac 提示音，让 Robin 确认 UU 能听提示音、听不到群语音。通过后再考虑接入「启动」按钮。
+1. **真实群语音实时取音（松手前）已通过**：Robin 在 `emulator-5566` 登录小米对讲机并进入 `codex` 群（`TalkActivity`）后，复测 `dumpsys audio` 确认小米对讲机以 `USAGE_MEDIA`（`AudioTrack`, 8 kHz 单声道）在发话全过程实时播放。`remote_submix(8000)` 初始继承 `default` 音量 `5/15`（约 -32 dB），在 `scrcpy` 激活状态下用 `KEYCODE_VOLUME_UP` 调至 **`13/15`** 后，`probe.py` 在 `08:21:06–08:21:12` 持续每秒抓到实时非零 PCM（峰值最高 **2432**），远在松开实体 PTT 之前。
+2. **scrcpy → Telemic 实时转发与松手前上屏已通过**：
+   - 新增 [tools/ptt_android_live.py](tools/ptt_android_live.py)：从 `emulator-5566`（端口 5039）拉取 scrcpy 3.3.4 原始 PCM（48 kHz 双声道 s16le），转换为 48 kHz 单声道 float32（3.5× 增益、±0.95 限幅），保留 360 ms 预缓冲，按 10 ms（1920 字节）实时节奏经 UDP `127.0.0.1:47811` 送入 Telemic，检测到连续 1.5 秒静音后停止追加新静音帧并排空队列，发送 `PTT_DIRECT_END` 自动退出豆包免按。
+   - 在 [tools/ptt_telemic.py](tools/ptt_telemic.py) 加入本机实验开关 `.ptt-runtime/avd-lab/use-live`：存在该文件时「启动」自动走 Android 35 实时取音，删除该文件即回退旧 BlueStacks 缓存路径（无需重编 App）。
+   - 实测首轮时间戳：`08:27:53.383` Android 首个有效音频帧（`RMS=0.0748`）→ `08:27:54.042` 开始实时送入 Telemic（+0.66 秒）→ **`08:27:56.549` 首次检测到文字上屏（首帧后 3.17 秒，送入 Telemic 后 2.51 秒，松开实体 PTT 前即逐字上屏）**；修复静音排空后完成第二轮自动退出免按复测。
+3. **UU 音频隔离对照已通过**：全程保持 `emulator-5566` 的 `-no-audio` 且关闭旧 BlueStacks，实测播发普通 Mac 提示音（`Glass.aiff` / `Ping.aiff`），Robin 确认 **UU 可清晰听到 Mac 提示音，且完全听不到群语音**。
+
+### 下一步待办（实时取音转正）
+
+1. **启动自动保底 `remote_submix` 音量**：在 `ptt_android_live.py` 建立 `scrcpy` 会话后检查并自动确保 `remote_submix(8000)` 媒体音量 ≥ 13/15（避免重启 AVD 后回落到 `5/15`）。
+2. **群名读取兼容 `emulator-5566`**：目前 [ptt_group_channel.py](tools/ptt_group_channel.py) 仍查 BlueStacks `hd-adb`，在仅运行 Android 35 模拟器时需手动在「目标客户端」选 Codex / Antigravity；后续可扩展按端口 5039 / `emulator-5566` 读当前群名，恢复「自动（按当前群名）」路由。
+3. **正式接入「启动」选项与长时验证**：验证 `scrcpy` 仅采集小米对讲机或明确前台独占约束；加入正式 UI 开关（不再依赖 `.ptt-runtime/avd-lab/use-live`）；结合 879 Hz 松开滴声进一步缩短松手到退出免按的延迟；再按 [PLAN-NEXT-PHASES.md](PLAN-NEXT-PHASES.md) 推进多群跟随与长时稳定性测试。
 
 ## 2026-12-10 本轮进展与未解决问题（接手优先读）
 

@@ -159,6 +159,11 @@ def dictate(pcm, observed, stopping):
 
 
 def run_telemic(stopping):
+    if (RUNTIME / "avd-lab/use-live").is_file():
+        from ptt_android_live import run_android_live
+
+        run_android_live(stopping)
+        return
     helpers = ROOT / "PTT 对讲机测试.app/Contents/Helpers"
     health = DoubaoTranscriber.invoke(helpers / "play_doubao_feed", "--probe-telemic", check=False)
     if health.returncode:

@@ -1,0 +1,273 @@
+"""Stream real-time PCM from the Android 35 lab emulator (scrcpy raw) into Telemic."""
+
+from collections import deque
+from contextlib import contextmanager
+from pathlib import Path
+import secrets
+import select
+import socket
+import subprocess
+import time
+
+import numpy as np
+
+from ptt_telemic import PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, wait_for_app
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = ROOT / ".ptt-runtime"
+LAB = RUNTIME / "avd-lab"
+LAB_ADB = LAB / "sdk/platform-tools/adb"
+SCRCPY_SERVER = RUNTIME / "scrcpy/scrcpy-server-v3.3.4"
+LAB_PORT = "5039"
+LAB_SERIAL = "emulator-5566"
+
+# scrcpy raw audio: 48 kHz, stereo, signed 16-bit little-endian (4 bytes per stereo frame).
+FRAME_SAMPLES = 960  # 20 ms
+RAW_FRAME_BYTES = FRAME_SAMPLES * 4  # 3,840 bytes (stereo s16le)
+TELEMIC_PACKET_BYTES = 1920  # 10 ms mono float32 (480 samples)
+# remote_submix at 13/15 produces peaks around ~2,400/32,768; 3.5x brings speech to ~-12 dBFS.
+PCM_GAIN = 3.5
+VOICE_RMS_THRESHOLD = 0.008
+MIN_TRIGGER_FRAMES = 3  # 60 ms
+PRE_ROLL_FRAMES = 18  # 360 ms
+SILENCE_END_SECONDS = 1.5
+MAX_UTTERANCE_SECONDS = 60.0
+DOUBAO_ARM_LEAD_SECONDS = 0.50
+
+
+def lab_adb(*args, timeout=8):
+    return subprocess.run(
+        [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, *args],
+        check=True, capture_output=True, text=True, timeout=timeout,
+    ).stdout
+
+
+def s16_stereo_to_f32_mono(raw_bytes, gain=PCM_GAIN):
+    """Convert 48 kHz stereo s16le bytes into 48 kHz mono float32 bytes and return (pcm_bytes, rms)."""
+    stereo = np.frombuffer(raw_bytes, dtype="<i2").reshape(-1, 2).astype(np.float32)
+    mono = stereo.mean(axis=1) * (gain / 32768.0)
+    np.clip(mono, -0.95, 0.95, out=mono)
+    rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
+    return mono.astype("<f4").tobytes(), rms
+
+
+@contextmanager
+def scrcpy_raw_pcm_stream():
+    if not LAB_ADB.is_file():
+        raise RuntimeError("未找到实验模拟器 adb 工具")
+    if not SCRCPY_SERVER.is_file():
+        raise RuntimeError("未找到 scrcpy-server-v3.3.4")
+
+    scid = f"{secrets.randbits(31):08x}"
+    remote = f"/data/local/tmp/ptt-scrcpy-{scid}.jar"
+    port = None
+    server = None
+    stream = None
+    try:
+        lab_adb("push", str(SCRCPY_SERVER), remote, timeout=15)
+        port = lab_adb("forward", "tcp:0", f"localabstract:scrcpy_{scid}").strip()
+        server = subprocess.Popen(
+            [
+                str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
+                f"CLASSPATH={remote}", "app_process", "/",
+                "com.genymobile.scrcpy.Server", "3.3.4",
+                f"scid={scid}", "tunnel_forward=true",
+                "video=false", "audio=true", "control=false",
+                "audio_source=output", "audio_codec=raw", "raw_stream=true",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 10.0
+        initial = b""
+        while time.monotonic() < deadline:
+            candidate = None
+            try:
+                candidate = socket.create_connection(("127.0.0.1", int(port)), timeout=2.0)
+                candidate.settimeout(2.0)
+                initial = candidate.recv(4096)
+                if len(initial) >= 16:
+                    stream = candidate
+                    stream.setblocking(False)
+                    break
+            except OSError:
+                pass
+            if candidate is not None:
+                candidate.close()
+            time.sleep(0.15)
+        if stream is None:
+            raise RuntimeError("未能从 emulator-5566 建立 scrcpy 实时 PCM 流")
+        yield stream, bytearray(initial)
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        if port:
+            subprocess.run(
+                [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "forward", "--remove", f"tcp:{port}"],
+                capture_output=True, timeout=5,
+            )
+        if server is not None and server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+        subprocess.run(
+            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "rm", "-f", remote],
+            capture_output=True, timeout=5,
+        )
+
+
+def drain_raw_frames(stream, raw_pending, timeout=0.05):
+    """Read available bytes from scrcpy socket and return list of complete 20 ms raw frames."""
+    readable, _, _ = select.select([stream], [], [], timeout)
+    if readable:
+        chunk = stream.recv(32768)
+        if not chunk:
+            raise RuntimeError("emulator-5566 实时 PCM 连接已断开")
+        raw_pending.extend(chunk)
+    frames = []
+    while len(raw_pending) >= RAW_FRAME_BYTES:
+        frames.append(bytes(raw_pending[:RAW_FRAME_BYTES]))
+        del raw_pending[:RAW_FRAME_BYTES]
+    return frames
+
+
+def wait_for_app_draining(stream, raw_pending, stopping, seconds, capture_frames=None):
+    """Wait for PTT App reply while continuously draining scrcpy so TCP never stalls."""
+    deadline = time.monotonic() + seconds
+    while not stopping.is_set() and time.monotonic() < deadline:
+        for raw in drain_raw_frames(stream, raw_pending, timeout=0.02):
+            if capture_frames is not None:
+                pcm, rms = s16_stereo_to_f32_mono(raw)
+                capture_frames.append((pcm, rms))
+        message = app_message(0)
+        if message in ("OK", "SKIP", "NO_TEXT"):
+            return message == "OK"
+    return False
+
+
+def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
+    from ptt_doubao import DoubaoTranscriber
+
+    helpers = ROOT / "PTT 对讲机测试.app/Contents/Helpers"
+    health = DoubaoTranscriber.invoke(helpers / "play_doubao_feed", "--probe-telemic", check=False)
+    if health.returncode:
+        raise RuntimeError("未检测到纯输入 Telemic 设备 · 请先安装驱动")
+    sources = DoubaoTranscriber.invoke(helpers / "doubao_hotkey", "--sources").stdout
+    if not any(line.startswith("Current input source: com.bytedance.inputmethod.doubaoime")
+               for line in sources.splitlines()):
+        raise RuntimeError("请先将系统输入法切换为豆包，并在豆包设置中选择 Telemic")
+
+    silence_frames_limit = max(1, int(idle_seconds * 50))
+    max_frames_limit = int(MAX_UTTERANCE_SECONDS * 50)
+
+    with scrcpy_raw_pcm_stream() as (stream, raw_pending), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.connect(("127.0.0.1", 47811))
+        pre_roll = deque(maxlen=PRE_ROLL_FRAMES)
+        active_streak = 0
+        print("READY · Android 35 实时取音（emulator-5566 → Telemic），等待群语音", flush=True)
+
+        while not stopping.is_set():
+            if app_message(0) == "END":
+                pass
+            frames = drain_raw_frames(stream, raw_pending, timeout=0.05)
+            for raw in frames:
+                if stopping.is_set():
+                    break
+                pcm, rms = s16_stereo_to_f32_mono(raw)
+                pre_roll.append(pcm)
+                if rms >= VOICE_RMS_THRESHOLD:
+                    active_streak += 1
+                else:
+                    active_streak = 0
+                if active_streak < MIN_TRIGGER_FRAMES:
+                    continue
+
+                first_audio_at = time.monotonic()
+                print(f"Android 首个有效音频帧（RMS={rms:.4f}）· 正在触发豆包免按", flush=True)
+                print("PTT_HANDSFREE_BEGIN", flush=True)
+
+                queued = deque(pre_roll)
+                pre_roll.clear()
+                active_streak = 0
+
+                if not wait_for_app_draining(stream, raw_pending, stopping, 10.0, capture_frames=queued):
+                    print("输入框或豆包未就绪 · 已跳过本段", flush=True)
+                    break
+
+                # Give Doubao a short window to open Telemic while continuing to buffer live frames.
+                lead_until = time.monotonic() + DOUBAO_ARM_LEAD_SECONDS
+                while not stopping.is_set() and time.monotonic() < lead_until:
+                    for extra in drain_raw_frames(stream, raw_pending, timeout=0.02):
+                        epcm, erms = s16_stereo_to_f32_mono(extra)
+                        queued.append((epcm, erms))
+
+                if stopping.is_set():
+                    break
+
+                print(f"开始实时送入 Telemic · 首帧后 {time.monotonic() - first_audio_at:.2f} 秒", flush=True)
+                pcm_queue = bytearray()
+                for item in queued:
+                    pcm_queue.extend(item[0] if isinstance(item, tuple) else item)
+
+                sent_bytes = 0
+                pacing_start = time.monotonic()
+                quiet_frames = 0
+                total_frames = 0
+                ended_early = False
+                draining_silence = False
+
+                try:
+                    while not stopping.is_set() and total_frames < max_frames_limit:
+                        if app_message(0) == "END":
+                            ended_early = True
+                            break
+                        for live_raw in drain_raw_frames(stream, raw_pending, timeout=0.005):
+                            lpcm, lrms = s16_stereo_to_f32_mono(live_raw)
+                            total_frames += 1
+                            if lrms >= VOICE_RMS_THRESHOLD:
+                                quiet_frames = 0
+                                draining_silence = False
+                                pcm_queue.extend(lpcm)
+                            else:
+                                quiet_frames += 1
+                                if quiet_frames >= silence_frames_limit:
+                                    draining_silence = True
+                                if not draining_silence:
+                                    pcm_queue.extend(lpcm)
+
+                        while len(pcm_queue) >= TELEMIC_PACKET_BYTES:
+                            now = time.monotonic()
+                            target_time = pacing_start + sent_bytes / PCM_BYTES_PER_SECOND
+                            if now < target_time:
+                                break
+                            packet = bytes(pcm_queue[:TELEMIC_PACKET_BYTES])
+                            del pcm_queue[:TELEMIC_PACKET_BYTES]
+                            udp.send(PCM_HEADER + packet)
+                            sent_bytes += len(packet)
+
+                        if draining_silence and len(pcm_queue) < TELEMIC_PACKET_BYTES:
+                            print(f"检测到连续静音 {idle_seconds:.1f} 秒 · 正在结束豆包免按", flush=True)
+                            break
+
+                    # Brief quiet tail so Doubao flushes final syllables cleanly.
+                    if not stopping.is_set() and not ended_early:
+                        tail_until = time.monotonic() + 0.35
+                        while not stopping.is_set() and time.monotonic() < tail_until:
+                            drain_raw_frames(stream, raw_pending, timeout=0.02)
+                finally:
+                    if not stopping.is_set():
+                        print("PTT_DIRECT_END", flush=True)
+
+                if not stopping.is_set():
+                    if not wait_for_app_draining(stream, raw_pending, stopping, 18.0):
+                        print("豆包未确认写入 · 监听继续", flush=True)
+                    else:
+                        print("Android 35 实时取音已待命 · 等待下一段群语音", flush=True)
+                break
