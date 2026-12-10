@@ -249,6 +249,7 @@ printf '测试测试\n清空草稿\n撤销上一次。\n完毕\n' |
 
 ## 历史资料索引
 
+- [项目经验总结](LESSONS-LEARNED.md) · [下一阶段执行规划](PLAN-NEXT-PHASES.md)
 - [模拟器安装、APK 核验、简中配置和资源短测](mac-ptt-verification/report.md)
 - [ADB、音频采集、BlackHole、剪贴板、豆包及 CLI 的验证和失败证据](report-stage1-3.md)
 - [安卓模拟器最初交接](HANDOFF-Mac-M4-Android-PTT-2026-12-07.md) · [ADB 与离线 STT 最初验收计划](HANDOFF-Mac-M4-ADB-STT-2026-12-09.md)
