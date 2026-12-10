@@ -1,6 +1,6 @@
 # Mac 对讲机语音输入（Codex / Antigravity）· 项目维护交接
 
-更新于 2026-12-10（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)；历史报告保留每轮实验的原始边界。
+更新于 2026-12-10（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。实时语音任务请先看 [Android 实时音频实验交接](#2026-12-10-android-实时音频实验交接)。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)；历史报告保留每轮实验的原始边界。
 
 ## 接手先做什么
 
@@ -20,6 +20,40 @@
 - 在本机 BlueStacks Android 13（API 33、arm64）测试了官方 scrcpy 3.3.4 Android 服务端。纯音频、无控制、无主机播放模式下，`audio_source=output` 在创建 `AudioRecord` 时失败（AudioFlinger `getInputForAttr -22`）；`audio_source=playback` 注册音频策略返回 `-1`。两条路径均没有收到 PCM。
 - Android 的音频策略列出了 `r_submix`，但模块句柄是 0。系统日志报 `Unable to find audio module for submix`；镜像中仅找到策略 XML。这一镜像的标准捕获接口在当前配置下无法工作。未修改模拟器系统镜像。
 - 静音复测中，小米对讲机音轨于 07:51:27 活跃，直至 07:51:43 才在同一秒观察到新缓存（17,698 字节）和音轨结束。该段发话途中未观察到缓存出现或增长。应用保留已验证的缓存 → Telemic 自动听写路线。
+
+## 2026-12-10 Android 实时音频实验交接
+
+### 已验证
+
+- 现有 BlueStacks 的缓存转写仍运行在「已待命 · BlueStacks 已静音」。停止后会恢复音量。原链路已验证 UU 可听普通 Mac 声音，群语音通过 Telemic 送给豆包。实体 PTT 复测发现约 16 秒发话期间没有新缓存，音轨结束同一秒才出现文件。
+- 独立启动了 **Android Emulator 37.4.3、Google APIs Android 35 ARM64 rev. 9**。新实例名称是 **PTT Realtime Audio Lab**，AVD 为 `PTTRealtime`，ADB 序列号为 **`emulator-5566`**，使用本机 ADB 服务端口 **5039**。BlueStacks 是 **`emulator-5554`**。5039 的设备列表也会看到 BlueStacks，因此涉及安装、转发、Shell 的命令必须显式指定序列号。
+- 新镜像的 Android 音频策略显示 `r_submix` 模块句柄为 **18**，实际加载成功。官方 scrcpy 3.3.4 服务端以只收音频、原始 PCM、`audio_source=output` 模式启动成功。新实例用 `-no-audio` 禁止宿主音频。Android Chrome 本地测试页播放 660 Hz 音频时，主机上的 ADB 音频流实测两次峰值 **818**（16 位 PCM）。这验证了合成音实时取音，尚未验证新实例中的群语音或 UU 对照。
+- 从本机 BlueStacks 复制了已安装的小米对讲机的 **单 APK，ARM64**，并成功安装到实验实例。新实例的 App 启动到了隐私协议页。只复制了 APK，未复制账号、群配置、聊天记录或应用数据。已请 Robin 在新实例里自行确认协议、登录及进入 codex 群，尚未收到完成确认。
+- Google SDK 仓库元数据中的 SHA-1 已用于核验模拟器和镜像，分别为 `3021ce634bac69d983560e1df57e0dc931d4c275` 与 `16f5bceca236b2737008977c4aaf826e46a8de7d`。Genymobile 官方 scrcpy 服务端已比对发行版 SHA-256 `8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e`。 [Android Emulator 命令行](https://developer.android.com/studio/run/emulator-commandline) · [scrcpy v3.3.4](https://github.com/Genymobile/scrcpy/releases/tag/v3.3.4)
+
+### 本机实验目录与复现
+
+实验文件都在忽略目录 **`.ptt-runtime/avd-lab/`**，其中有 SDK、AVD、APK、日志、合成音页面和只测电平的 `probe.py`。scrcpy 服务端在 `.ptt-runtime/scrcpy/scrcpy-server-v3.3.4`。交接时独立模拟器仍在运行，临时 HTTP 和 ADB 音频转发已结束。不要把实验 APK、镜像、缓存音频或账号数据提交到 Git。
+
+如需重开新实例，从项目根目录运行：
+
+```sh
+lab="$PWD/.ptt-runtime/avd-lab"
+env ANDROID_HOME="$lab/sdk" ANDROID_SDK_ROOT="$lab/sdk" \
+  ANDROID_AVD_HOME="$lab/avd" ANDROID_USER_HOME="$lab" \
+  ANDROID_ADB_SERVER_PORT=5039 ADB_SERVER_SOCKET=tcp:127.0.0.1:5039 \
+  "$lab/sdk/emulator/emulator" -avd PTTRealtime -port 5566 -no-audio \
+  -no-boot-anim -gpu swiftshader_indirect
+```
+
+读取电平可从项目根目录运行 `python3 -u .ptt-runtime/avd-lab/probe.py`。脚本显式使用 5039 与 `emulator-5566`，临时推送 scrcpy 服务端并使用 ADB 分配的本地 TCP 端口。没有主机播放器，也没有保存 PCM。退出时清理转发和临时 JAR。
+
+### 下一位 Agent 的验收顺序
+
+1. 等 Robin 确认新实例已登录并打开 codex 群。复查当前 ADB 目标。为避免一条语音写入两遍，在真实转写测试前用 App 的「停止监听」停掉旧 BlueStacks 缓存监听，核对音量恢复。旧实例可暂时退出群或关闭自身媒体音量，避免它把同一段群语音送到 UU。保留旧音量以便恢复。
+2. 先用 `probe.py` 收新实例的真实群语音，让 Robin 按住 PTT 约 10 秒。核对松键前 PCM 就已非零。scrcpy 的 `output` 会采集整个 Android 媒体输出，实验时前台只保留小米对讲机并关闭其他声音。若需保证正式模式只采集小米对讲机包，须另行验证按应用筛选，不能用群名或音量阈值替代来源识别。
+3. 实时转发尚未实现。现有 [ptt_telemic.py](tools/ptt_telemic.py) 内有已验证的 Telemic 封包、发送节奏及与 App 的豆包免按握手。新流是 48 kHz 双声道有符号 16 位 PCM，送入 Telemic 前转为 48 kHz 单声道 float32。保持首包预缓冲，确认输入框和豆包就绪后才送音，按静音收尾。参考 `PTT_HANDSFREE_BEGIN`、`PTT_DIRECT_END` 和现有「首次检测到文字上屏」日志。测试阶段不要自动提交聊天。
+4. 联测时保持新实例的 `-no-audio`，不要给 scrcpy 加主机播放。记录 Android 首个有效音频帧、送入 Telemic 和 Codex 首字时间，核对首字是否在实体 PTT 松开前出现。另播一次普通 Mac 提示音，让 Robin 确认 UU 能听提示音、听不到群语音。通过后再考虑接入「启动」按钮。
 
 ## 2026-12-10 本轮进展与未解决问题（接手优先读）
 
