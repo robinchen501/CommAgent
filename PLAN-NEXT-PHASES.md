@@ -18,15 +18,14 @@
 
 ---
 
-## 二、当前阻塞基线（接手起点）
+## 二、当前基线与进度总览
 
-- **当前 `HEAD`**：见 `git log -n 5 --oneline`（`d323db7` 为 Antigravity 实测通过基线，`7faf049` 起包含待验证的 Codex Web 辅助功能唤醒与诊断日志）。
-- **已验证可用**：BlueStacks `Antigravity` 群 → 按群名自动匹配 Antigravity（`com.google.antigravity`）→ 新版 5 ms 步进 40/60 ms 双滑动窗滴声检测（按下/松开均命中）→ 豆包实时上屏 → 删「完毕」并回车发送。
-- **当前阻塞（必须先解）**：`ChatGPT.app`（Bundle ID `com.openai.codex`，版本 `26.1204.51411`，build `36969`，使用 `Codex Framework.framework`）在 2026-12-10 01:19 被 Sparkle 自动更新重启后，PTT App 无论是「启动」自动定位还是「手动选择输入框」均无法定位到输入框。最新日志诊断：
-  ```text
-  Codex 已在前台 · 未确认聊天输入框（前台=ChatGPT(com.openai.codex), 窗口=1(focused=true), 焦点=nil）
-  ```
-  即便已在 `PTTSettings.swift` 对 `com.openai.codex` 设置 `AXManualAccessibility = true` 和 `AXEnhancedUserInterface = true`，`kAXFocusedUIElementAttribute` 仍返回 `nil`。
+- **当前 `HEAD`**：`7499a8e`（稳定里程碑标签 `v0.2.0` 位于 `6b62d56`）。
+- **已验证并落地**：
+  - **Android 35 无外放实时取音 + Telemic 隔离路线**（已彻底取代 SoundSource 试用版加噪限制，UU 实测可听 Mac 提示音且零群语音串扰）；
+  - **延迟优化与挂机加固**（`6e4d587`：0.28 s 起播、1.20× 温和追平、句首按下滴声剥离、`scrcpy` 断流自动重连、自定义 `Tink`/`Pop`/`Basso` 轻提示音开关、App 内一键启动模拟器与模式开关）；
+  - **阶段 2（多群自动跟随 · 方案 B）代码已落地**（`7499a8e`：基于 `logcat` `onSpeakEvent` + 动态 XML `tv_name` 切群 + 首条缓存自动补播，双向切群已实测通过，待多轮实机跨群语音验收）。
+- **当前剩余阻塞（阶段 0）**：`ChatGPT.app`（Bundle ID `com.openai.codex`，版本 `26.1204.51411`，build `36969`，使用 `Codex Framework.framework`）在 2026-12-10 01:19 被 Sparkle 自动更新重启后，PTT App 无法定位到其输入框（日志：`前台=ChatGPT(com.openai.codex), 窗口=1(focused=true), 焦点=nil`）。
 
 ---
 
@@ -104,42 +103,14 @@
 
 ---
 
-### 阶段 2：多群自动跟随（方案 B）
+### 阶段 2：多群自动跟随（方案 B · 2a–2d 已于 `7499a8e` 实现，待跨群实机验收）
 
-**目标**：用户在实体对讲机切换频道说话时，Mac 无需人工点击，BlueStacks 自动切到对应的小米对讲机群，PTT App 自动同步切换目标客户端（Codex / Antigravity），且不串台。
+**2a 实测结论（2026-12-10 09:16，Android 35 `emulator-5566`）**：
+- 停留在 `Antigravity` 群时，实体对讲机在 `codex` 群发话：系统通知栏无新通知、音频轨不起播，但小米对讲机在 `logcat`（`LogUtils-A`）毫秒级输出 `MediaHelper onSpeakEvent :SpeakEvent{... _groupName='codex', sid=..., _speakType=MEMBER_STARTED}`，并在松手后约 0.8 s 自动下载完成该条语音缓存（`ExternalMsgHelper taskEnd->task: .../cache/speech/<sid>, cause: COMPLETED`）。
+- 2b–2d 已落地于 [tools/ptt_group_channel.py](tools/ptt_group_channel.py)、[tools/ptt_android_live.py](tools/ptt_android_live.py) 与 [tools/PTTSettings.swift](tools/PTTSettings.swift)，动态 XML 切群（`codex` ↔ `Antigravity`）双向已验证返回 `True`。
 
-**涉及文件**：
-- [tools/ptt_group_channel.py](tools/ptt_group_channel.py)（或拆出群切换与轮询模块）
-- [tools/PTTSettings.swift](tools/PTTSettings.swift)（监听群变化事件、在空闲态安全切换 `TypingTarget`）
-- [tools/ptt_to_codex.py](tools/ptt_to_codex.py)（与 App 协作确保切群/切目标期间不混流）
-
-**执行步骤（必须按 2a → 2b → 2c → 2d 顺序推进）**：
-
-1. **2a 可行性实测（只调查，先不写业务代码）**：
-   - 在 BlueStacks 停留在 `codex` 群时，用实体对讲机在 `Antigravity` 群发一句短语音（再反过来测一次），通过 `hd-adb` 实测并记录到交接文档：
-     - 小米对讲机（`com.ifengyu.intercom`）是否发出系统通知（检查 `hd-adb shell dumpsys notification --noredact | grep -A 20 ifengyu`）；
-     - 群聊页面顶部/返回按钮是否有未读角标或浮层提示（`uiautomator dump` 对比前后 XML）；
-     - 群列表页各群项的 `resource-id`、未读红点/最新时间/正在讲话状态标识；
-     - B 群来消息时，BlueStacks 是否直接把 B 群音频播进 BlackHole 2ch，还是完全静音不播；
-     - 从实体按键到 ADB 检测到 B 群信号的端到端延迟（毫秒）。
-   - **止损门禁**：如果实测发现停在 A 群时，B 群既不播音、也无通知、也无角标/日志信号（任何非切回列表的被动信号都不存在），**立即停止并向用户汇报实测证据**，讨论替代方案（如短暂轮询群列表或硬件/双实例评估），不要凭空假设。
-2. **2b 群切换器（ADB 控件定位）**：
-   - 基于 2a 确认的信号，实现受控切群：返回群列表 → 按控件 `resource-id` 与群名文本精确点击目标群（严禁硬编码屏幕坐标）→ 校验 `topbar/title` 已变为目标群名 → 上报新群名。
-   - **安全约束**：
-     - 正在听写（`handsFreeActive`）、收尾、补听或草稿编辑期间**禁止切群**，待当前轮次回到待命态后再执行；
-     - 加切群防抖（例如 ≥ 2 秒），防止两群同时来语音时来回抖动；
-     - ADB 断连时复用 `hd-adb connect 127.0.0.1:5555` 自动重连，连续失败在界面明确提示。
-3. **2c 首句完整性评估与处理**：
-   - 记录切群前到达的第一条语音是否因切群耗时而丢失；
-   - 如小米对讲机进入群聊后不会自动补播未读首条，评估通过 `uiautomator` 定位最新一条语音气泡并点播回放的可行性；若点播存在误点旧语音风险，至少在日志明确提示「已自动切至 `{群名}` · 切群前首句可能未播放，请重说」。
-4. **2d 路由与草稿隔离衔接**：
-   - 群切换完成后，PTT App 在待命态自动将 `typingTarget` 切换为新群对应的目标客户端（Codex / Antigravity），并保持两个客户端原有未发送草稿互不覆盖、互不串台。
-
-**验收标准（DoD）**：
-- 在不手动操作 Mac 的前提下，实体对讲机在 `codex` 群 ↔ `Antigravity` 群之间来回切换各至少 3 次；
-- 每次语音只进入对应客户端输入框，零串台；
-- 首句正常上屏或按明确规则提示；
-- 2a 实测结论与本阶段代码一并提交。
+**剩余验收项**：
+- 重启新版 `PTT 对讲机测试.app`，在不手动操作 Mac 的前提下，实体对讲机在 `codex` 群 ↔ `Antigravity` 群之间来回切换各至少 3 次，确认首条语音补播、第二句起实时上屏与零串台。
 
 ---
 
@@ -172,20 +143,15 @@
 
 ---
 
-### 阶段 4：长时稳定运行与 `v0.2.0` 发版
+### 阶段 4：长时稳定运行
 
-**目标**：消除长时运行隐患，完成 24 小时待命验收并固化稳定版本标签。
+**目标**：完成 24 小时待命验收并固化后续稳定版本标签（SoundSource 试用版 20 分钟加噪问题已通过「Android 35 无外放 + Telemic」新路线彻底绕开，`scrcpy` 断流自动重连已于 `6e4d587` 落地）。
 
 **执行步骤**：
-1. **解决 SoundSource 试用版 20 分钟加噪限制**：由用户决定购买 SoundSource 授权，或更换为无试用限制的 per-app 音频分流方案；切换方案后重新做双通道隔离验证（16ch 不串回 2ch，系统提示音不进 2ch）。
-2. **补听与迟到文字实机验收**：
-   - 实机验证「补听第一段期间说出第二、第三段」的顺序写入与防重复；
-   - 验证「免按退出后迟到文字」与补听之间的竞态保护。
-3. **24 小时待命实测**：
-   - 记录基线与 24 小时后的内存（RSS / 压力）、CPU、ADB 掉线及自动重连次数、AX 定位恢复次数、误触发次数。
-4. **文档收口与打标签**：
-   - 更新 [HANDOFF-PTT-CODEX-MAC.md](HANDOFF-PTT-CODEX-MAC.md) 全部验收证据与当前基线；
-   - 按项目约定打带说明的 Git 标签 `v0.2.0`。
+1. **24 小时待命实测**：
+   - 记录基线与 24 小时后的内存（RSS / 压力）、CPU、`scrcpy` 自动重连次数、AX 定位恢复次数、误触发次数。
+2. **文档收口与打标签**：
+   - 更新 [HANDOFF-PTT-CODEX-MAC.md](HANDOFF-PTT-CODEX-MAC.md) 全部验收证据与当前基线，按项目约定打下一稳定版标签。
 
 **验收标准（DoD）**：
 - SoundSource 加噪限制已彻底解决；

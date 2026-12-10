@@ -1,6 +1,6 @@
 # Mac 对讲机语音输入（Codex / Antigravity）· 项目维护交接
 
-更新于 2026-12-10（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。实时语音任务请先看 [Android 实时音频实验交接](#2026-12-10-android-实时音频实验交接)。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)；历史报告保留每轮实验的原始边界。
+更新于 2026-12-10 09:25（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。实时语音任务请先看 [Android 实时音频实验交接](#2026-12-10-android-实时音频实验交接)。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)，工程复盘见 [项目经验总结](LESSONS-LEARNED.md)；历史报告保留每轮实验的原始边界。
 
 ## 接手先做什么
 
@@ -111,20 +111,20 @@ env ANDROID_HOME="$lab/sdk" ANDROID_SDK_ROOT="$lab/sdk" \
 
 ### 稳定版标签
 
-因 Codex 回归未通过，本轮**未打新标签**。确认 Codex、Antigravity 均通过后再打 `v0.2.0`。如需回到 Antigravity 已验证状态，用 `d323db7`。
+当前稳定里程碑标签为 **`v0.2.0`**（`6b62d56`），最新功能基线为 **`7499a8e`**（包含延迟优化、断流自动重连、自定义提示音开关、一键启动 Android 35 模拟器及多群自动跟随）。历史回滚标签为 `v0.1.0`。
 
 ## 当前版本和实机配置
 
-当前功能基线为 **d323db7**（此前为 04de3ff），部署的是支持独立双通道的签名版 App。旧回滚标签为 **v0.1.0**。现场主用豆包输入法的实时打字；正常听写、排队回放和补听都使用豆包。用户已明确要求这个模式不要改用本地模型。
+当前功能基线为 **`7499a8e`**，部署的是支持 **Android 35 无外放实时取音 + Telemic + 多群自动跟随** 的签名版 App（同时也保留 BlueStacks 缓存与传统 BlackHole 测试路径）。现场主用豆包输入法的实时打字；用户已明确要求这个模式不要改用本地模型。
 
 | 部件 | 实测配置 |
 | --- | --- |
-| BlueStacks Air | SoundSource 将 BlueStacks 单独分流到 BlackHole 2ch。安卓系统、铃声和通知音为 0，多项界面提示音已关。媒体音量保留 15/15，闹钟最低只能设为 1 |
-| macOS | 默认媒体及系统提示音输出是 Mac mini 扬声器；默认输入为 BlackHole 16ch；两条回环均为 48 kHz |
-| 豆包 | 麦克风手动选 BlackHole 16ch。免按用左 Option + 右 Shift，Fn 为补听长按听写 |
-| PTT App | 选「豆包输入法（自动）」，启用「豆包免按实时上屏」「蓝叠与豆包使用独立音频通道」；「目标客户端」默认「自动（按当前群名）」（可选 Codex / Antigravity），点击「启动」 |
-| 目标客户端 | Codex（`com.openai.codex`，`/Applications/ChatGPT.app`，26.1204.51411 / build 36969，当前定位受阻）与 Antigravity（`com.google.antigravity`，2.39.0，已验证通过） |
-| 分流工具 | SoundSource 已安装 ARK，用户已授权系统音频和麦克风。实际用的是试用版，约 20 分钟会开始在处理过的音频中加入噪声。长时间验收前须处理这个限制。未购买授权 |
+| 主用模拟器（实时无外放） | Android Emulator 37.4.3（Google APIs Android 35 ARM64，`PTTRealtime`，`emulator-5566`，ADB 端口 `5039`，`-no-audio` 无宿主外放，`remote_submix` 音量自动保底 ≥ 13/15），经 `scrcpy 3.3.4` raw PCM 实时送入 Telemic |
+| 备用模拟器（旧路径） | BlueStacks Air（`emulator-5554`），支持静音读取 AMR-NB 缓存送 Telemic，或旧双 BlackHole 测试路径 |
+| macOS | 默认媒体及系统提示音保留在原扬声器或耳机（如 `HUAWEI AM08`），不与群语音混音；UU 仅听普通 Mac 声音 |
+| 豆包 | 麦克风显式选 **Telemic**。免按用左 Option + 右 Shift，Fn 为传统补听长按听写 |
+| PTT App | 选「豆包输入法（自动）」，「连接状态」开启「使用 Android 35 实时取音（无外放）」，「目标客户端」默认「自动（按当前群名）」（可选 Codex / Antigravity），可按需开关「播放发送与异常提示音」及一键「启动模拟器」，点击「启动」 |
+| 目标客户端 | Codex（`com.openai.codex`，`/Applications/ChatGPT.app`，26.1204.51411 / build 36969，当前 AX 焦点待复查）与 Antigravity（`com.google.antigravity`，2.39.0，已验证全链路通过） |
 
 接手时先确认模拟器实际处于目标群（当前为 `codex` 或 `Antigravity`）。曾遇到 BlueStacks 进程在运行，但前台是应用中心，PTT 收到零音频。可单独核对群语音能否自动播放。本机 ADB 常以 `127.0.0.1:5555` 连接，[ptt_group_channel.py](tools/ptt_group_channel.py) 现已同时兼容 `emulator-\d+`、`127.0.0.1:\d+` 与 `localhost:\d+`，并在无设备时自动执行一次 `hd-adb connect 127.0.0.1:5555`。群名显示失败与音频取不到是不同问题。模拟器内部使用媒体音量的其他音源仍可进入 2ch，群名本身不能给 PCM 标记来源。
 
@@ -152,24 +152,27 @@ BlueStacks → BlackHole 2ch → PTT 持续采集、滴声识别和缓存 → Bl
 ## 架构与交付内容
 
 ```text
-实体对讲机 → 小米对讲机群（codex / Antigravity）→ BlueStacks Air 内官方 Android App 自动播放
-                                       ↓
-                          macOS BlackHole 2ch 虚拟回环
-                                       ↓
-           PTT App 管理 Python 监听会话、群名路由和 Core Audio 采集进程
-                         ↙                           ↘
-  豆包在已确认的目标输入框听写（Codex/Antigravity）   本地 Whisper 或豆包自动回放转写
-  读回文本，处理口令并按回车                          拼接草稿，按实际聊天 UUID 交给 Codex CLI
+实体对讲机 → 小米对讲机群（codex / Antigravity）
+                     ↓
+  Android 35 无外放模拟器（emulator-5566, -no-audio）+ logcat 跨群监听
+                     ↓
+  scrcpy 3.3.4 实时原始 PCM（48kHz s16le）→ 转换 + 滴声剔除 → Telemic 纯输入
+                     ↓
+  PTT App 管理会话、自动切群/切换上屏目标、轻提示音反馈与豆包免按握手
+                     ↓
+  豆包在已确认的目标输入框逐字上屏（Codex / Antigravity）→ 删结束词并按回车
 ```
 
 | 入口 | 维护内容 |
 | --- | --- |
-| [tools/PTTSettings.swift](tools/PTTSettings.swift) | SwiftUI、设置、模式互锁、目标客户端选择与群名路由、BlueStacks 与音频状态、会话和日志、Codex/Antigravity 输入框定位、豆包按键、草稿核对和恢复 |
-| [tools/start_codex_voice.sh](tools/start_codex_voice.sh) / [tools/ptt_to_codex.py](tools/ptt_to_codex.py) | 使用项目 venv，管理监听独占锁、采集、滑动窗滴声识别、切段、免按收尾队列、本地模型和 CLI 提交 |
+| [tools/PTTSettings.swift](tools/PTTSettings.swift) | SwiftUI、设置、模式互锁、Android 35 实时模式开关与一键启动模拟器、目标客户端选择与自动切群响应、自定义轻提示音、输入框定位、豆包按键、草稿核对和恢复 |
+| [tools/ptt_android_live.py](tools/ptt_android_live.py) | Android 35 `scrcpy` 原始 PCM 实时拉流、`remote_submix` 音量保底、0.28 s 起播与 1.20× 温和追平、879 Hz 滴声剔除与松开收尾、断流自动重连、`logcat` 多群自动跟随与首条缓存补播 |
+| [tools/ptt_telemic.py](tools/ptt_telemic.py) | Telemic UDP 封包、AMR-NB 解码、BlueStacks 静音缓存回退路径，以及向 `ptt_android_live.py` 的模式路由 |
+| [tools/start_codex_voice.sh](tools/start_codex_voice.sh) / [tools/ptt_to_codex.py](tools/ptt_to_codex.py) | 使用项目 venv，管理监听独占锁、采集、滑动窗 `PTTChime` 滴声识别、切段、免按收尾队列、本地模型和 CLI 提交 |
 | [tools/ptt_command_buffer.py](tools/ptt_command_buffer.py) | 结束词、草稿缓冲、中文与阿拉伯数字口令解析。原生输入方式也用它分类，实际编辑由 Swift 完成 |
 | [tools/ptt_doubao.py](tools/ptt_doubao.py) / [tools/doubao_hotkey.swift](tools/doubao_hotkey.swift) | 豆包预检、音频回放、辅助功能和按键探测，App 随包签名 helper |
-| [tools/capture_blackhole.swift](tools/capture_blackhole.swift) / [tools/play_blackhole_sample.swift](tools/play_blackhole_sample.swift) | 48 kHz、双声道、Float32 PCM。20 ms 一帧，合计 384,000 字节/秒 |
-| [tools/ptt_group_channel.py](tools/ptt_group_channel.py) | 通过 BlueStacks 的 `hd-adb`（兼容 `127.0.0.1:N` 与断线自动重连）和 UI 布局读当前群名 |
+| [tools/capture_blackhole.swift](tools/capture_blackhole.swift) / [tools/play_blackhole_sample.swift](tools/play_blackhole_sample.swift) | 48 kHz、双声道、Float32 PCM；供传统测试模式与历史双 BlackHole 路径使用 |
+| [tools/ptt_group_channel.py](tools/ptt_group_channel.py) | 读取当前群名（兼容 Android 35 `emulator-5566` 与 BlueStacks `hd-adb` 自动重连），以及基于实时 XML 控件的零硬编码切群（`switch_lab_group`） |
 | [tools/build_ptt_settings.sh](tools/build_ptt_settings.sh) | 构建 App 与 helper，沿用签名、校验后复制到项目根目录 |
 | [tools/ptt_listener.py](tools/ptt_listener.py)、[tools/capture_bluestacks_audio.swift](tools/capture_bluestacks_audio.swift)、[tools/capture_process_tap.swift](tools/capture_process_tap.swift) | 历史 ADB 缓存、ScreenCaptureKit、Core Audio 进程 Tap 实验，供研究 |
 

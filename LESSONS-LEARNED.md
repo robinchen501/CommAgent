@@ -50,9 +50,11 @@
 
 ---
 
-## 四、多目标路由与 ADB 稳定性
+## 四、多目标路由、自动切群与 ADB 稳定性
 
 - **一目标一群 + 群名路由**：音频流本身不带群或发言者身份，采用「`codex` 群 / `Antigravity` 群」物理分群，由 [tools/ptt_group_channel.py](tools/ptt_group_channel.py) 读取当前群名自动匹配目标客户端，并保留界面手动固定目标作为兜底。
+- **跨群自动跟随与首条不丢**：实测 Android 35 小米对讲机在非当前群来语音时，会在 `logcat`（`LogUtils-A`）毫秒级打印 `MediaHelper onSpeakEvent`（含 `_groupName` 与 `sid`），并在松手后约 0.8 s 自动下载完成 AMR-NB 缓存（`ExternalMsgHelper taskEnd... COMPLETED`）。利用这一机制可实现「毫秒级感知跨群 → 动态 XML `tv_name` 控件切群（零硬编码坐标）→ `PTT_SWITCH_GROUP` 同步切换上屏目标 → 首条语音解码补播、第二句起实时上屏」。
+- **实流低延迟与 7×24 挂机**：起播等待可收紧至 `0.28 s`，预缓冲 > `0.30 s` 时以 `1.20×` 温和追平；外层对 `scrcpy` 断流做指数退避自动重连并重新保底 `remote_submix` 音量。
 - **ADB 防串设备与自动重连**：当 BlueStacks（`emulator-5554`）与 Android 35 实验模拟器（`emulator-5566`，5039 端口）同时存在时，`adb devices` 会列出多个设备。所有 ADB 调用必须显式指定端口与序列号；BlueStacks 的 `127.0.0.1:5555` 偶发后台断连时需自动重连。
 
 ---
