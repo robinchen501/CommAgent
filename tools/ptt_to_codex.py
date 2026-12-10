@@ -122,11 +122,14 @@ class PTTChime:
     """Distinguish the press chime's side peaks from the nearly pure release tone."""
 
     max_frames = 5
+    # Independent 20 ms windows tolerate a chime straddling the capture's frame boundaries.
+    _phase = 2 * np.pi * 879 * np.arange(FRAME_SAMPLES) / 48_000
+    _carrier = np.vstack((np.sin(_phase), np.cos(_phase)))
 
     def __init__(self):
         self.frames = []
 
-    def observe(self, mono, level, *, check_press=False):
+    def observe(self, mono, level, *, check_press=False, check_pair=False):
         if level >= 0.001:
             if len(self.frames) <= self.max_frames:
                 self.frames.append(mono)
@@ -136,6 +139,11 @@ class PTTChime:
                     length = len(self.frames)
                     self.frames.clear()
                     return "press", length
+            if check_pair and 3 <= len(self.frames) <= self.max_frames:
+                if all(self.carrier_share(frame) >= 0.78 for frame in self.frames[-3:]):
+                    length = len(self.frames)
+                    self.frames.clear()
+                    return "paired-press", length
             return None, 0
 
         frames, self.frames = self.frames, []
@@ -145,6 +153,14 @@ class PTTChime:
         if kind is None and check_press and 3 <= len(frames) <= 4 and self.shifted_press(mono, frames):
             kind = "press"
         return kind, len(frames)
+
+    @classmethod
+    def carrier_share(cls, frame):
+        energy = float(np.sum(frame * frame))
+        if energy <= 0:
+            return 0
+        projections = np.sum(cls._carrier * frame, axis=1)
+        return float(np.sum(projections * projections)) * 2 / (FRAME_SAMPLES * energy)
 
     def shifted_press(self, mono, frames=None):
         # The Core Audio callback and the remote chime start on independent clocks.
@@ -244,7 +260,11 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                 mono = frame.reshape(-1, 2).mean(axis=1, dtype=np.float32)
                 level = float(np.sqrt(np.mean(mono ** 2))) if np.isfinite(mono).all() else 0
                 audible = level > threshold
-                tone, tone_frames = (chime.observe(mono, level, check_press=captured == 0)
+                pair_window = False
+                if captured == 0 and last_release_at is not None and not from_queue:
+                    elapsed = clock() - last_release_at
+                    pair_window = PTT_CHIME_DEBOUNCE_SECONDS <= elapsed <= PTT_CHIME_PAIR_WINDOW_SECONDS
+                tone, tone_frames = (chime.observe(mono, level, check_press=captured == 0, check_pair=pair_window)
                                      if chime is not None else (None, 0))
                 if captured and not queued_round and not rejected and tone == "release":
                     if not waiting_for_speech and len(trailing) >= tone_frames:
@@ -257,11 +277,7 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                     if active_frames == 0:
                         queued_round = from_queue
                     active_frames = active_frames + 1 if audible else 0
-                    if tone == "release" and last_release_at is not None and not queued_round:
-                        elapsed = clock() - last_release_at
-                        paired_press = PTT_CHIME_DEBOUNCE_SECONDS <= elapsed <= PTT_CHIME_PAIR_WINDOW_SECONDS
-                    else:
-                        paired_press = False
+                    paired_press = pair_window and tone in ("release", "paired-press")
                     if tone == "press" or paired_press:
                         leading.clear()
                         active_frames = 0
