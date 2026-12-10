@@ -866,15 +866,39 @@ final class TestSession: ObservableObject {
         return true
     }
 
+    private func skipNativeDictation(_ reason: String) {
+        status = reason
+        log(reason)
+        replyToCapture(false)
+    }
+
     private func startNativeDictation(handsFree: Bool = false, isRetry: Bool = false) {
-        guard let target = typingTarget, !stopping, !handsFreeActive else { replyToCapture(false); return }
+        guard !stopping else { replyToCapture(false); return }
+        guard let target = typingTarget else {
+            skipNativeDictation("未找到已选的目标输入框")
+            return
+        }
         typingTask = Task { @MainActor in
-            guard await target.activate(), !Task.isCancelled, !self.stopping,
-                  let text = target.text, let selection = target.selection,
+            let focused = await target.activate()
+            guard !Task.isCancelled, !self.stopping else {
+                self.replyToCapture(false)
+                return
+            }
+            guard focused else {
+                self.skipNativeDictation("未能恢复已选输入框的焦点 · 本段已跳过")
+                return
+            }
+            if self.handsFreeActive {
+                let ended = await self.endNativeInput()
+                self.skipNativeDictation(ended
+                    ? "已结束上一轮免按听写 · 本段已跳过"
+                    : "上一轮免按听写尚未结束 · 本段已跳过")
+                return
+            }
+            guard let text = target.text, let selection = target.selection,
                   selection.length == 0, selection.location >= 0,
                   selection.location <= (text as NSString).length else {
-                self.status = "请重新选中目标输入框并放置光标"
-                self.replyToCapture(false)
+                self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
                 return
             }
             if isRetry {
@@ -897,10 +921,14 @@ final class TestSession: ObservableObject {
             let started = handsFree ? await target.pressHandsFreeShortcut() : target.fn(true)
             self.handsFreeActive = handsFree && started
             self.fnHeld = !handsFree && started
-            self.status = started ? (handsFree ? "豆包免按听写 · 请开始说话" : "豆包正在目标输入框听写")
-                                  : "无法触发豆包听写"
-            self.replyToCapture(started)
-            if started { self.watchForDraftChanges(in: target) }
+            guard started else {
+                self.draftSnapshot = nil
+                self.skipNativeDictation("未能触发豆包听写快捷键 · 本段已跳过")
+                return
+            }
+            self.status = handsFree ? "豆包免按听写 · 请开始说话" : "豆包正在目标输入框听写"
+            self.replyToCapture(true)
+            self.watchForDraftChanges(in: target)
         }
     }
 

@@ -123,6 +123,7 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
         pending = bytearray()
     queued_bytes = len(pending)
     queued_round = False
+    rejected = False
     captured = 0
     active_frames = 0
     quiet_frames = 0
@@ -130,7 +131,7 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
     with selectors.DefaultSelector() as reads:
         reads.register(source, selectors.EVENT_READ)
         while latest is None or clock() < latest:
-            if captured and not queued_round and end_requested():
+            if captured and not queued_round and not rejected and end_requested():
                 return "ending"
             if len(pending) < FRAME_BYTES:
                 if not reads.select(timeout=0.25):
@@ -157,16 +158,28 @@ def monitor_hands_free(source, threshold, on_signal, end_requested,
                     latest = clock() + LONG_CAPTURE_SECONDS + 5
                     if queued_round:
                         print("检测到收尾期间的对讲语音 · 已排队", flush=True)
-                    elif not on_signal(pending):
-                        return "not-started"
+                    else:
+                        reply = on_signal(pending)
+                        if reply not in ("OK", "SKIP"):
+                            raise RuntimeError("未收到 App 的豆包启动确认 · 请重新启动监听")
+                        rejected = reply == "SKIP"
+                        if rejected:
+                            # Consume this utterance without re-arming on each audible frame.
+                            latest = None
+                            print("本段未启动豆包听写 · 等待静音后恢复待命", flush=True)
+                        else:
+                            print("听写已开始 · 豆包直接收听 BlackHole", flush=True)
                     captured = active_frames - 1
-                    recording.extend(b"".join(leading))
-                    if not queued_round:
-                        print("听写已开始 · 豆包直接收听 BlackHole", flush=True)
-                else:
+                    if not rejected:
+                        recording.extend(b"".join(leading))
+                elif not rejected:
                     recording.extend(raw)
                 quiet_frames = 0 if audible else quiet_frames + 1
                 captured += 1
+                if rejected:
+                    if quiet_frames >= idle_seconds * FRAMES_PER_SECOND:
+                        return "skipped"
+                    continue
                 if not queued_round and captured % (15 * FRAMES_PER_SECOND) == 0:
                     print(f"免按听写 · {captured // FRAMES_PER_SECOND}/60 秒", flush=True)
                 if quiet_frames >= idle_seconds * FRAMES_PER_SECOND:
@@ -188,7 +201,7 @@ def run_hands_free(args, doubao):
         reply = doubao.wait_for_app_message(args.stopping, 8, drain_audio=child.stdout,
                                             buffered_audio=buffered_audio)
         armed = reply == "OK"
-        return armed
+        return reply
 
     def end_requested():
         return bool(select.select([sys.stdin], [], [], 0)[0]) and doubao.read_control_message() == "END"
@@ -215,6 +228,9 @@ def run_hands_free(args, doubao):
             recording = bytearray()
             result = monitor_hands_free(child.stdout, args.threshold, on_signal, end_requested,
                                        recording, idle_seconds=args.hands_free_idle_seconds, pending=pending)
+            if result == "skipped":
+                # The bytes left after the quiet boundary belong to the next listening round.
+                continue
             if result == "queued":
                 print("正在处理排队语音 · 回放给豆包", flush=True)
             elif result == "ending":
@@ -225,8 +241,6 @@ def run_hands_free(args, doubao):
                 print("免按听写 · 60 秒已到，正在结束并检查结束词", flush=True)
             elif armed:
                 print("免按听写已结束 · 未收到完整音频", flush=True)
-            else:
-                raise RuntimeError("未能确认豆包免按已启动 · 请检查快捷键")
             reply = None
             if armed:
                 end_round()
