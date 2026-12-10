@@ -128,10 +128,9 @@ class PTTChime:
         if level >= 0.001:
             if len(self.frames) <= self.max_frames:
                 self.frames.append(mono)
-            # The caller can start talking immediately after the press sound.
-            # Check the expected chime length without waiting for a quiet frame.
+            # Check during the chime so immediate speech does not hide the press.
             if check_press and 4 <= len(self.frames) <= self.max_frames:
-                if self.analyze(self.frames) == "press":
+                if self.analyze(self.frames) == "press" or self.shifted_press(mono):
                     length = len(self.frames)
                     self.frames.clear()
                     return "press", length
@@ -140,7 +139,21 @@ class PTTChime:
         frames, self.frames = self.frames, []
         if not 3 <= len(frames) <= self.max_frames:
             return None, 0
-        return self.analyze(frames), len(frames)
+        kind = self.analyze(frames)
+        if kind is None and check_press and 3 <= len(frames) <= 4 and self.shifted_press(mono, frames):
+            kind = "press"
+        return kind, len(frames)
+
+    def shifted_press(self, mono, frames=None):
+        # The Core Audio callback and the remote chime start on independent clocks.
+        # Shift the analysis by half a 20 ms frame before deciding it is a different sound.
+        if frames is None:
+            frames = self.frames[:-1]
+        half = FRAME_SAMPLES // 2
+        if len(frames) < 3:
+            return False
+        samples = np.concatenate([frames[0][half:], *frames[1:], mono[:half]])
+        return self.analyze((samples,)) == "press"
 
     @classmethod
     def analyze(cls, frames):
