@@ -253,24 +253,49 @@ struct TypingTarget {
         return false
     }
 
+    private func isWindowFocused(in application: AXUIElement) -> Bool {
+        guard !app.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              let current = Self.element(application, kAXFocusedWindowAttribute) else { return false }
+        return CFEqual(current, window)
+    }
+
+    private func focusEditor(in application: AXUIElement) async -> Bool {
+        guard !Task.isCancelled, isWindowFocused(in: application) else { return false }
+        if isFocused { return true }
+
+        // A changed chat or detached AX element must be reselected.
+        if Self.ancestor(of: field, matching: { CFEqual($0, window) }, limit: 30) != nil {
+            _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return false }
+            if isFocused { return true }
+        }
+        guard clickVerifiedEditor(in: application) else { return false }
+        try? await Task.sleep(for: .milliseconds(250))
+        return !Task.isCancelled && isFocused
+    }
+
     func activate() async -> Bool {
         if isFocused { return true }
-        guard await Self.bringToFront(app, window: window) else { return false }
-        for _ in 0..<18 {
-            if isFocused { return true }
+        guard !Task.isCancelled, await Self.bringToFront(app, window: window) else { return false }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        for _ in 0..<10 {
+            guard !Task.isCancelled else { return false }
+            if isWindowFocused(in: application) {
+                return await focusEditor(in: application)
+            }
             try? await Task.sleep(for: .milliseconds(100))
         }
         return false
     }
 
     var isFocused: Bool {
-        guard !app.isTerminated,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
-        let element = AXUIElementCreateApplication(app.processIdentifier)
-        guard let current = Self.element(element, kAXFocusedWindowAttribute), CFEqual(current, window),
-              let focus = Self.element(element, kAXFocusedUIElementAttribute), CFEqual(focus, field)
-        else { return false }
-        return true
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        guard isWindowFocused(in: application),
+              let focus = Self.element(application, kAXFocusedUIElementAttribute) else { return false }
+        return CFEqual(focus, field)
     }
 
     var text: String? { Self.value(field, kAXValueAttribute) as? String }
