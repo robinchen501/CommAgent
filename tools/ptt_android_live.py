@@ -34,7 +34,10 @@ MIN_TRIGGER_FRAMES = 3  # 60 ms
 PRE_ROLL_FRAMES = 18  # 360 ms
 SILENCE_END_SECONDS = 1.5
 MAX_UTTERANCE_SECONDS = 60.0
-DOUBAO_ARM_LEAD_SECONDS = 0.50
+DOUBAO_ARM_LEAD_SECONDS = 0.28
+CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
+CATCHUP_SPEED = 1.20
+RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
 
 
 def lab_adb(*args, timeout=8):
@@ -176,29 +179,33 @@ def wait_for_app_draining(stream, raw_pending, stopping, seconds, capture_frames
     while not stopping.is_set() and time.monotonic() < deadline:
         for raw in drain_raw_frames(stream, raw_pending, timeout=0.02):
             if capture_frames is not None:
-                _, pcm, rms = s16_stereo_to_f32_mono(raw)
-                capture_frames.append((pcm, rms))
+                mono, pcm, rms = s16_stereo_to_f32_mono(raw)
+                capture_frames.append((mono, pcm, rms))
         message = app_message(0)
         if message in ("OK", "SKIP", "NO_TEXT"):
             return message == "OK"
     return False
 
 
-def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
-    from ptt_doubao import DoubaoTranscriber
+def strip_leading_chime_frames(frames):
+    """Drop leading 879 Hz press-chime frames while preserving all speech onset frames."""
+    items = list(frames)
+    index = 0
+    dropped = 0
+    while index < len(items) and dropped < 6:
+        mono, _, rms = items[index]
+        if rms < VOICE_RMS_THRESHOLD:
+            index += 1
+            continue
+        if PTTChime.is_tone_frame(mono, rms):
+            dropped += 1
+            index += 1
+            continue
+        break
+    return items[index:] if dropped else items
 
-    helpers = ROOT / "PTT 对讲机测试.app/Contents/Helpers"
-    health = DoubaoTranscriber.invoke(helpers / "play_doubao_feed", "--probe-telemic", check=False)
-    if health.returncode:
-        raise RuntimeError("未检测到纯输入 Telemic 设备 · 请先安装驱动")
-    sources = DoubaoTranscriber.invoke(helpers / "doubao_hotkey", "--sources").stdout
-    if not any(line.startswith("Current input source: com.bytedance.inputmethod.doubaoime")
-               for line in sources.splitlines()):
-        raise RuntimeError("请先将系统输入法切换为豆包，并在豆包设置中选择 Telemic")
 
-    silence_frames_limit = max(1, int(idle_seconds * 50))
-    max_frames_limit = int(MAX_UTTERANCE_SECONDS * 50)
-
+def _stream_session(stopping, idle_seconds, silence_frames_limit, max_frames_limit):
     with scrcpy_raw_pcm_stream() as (stream, raw_pending), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         level = ensure_submix_volume()
         if level is not None:
@@ -215,8 +222,8 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
             for raw in frames:
                 if stopping.is_set():
                     break
-                _, pcm, rms = s16_stereo_to_f32_mono(raw)
-                pre_roll.append(pcm)
+                mono, pcm, rms = s16_stereo_to_f32_mono(raw)
+                pre_roll.append((mono, pcm, rms))
                 if rms >= VOICE_RMS_THRESHOLD:
                     active_streak += 1
                 else:
@@ -240,19 +247,18 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
                 lead_until = time.monotonic() + DOUBAO_ARM_LEAD_SECONDS
                 while not stopping.is_set() and time.monotonic() < lead_until:
                     for extra in drain_raw_frames(stream, raw_pending, timeout=0.02):
-                        _, epcm, erms = s16_stereo_to_f32_mono(extra)
-                        queued.append((epcm, erms))
+                        emono, epcm, erms = s16_stereo_to_f32_mono(extra)
+                        queued.append((emono, epcm, erms))
 
                 if stopping.is_set():
                     break
 
                 print(f"开始实时送入 Telemic · 首帧后 {time.monotonic() - first_audio_at:.2f} 秒", flush=True)
                 pcm_queue = bytearray()
-                for item in queued:
-                    pcm_queue.extend(item[0] if isinstance(item, tuple) else item)
+                for _, fpcm, _ in strip_leading_chime_frames(queued):
+                    pcm_queue.extend(fpcm)
 
-                sent_bytes = 0
-                pacing_start = time.monotonic()
+                next_send_at = time.monotonic()
                 quiet_frames = 0
                 total_frames = 0
                 ended_early = False
@@ -293,20 +299,21 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
 
                         while len(pcm_queue) >= TELEMIC_PACKET_BYTES:
                             now = time.monotonic()
-                            target_time = pacing_start + sent_bytes / PCM_BYTES_PER_SECOND
-                            if now < target_time:
+                            if now < next_send_at:
                                 break
                             packet = bytes(pcm_queue[:TELEMIC_PACKET_BYTES])
                             del pcm_queue[:TELEMIC_PACKET_BYTES]
                             udp.send(PCM_HEADER + packet)
-                            sent_bytes += len(packet)
+                            rate = CATCHUP_SPEED if len(pcm_queue) > CATCHUP_THRESHOLD_BYTES else 1.0
+                            step = (len(packet) / PCM_BYTES_PER_SECOND) / rate
+                            next_send_at = max(now, next_send_at + step)
 
                         if draining_reason is not None and len(pcm_queue) < TELEMIC_PACKET_BYTES:
                             break
 
                     # Brief quiet tail so Doubao flushes final syllables cleanly.
                     if not stopping.is_set() and not ended_early:
-                        tail_until = time.monotonic() + 0.35
+                        tail_until = time.monotonic() + 0.30
                         while not stopping.is_set() and time.monotonic() < tail_until:
                             drain_raw_frames(stream, raw_pending, timeout=0.02)
                 finally:
@@ -318,4 +325,39 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
                         print("豆包未确认写入 · 监听继续", flush=True)
                     else:
                         print("Android 35 实时取音已待命 · 等待下一段群语音", flush=True)
+                break
+
+
+def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
+    from ptt_doubao import DoubaoTranscriber
+
+    helpers = ROOT / "PTT 对讲机测试.app/Contents/Helpers"
+    health = DoubaoTranscriber.invoke(helpers / "play_doubao_feed", "--probe-telemic", check=False)
+    if health.returncode:
+        raise RuntimeError("未检测到纯输入 Telemic 设备 · 请先安装驱动")
+    sources = DoubaoTranscriber.invoke(helpers / "doubao_hotkey", "--sources").stdout
+    if not any(line.startswith("Current input source: com.bytedance.inputmethod.doubaoime")
+               for line in sources.splitlines()):
+        raise RuntimeError("请先将系统输入法切换为豆包，并在豆包设置中选择 Telemic")
+
+    silence_frames_limit = max(1, int(idle_seconds * 50))
+    max_frames_limit = int(MAX_UTTERANCE_SECONDS * 50)
+    failures = 0
+
+    while not stopping.is_set():
+        started_at = time.monotonic()
+        try:
+            _stream_session(stopping, idle_seconds, silence_frames_limit, max_frames_limit)
+            failures = 0
+        except BrokenPipeError:
+            raise
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if stopping.is_set():
+                break
+            if time.monotonic() - started_at >= 15.0:
+                failures = 0
+            delay = RECONNECT_BACKOFF_SECONDS[min(failures, len(RECONNECT_BACKOFF_SECONDS) - 1)]
+            failures += 1
+            print(f"Android 35 实时音频流断开（{exc}）· {delay:.0f} 秒后自动重连", flush=True)
+            if stopping.wait(delay):
                 break

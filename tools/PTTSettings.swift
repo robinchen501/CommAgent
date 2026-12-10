@@ -1132,9 +1132,18 @@ final class TestSession: ObservableObject {
         return true
     }
 
+    private func playFeedbackSound(_ name: String) {
+        guard UserDefaults.standard.object(forKey: "pttFeedbackSoundsEnabled") as? Bool ?? true else { return }
+        if let sound = NSSound(named: NSSound.Name(name)) {
+            sound.volume = 0.45
+            sound.play()
+        }
+    }
+
     private func skipNativeDictation(_ reason: String) {
         status = reason
         log(reason)
+        playFeedbackSound("Basso")
         replyToCapture(false)
     }
 
@@ -1404,6 +1413,7 @@ final class TestSession: ObservableObject {
         guard removed, !stopping, !Task.isCancelled, target.isFocused, shortcutVerified else {
             lastNativeEdit = nil
             status = "快捷指令未完成 · 草稿已备份"
+            playFeedbackSound("Basso")
             return true
         }
         if target.targetApp == .antigravity, target.text == original, original != draftAfterEdit {
@@ -1495,6 +1505,7 @@ final class TestSession: ObservableObject {
                 status = "结束词未清除 · 未按回车"
             }
             log(status)
+            playFeedbackSound("Basso")
             return
         }
         let verifiedAfterRemoval: Bool = {
@@ -1515,6 +1526,9 @@ final class TestSession: ObservableObject {
                 staleAntigravityDraft = nil
                 nativeSegments.removeAll()
                 lastNativeEdit = nil
+                playFeedbackSound("Tink")
+            } else {
+                playFeedbackSound("Basso")
             }
         } else {
             if target.targetApp == .antigravity, target.text == original, original != expected {
@@ -1700,6 +1714,7 @@ struct SettingsView: View {
 
     @AppStorage("pttRecognitionEngine") private var engine = Engine.local
     @AppStorage("pttTargetSelection") private var targetSelection = TargetSelection.auto
+    @AppStorage("pttFeedbackSoundsEnabled") private var feedbackSoundsEnabled = true
     @State private var dictation = ""
     @State private var showFormalSetup = false
     @State private var lastRunWasFormal = false
@@ -1724,6 +1739,7 @@ struct SettingsView: View {
     @State private var route = AudioRoute.read()
     @State private var blueStacksRunning = Self.isBlueStacksRunning
     @State private var androidLiveEnabled = Self.isAndroidLiveEnabled
+    @State private var launchingEmulator = false
     @State private var groupChannel = GroupChannel()
     @State private var checkingChannel = false
 
@@ -1731,8 +1747,71 @@ struct SettingsView: View {
         Bundle.main.bundleURL.deletingLastPathComponent()
     }
 
+    private static var androidLiveFlagURL: URL {
+        projectRoot.appendingPathComponent(".ptt-runtime/avd-lab/use-live")
+    }
+
     private static var isAndroidLiveEnabled: Bool {
-        FileManager.default.fileExists(atPath: projectRoot.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path)
+        FileManager.default.fileExists(atPath: androidLiveFlagURL.path)
+    }
+
+    private func setAndroidLiveMode(_ enabled: Bool) {
+        let fm = FileManager.default
+        let flag = Self.androidLiveFlagURL
+        if enabled {
+            try? fm.createDirectory(at: flag.deletingLastPathComponent(), withIntermediateDirectories: true)
+            _ = fm.createFile(atPath: flag.path, contents: Data())
+        } else {
+            try? fm.removeItem(at: flag)
+        }
+        androidLiveEnabled = Self.isAndroidLiveEnabled
+        Task { await refreshChannel() }
+    }
+
+    private func launchAndroidEmulator() {
+        guard !launchingEmulator else { return }
+        let lab = Self.projectRoot.appendingPathComponent(".ptt-runtime/avd-lab")
+        let emulator = lab.appendingPathComponent("sdk/emulator/emulator")
+        guard FileManager.default.isExecutableFile(atPath: emulator.path) else {
+            groupChannel = GroupChannel(detail: "未找到 Android 35 模拟器二进制（.ptt-runtime/avd-lab）")
+            return
+        }
+        launchingEmulator = true
+        let task = Process()
+        task.executableURL = emulator
+        task.arguments = [
+            "-avd", "PTTRealtime", "-port", "5566", "-no-audio",
+            "-no-boot-anim", "-gpu", "swiftshader_indirect"
+        ]
+        var env = ProcessInfo.processInfo.environment
+        let sdk = lab.appendingPathComponent("sdk").path
+        env["ANDROID_HOME"] = sdk
+        env["ANDROID_SDK_ROOT"] = sdk
+        env["ANDROID_AVD_HOME"] = lab.appendingPathComponent("avd").path
+        env["ANDROID_USER_HOME"] = lab.path
+        env["ANDROID_ADB_SERVER_PORT"] = "5039"
+        env["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:5039"
+        task.environment = env
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+        } catch {
+            launchingEmulator = false
+            groupChannel = GroupChannel(detail: "未能启动 Android 35 模拟器：\(error.localizedDescription)")
+            return
+        }
+        Task {
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .seconds(2))
+                await refreshChannel()
+                if groupChannel.name != nil || (groupChannel.detail?.contains("打开小米对讲机群聊") == true) {
+                    break
+                }
+            }
+            launchingEmulator = false
+        }
     }
 
     private static var isBlueStacksRunning: Bool {
@@ -2024,13 +2103,25 @@ struct SettingsView: View {
         let ready = route.ready(requiresInput: requiresInput)
         return VStack(spacing: 14) {
             card("连接状态", icon: "link") {
+                Toggle("使用 Android 35 实时取音（无外放）", isOn: Binding(
+                    get: { androidLiveEnabled },
+                    set: { setAndroidLiveMode($0) }
+                ))
+                .disabled(session.running || session.selectingTypingTarget)
+                Divider()
                 if androidLiveEnabled {
                     let emulatorConnected = groupChannel.name != nil
                         || (groupChannel.detail?.contains("打开小米对讲机群聊") == true)
-                    LabeledContent("Android 35 实时模拟器") {
-                        Label(checkingChannel ? "检查中…" : (emulatorConnected ? "已连接（emulator-5566）" : "未连接"),
-                              systemImage: emulatorConnected ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(emulatorConnected ? Color.green : .secondary)
+                    HStack {
+                        LabeledContent("Android 35 实时模拟器") {
+                            Label(launchingEmulator ? "正在启动…" : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接（emulator-5566）" : "未连接")),
+                                  systemImage: emulatorConnected ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(emulatorConnected ? Color.green : .secondary)
+                        }
+                        if !emulatorConnected {
+                            Button(launchingEmulator ? "启动中…" : "启动模拟器") { launchAndroidEmulator() }
+                                .disabled(launchingEmulator)
+                        }
                     }
                 } else {
                     LabeledContent("BlueStacks Air") {
@@ -2057,6 +2148,20 @@ struct SettingsView: View {
                 }
                 .disabled(session.running || session.selectingTypingTarget)
                 Text(resolvedTargetSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Divider()
+                HStack {
+                    Toggle("播放发送与异常提示音", isOn: $feedbackSoundsEnabled)
+                    Button("试听") {
+                        if let sound = NSSound(named: NSSound.Name("Tink")) {
+                            sound.volume = 0.45
+                            sound.play()
+                        }
+                    }
+                    .disabled(!feedbackSoundsEnabled)
+                }
+                Text("成功按回车发送时播放轻音 Tink，未识别或跳过时播放 Basso，方便盲操作确认。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Divider()
