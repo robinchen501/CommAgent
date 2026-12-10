@@ -488,7 +488,8 @@ def run_hands_free(args, doubao):
 
 
 def run(args):
-    print(f"Target Codex chat: {args.thread}", flush=True)
+    if not args.live_typing:
+        print(f"Target Codex chat: {args.thread}", flush=True)
     if args.send:
         subprocess.run([CODEX, "app-server", "daemon", "version"], check=True,
                        capture_output=True, timeout=8)

@@ -37,7 +37,8 @@ def group_title(layout):
 def read_channel():
     if not ADB.is_file():
         return {"detail": "未找到 BlueStacks 的设备连接工具"}
-    devices = re.findall(r"^(emulator-\d+)\s+device(?:\s|$)", adb("devices"), flags=re.M)
+    devices = re.findall(r"^((?:emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+))\s+device(?:\s|$)",
+                         adb("devices"), flags=re.M)
     if not devices:
         return {"detail": "未连接到本机 BlueStacks 模拟器"}
     if len(devices) != 1:

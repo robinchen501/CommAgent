@@ -4,14 +4,79 @@ import Carbon
 import CoreAudio
 import SwiftUI
 
+enum TypingApp: String, CaseIterable, Identifiable {
+    case codex
+    case antigravity
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .codex: return "Codex"
+        case .antigravity: return "Antigravity"
+        }
+    }
+
+    var bundleIdentifier: String {
+        switch self {
+        case .codex: return "com.openai.codex"
+        case .antigravity: return "com.google.antigravity"
+        }
+    }
+
+    var enablesManualAccessibility: Bool {
+        self == .antigravity
+    }
+
+    static func matching(bundleIdentifier: String?) -> Self? {
+        guard let bundleIdentifier else { return nil }
+        return allCases.first { $0.bundleIdentifier == bundleIdentifier }
+    }
+
+    static func matching(channelName: String?) -> Self? {
+        guard let raw = channelName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.contains("antigravity") { return .antigravity }
+        if lower.contains("codex") { return .codex }
+        return nil
+    }
+}
+
+enum TargetSelection: String, CaseIterable, Identifiable {
+    case auto
+    case codex
+    case antigravity
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "自动（按当前群名）"
+        case .codex: return "Codex"
+        case .antigravity: return "Antigravity"
+        }
+    }
+
+    func resolvedApp(channelName: String?) -> TypingApp? {
+        switch self {
+        case .auto: return TypingApp.matching(channelName: channelName)
+        case .codex: return .codex
+        case .antigravity: return .antigravity
+        }
+    }
+}
+
 @MainActor
 struct TypingTarget {
     let app: NSRunningApplication
     let window: AXUIElement
     let field: AXUIElement
     var automaticallySelected = false
+    var targetApp: TypingApp?
 
-    var name: String { app.localizedName ?? "目标 App" }
+    var name: String { targetApp?.label ?? app.localizedName ?? "目标 App" }
 
     static func selectedField() -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication,
@@ -20,31 +85,36 @@ struct TypingTarget {
         guard let window = element(application, kAXFocusedWindowAttribute),
               let field = element(application, kAXFocusedUIElementAttribute),
               isEditable(field) else { return nil }
-        return Self(app: app, window: window, field: field)
+        return Self(app: app, window: window, field: field,
+                    targetApp: TypingApp.matching(bundleIdentifier: app.bundleIdentifier))
     }
 
-    enum CodexTarget {
+    enum ComposerLookup {
         case ready(TypingTarget)
         case unavailable
         case background
         case noComposer
     }
 
-    static func currentCodexComposer() async -> CodexTarget {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
+    static func currentComposer(for targetApp: TypingApp) async -> ComposerLookup {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: targetApp.bundleIdentifier)
             .first(where: { !$0.isTerminated }) else { return .unavailable }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
+        if targetApp.enablesManualAccessibility {
+            _ = AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
         let window = element(application, kAXFocusedWindowAttribute) ?? element(application, kAXMainWindowAttribute)
         guard await bringToFront(app, window: window) else { return .background }
-        if let target = await locateCodexComposer(in: application, app: app) {
+        if let target = await locateComposer(for: targetApp, in: application, app: app) {
             return .ready(target)
         }
         return .noComposer
     }
 
-    private static func locateCodexComposer(in application: AXUIElement, app: NSRunningApplication,
-                                            matchingWindow: AXUIElement? = nil) async -> TypingTarget? {
+    private static func locateComposer(for targetApp: TypingApp, in application: AXUIElement,
+                                       app: NSRunningApplication,
+                                       matchingWindow: AXUIElement? = nil) async -> TypingTarget? {
         var triedComposerSurface = false
         let attempts = matchingWindow == nil ? 8 : 3
         let deadline = matchingWindow.map { _ in ProcessInfo.processInfo.systemUptime + 2 }
@@ -57,14 +127,17 @@ struct TypingTarget {
                (value(window, kAXMinimizedAttribute) as? Bool) != true,
                let frame = bounds(of: window) {
                 if let focused = element(application, kAXFocusedUIElementAttribute),
-                   isComposerCandidate(focused, in: frame) {
-                    return Self(app: app, window: window, field: focused, automaticallySelected: true)
+                   isComposerCandidate(focused, for: targetApp, in: frame) {
+                    return Self(app: app, window: window, field: focused,
+                                automaticallySelected: true, targetApp: targetApp)
                 }
-                let field = visibleComposer(in: application, window: window, frame: frame, deadline: deadline)
-                    ?? composer(in: window, deadline: deadline)
+                let field = visibleComposer(for: targetApp, in: application, window: window,
+                                            frame: frame, deadline: deadline)
+                    ?? composer(for: targetApp, in: window, deadline: deadline)
                 if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
                 if let field {
-                    let target = Self(app: app, window: window, field: field, automaticallySelected: true)
+                    let target = Self(app: app, window: window, field: field,
+                                      automaticallySelected: true, targetApp: targetApp)
                     if target.isFocused { return target }
                     _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                     try? await Task.sleep(for: .milliseconds(250))
@@ -79,11 +152,13 @@ struct TypingTarget {
                 // Try the chat's text region once, kept away from both the sidebar and send controls.
                 if attempt >= 2 && !triedComposerSurface {
                     triedComposerSurface = true
-                    if clickComposerSurface(app: app, window: window, frame: frame) {
+                    if clickComposerSurface(for: targetApp, app: app, window: window, frame: frame) {
                         try? await Task.sleep(for: .milliseconds(350))
                         if var focused = selectedField(), focused.app.processIdentifier == app.processIdentifier,
-                           CFEqual(focused.window, window), isComposerCandidate(focused.field, in: frame) {
+                           CFEqual(focused.window, window),
+                           isComposerCandidate(focused.field, for: targetApp, in: frame) {
                             focused.automaticallySelected = true
+                            focused.targetApp = targetApp
                             return focused
                         }
                     }
@@ -94,11 +169,16 @@ struct TypingTarget {
         return nil
     }
 
-    func recoverCodexComposer() async -> TypingTarget? {
-        guard automaticallySelected, app.bundleIdentifier == "com.openai.codex", !app.isTerminated else { return nil }
+    func recoverComposer() async -> TypingTarget? {
+        guard automaticallySelected,
+              let resolved = targetApp ?? TypingApp.matching(bundleIdentifier: app.bundleIdentifier),
+              !app.isTerminated else { return nil }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
-        return await Self.locateCodexComposer(in: application, app: app, matchingWindow: window)
+        if resolved.enablesManualAccessibility {
+            _ = AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+        return await Self.locateComposer(for: resolved, in: application, app: app, matchingWindow: window)
     }
 
     private static func bringToFront(_ app: NSRunningApplication, window: AXUIElement?) async -> Bool {
@@ -123,12 +203,13 @@ struct TypingTarget {
         return false
     }
 
-    private static func clickComposerSurface(app: NSRunningApplication, window: AXUIElement,
-                                             frame: CGRect) -> Bool {
+    private static func clickComposerSurface(for targetApp: TypingApp, app: NSRunningApplication,
+                                             window: AXUIElement, frame: CGRect) -> Bool {
         guard frame.width >= 520, frame.height >= 380,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
         let system = AXUIElementCreateSystemWide()
-        let point = CGPoint(x: frame.minX + frame.width * 0.62, y: frame.maxY - 72)
+        let xRatio: CGFloat = targetApp == .antigravity ? 0.50 : 0.62
+        let point = CGPoint(x: frame.minX + frame.width * xRatio, y: frame.maxY - 72)
         guard let hit = hitTest(system, at: point),
               ancestor(of: hit, matching: { CFEqual($0, window) }, limit: 30) != nil,
               ancestor(of: hit, matching: { node in
@@ -150,39 +231,56 @@ struct TypingTarget {
         return true
     }
 
-    private static func visibleComposer(in application: AXUIElement, window: AXUIElement,
-                                        frame: CGRect, deadline: TimeInterval?) -> AXUIElement? {
+    private static func visibleComposer(for targetApp: TypingApp, in application: AXUIElement,
+                                        window: AXUIElement, frame: CGRect,
+                                        deadline: TimeInterval?) -> AXUIElement? {
         var candidates: [AXUIElement] = []
-        for y in [0.88, 0.92, 0.84, 0.95] {
-            for x in [0.52, 0.66, 0.78] {
+        let ys: [CGFloat] = targetApp == .antigravity ? [0.88, 0.92, 0.84, 0.95, 0.78] : [0.88, 0.92, 0.84, 0.95]
+        let xs: [CGFloat] = targetApp == .antigravity ? [0.50, 0.78, 0.88, 0.35, 0.65] : [0.52, 0.66, 0.78]
+        for y in ys {
+            for x in xs {
                 if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
                 let point = CGPoint(x: frame.minX + frame.width * x, y: frame.minY + frame.height * y)
                 guard let hit = hitTest(application, at: point),
-                      let field = ancestor(of: hit, matching: { isComposerCandidate($0, in: frame) }),
+                      let field = ancestor(of: hit, matching: { isComposerCandidate($0, for: targetApp, in: frame) }),
                       ancestor(of: field, matching: { CFEqual($0, window) }, limit: 24) != nil
                 else { continue }
                 if !candidates.contains(where: { CFEqual($0, field) }) { candidates.append(field) }
             }
         }
-        let labeled = candidates.filter { composerHint(hints(for: $0)) }
+        let labeled = candidates.filter { composerHint(hints(for: $0), for: targetApp) }
         if labeled.count == 1 { return labeled[0] }
         return candidates.count == 1 ? candidates[0] : nil
     }
 
-    private static func isComposerCandidate(_ field: AXUIElement, in window: CGRect) -> Bool {
+    private static func isComposerCandidate(_ field: AXUIElement, for targetApp: TypingApp,
+                                            in window: CGRect) -> Bool {
         guard isEditable(field) else { return false }
         let labels = hints(for: field)
-        if composerHint(labels) { return true }
-        guard !labels.contains(where: { $0.lowercased().contains("search") || $0.contains("搜索") || $0.contains("查找") }),
-              let frame = bounds(of: field) else { return false }
-        return inChatInputRegion(frame, window: window)
+        if composerHint(labels, for: targetApp) { return true }
+        let excluded: [String] = targetApp == .antigravity
+            ? ["search", "搜索", "查找", "terminal", "终端", "filter", "过滤", "console", "editor", "代码编辑器"]
+            : ["search", "搜索", "查找"]
+        guard !labels.contains(where: { label in
+            let lower = label.lowercased()
+            return excluded.contains(where: { lower.contains($0) })
+        }), let frame = bounds(of: field) else { return false }
+        return inChatInputRegion(frame, for: targetApp, window: window)
     }
 
-    private static func inChatInputRegion(_ field: CGRect, window: CGRect) -> Bool {
-        field.width >= min(180, window.width * 0.28)
-            && field.midY >= window.minY + window.height * 0.72
-            && field.midX >= window.minX + window.width * 0.38
-            && window.contains(CGPoint(x: field.midX, y: field.midY))
+    private static func inChatInputRegion(_ field: CGRect, for targetApp: TypingApp, window: CGRect) -> Bool {
+        switch targetApp {
+        case .codex:
+            return field.width >= min(180, window.width * 0.28)
+                && field.midY >= window.minY + window.height * 0.72
+                && field.midX >= window.minX + window.width * 0.38
+                && window.contains(CGPoint(x: field.midX, y: field.midY))
+        case .antigravity:
+            return field.width >= min(160, window.width * 0.18)
+                && field.height <= window.height * 0.35
+                && field.midY >= window.minY + window.height * 0.65
+                && window.contains(CGPoint(x: field.midX, y: field.midY))
+        }
     }
 
     private static func hints(for field: AXUIElement) -> [String] {
@@ -207,13 +305,15 @@ struct TypingTarget {
             ? hit : nil
     }
 
-    private static func composer(in window: AXUIElement, deadline: TimeInterval?) -> AXUIElement? {
+    private static func composer(for targetApp: TypingApp, in window: AXUIElement,
+                                 deadline: TimeInterval?) -> AXUIElement? {
         var nodes = [window]
         var offset = 0
         var matches: [AXUIElement] = []
         var textAreas: [AXUIElement] = []
         let frame = bounds(of: window)
-        while offset < nodes.count && offset < 480 {
+        let limit = targetApp == .antigravity ? 960 : 480
+        while offset < nodes.count && offset < limit {
             if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
             let node = nodes[offset]
             offset += 1
@@ -221,15 +321,15 @@ struct TypingTarget {
                [kAXTextAreaRole, kAXTextFieldRole].contains(role),
                (value(node, "AXHidden") as? Bool) != true,
                isEditable(node) {
-                if composerHint(hints(for: node)) {
+                if composerHint(hints(for: node), for: targetApp) {
                     if !matches.contains(where: { CFEqual($0, node) }) { matches.append(node) }
-                } else if let frame, isComposerCandidate(node, in: frame),
+                } else if let frame, isComposerCandidate(node, for: targetApp, in: frame),
                           !textAreas.contains(where: { CFEqual($0, node) }) {
                     textAreas.append(node)
                 }
             }
             if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
-                nodes.append(contentsOf: children.prefix(max(0, 480 - nodes.count)))
+                nodes.append(contentsOf: children.prefix(max(0, limit - nodes.count)))
             }
         }
         if matches.count == 1 { return matches[0] }
@@ -237,13 +337,25 @@ struct TypingTarget {
         return nil
     }
 
-    private static func composerHint(_ hints: [String]) -> Bool {
+    private static func composerHint(_ hints: [String], for targetApp: TypingApp) -> Bool {
         hints.contains { hint in
             let text = hint.lowercased()
-            return ["prompt-textarea", "chat-composer", "message-input"].contains(text)
-                || text.contains("和 codex 一起工作")
-                || text.contains("work with codex")
-                || text.contains("ask codex")
+            if ["prompt-textarea", "chat-composer", "message-input"].contains(text) {
+                return true
+            }
+            switch targetApp {
+            case .codex:
+                return text.contains("和 codex 一起工作")
+                    || text.contains("work with codex")
+                    || text.contains("ask codex")
+            case .antigravity:
+                return text.contains("ask anything")
+                    || text.contains("ask antigravity")
+                    || text.contains("chat input")
+                    || text.contains("follow-up")
+                    || text.contains("发送消息")
+                    || text.contains("提问")
+            }
         }
     }
 
@@ -328,6 +440,26 @@ struct TypingTarget {
 
     var text: String? { Self.value(field, kAXValueAttribute) as? String }
     var placeholder: String? { Self.value(field, kAXPlaceholderValueAttribute) as? String }
+
+    var liveText: String? {
+        if targetApp == .antigravity,
+           let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int,
+           count >= 0 {
+            var range = CFRange(location: 0, length: count)
+            if let axRange = AXValueCreate(.cfRange, &range) {
+                var result: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    field,
+                    kAXStringForRangeParameterizedAttribute as CFString,
+                    axRange,
+                    &result
+                ) == .success, let str = result as? String {
+                    return str
+                }
+            }
+        }
+        return text
+    }
 
     var selection: CFRange? {
         guard let range = Self.value(field, kAXSelectedTextRangeAttribute),
@@ -574,6 +706,7 @@ final class TestSession: ObservableObject {
     private var nativeShortcutOptions: [String] = []
 
     private var typingTarget: TypingTarget?
+    private var staleAntigravityDraft: (staleAX: String, actual: String)?
     private var directInput: FileHandle?
     private var typingTask: Task<Void, Never>?
     private var draftSnapshot: DraftSnapshot?
@@ -604,7 +737,9 @@ final class TestSession: ObservableObject {
         if inputMode == mode && !running { inputMode = nil }
     }
 
-    func selectCodexTypingTarget(onReady: @MainActor @escaping (TypingTarget) -> Void) {
+    func selectTypingTarget(for selection: TargetSelection, root: URL,
+                            onChannelResolved: @MainActor @escaping (GroupChannel) -> Void,
+                            onReady: @MainActor @escaping (TypingTarget) -> Void) {
         guard reserve(.direct) else { return }
         guard AXIsProcessTrusted() else {
             needsAccessibility = true
@@ -614,20 +749,48 @@ final class TestSession: ObservableObject {
         }
         selectingTypingTarget = true
         offerManualTypingTarget = false
-        status = "正在定位当前 Codex 聊天的输入框"
+        status = selection == .auto ? "正在读取当前群名并定位目标输入框" : "正在定位当前 \(selection.label) 聊天的输入框"
         Task { @MainActor in
-            let result = await TypingTarget.currentCodexComposer()
+            var resolvedApp = selection.resolvedApp(channelName: nil)
+            if selection == .auto {
+                let channel = await Task.detached(priority: .utility) { GroupChannel.read(from: root) }.value
+                onChannelResolved(channel)
+                resolvedApp = selection.resolvedApp(channelName: channel.name)
+                if let app = resolvedApp, let channelName = channel.name {
+                    self.log("已按当前群名「\(channelName)」匹配目标：\(app.label)")
+                } else {
+                    selectingTypingTarget = false
+                    if let channelName = channel.name {
+                        status = "当前群「\(channelName)」未匹配 Codex 或 Antigravity"
+                        self.log("当前群「\(channelName)」未匹配目标客户端，请在「连接与音频」手动选择目标或切换群聊")
+                    } else {
+                        status = channel.detail ?? "未读到当前群名 · 请切换目标客户端或刷新通道"
+                        self.log(status)
+                    }
+                    offerManualTypingTarget = true
+                    release(.direct)
+                    return
+                }
+            }
+            guard let app = resolvedApp else {
+                selectingTypingTarget = false
+                offerManualTypingTarget = true
+                release(.direct)
+                return
+            }
+            status = "正在定位当前 \(app.label) 聊天的输入框"
+            let result = await TypingTarget.currentComposer(for: app)
             selectingTypingTarget = false
             switch result {
             case .ready(let target):
                 onReady(target)
                 return
             case .unavailable:
-                status = "Codex 未运行 · 请先打开目标聊天"
+                status = "\(app.label) 未运行 · 请先打开目标聊天"
             case .background:
-                status = "未能将 Codex 窗口切到前台"
+                status = "未能将 \(app.label) 窗口切到前台"
             case .noComposer:
-                status = "Codex 已在前台 · 未确认聊天输入框"
+                status = "\(app.label) 已在前台 · 未确认聊天输入框"
             }
             offerManualTypingTarget = true
             release(.direct)
@@ -935,14 +1098,14 @@ final class TestSession: ObservableObject {
             var target = originalTarget
             let focused = await target.activate()
             if !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping,
-               let recovered = await target.recoverCodexComposer(), recovered.isFocused,
+               let recovered = await target.recoverComposer(), recovered.isFocused,
                !Task.isCancelled, !self.stopping {
                 target = recovered
                 self.typingTarget = recovered
                 self.nativeSegments.removeAll()
                 self.lastNativeEdit = nil
                 self.handsFreeRetryText = nil
-                self.log("已在原 Codex 窗口重新定位聊天输入框")
+                self.log("已在原 \(recovered.name) 窗口重新定位聊天输入框")
             }
             guard !Task.isCancelled, !self.stopping else {
                 self.replyToCapture(false)
@@ -959,9 +1122,19 @@ final class TestSession: ObservableObject {
                     : "上一轮免按听写尚未结束 · 本段已跳过")
                 return
             }
-            guard let text = target.text, let selection = target.selection,
-                  selection.length == 0, selection.location >= 0,
-                  selection.location <= (text as NSString).length else {
+            guard var text = target.text, let selection = target.selection,
+                  selection.length == 0, selection.location >= 0 else {
+                self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
+                return
+            }
+            if target.targetApp == .antigravity, let stale = self.staleAntigravityDraft {
+                if text == stale.staleAX, selection.location <= (stale.actual as NSString).length {
+                    text = stale.actual
+                } else {
+                    self.staleAntigravityDraft = nil
+                }
+            }
+            guard selection.location <= (text as NSString).length else {
                 self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
                 return
             }
@@ -1167,11 +1340,26 @@ final class TestSession: ObservableObject {
         let draftBeforeEdit = value.replacingCharacters(in: range, with: "")
         let draftAfterEdit = action.kind == .clear ? "" : value.replacingCharacters(in: removal, with: "")
         savedDraft = draftBeforeEdit
-        guard await removeNativeText(removal, from: original, target: target, clear: action.kind == .clear),
-              !stopping, !Task.isCancelled, target.isFocused, target.text == draftAfterEdit else {
+        let removed = await removeNativeText(removal, from: original, target: target, clear: action.kind == .clear)
+        let shortcutVerified: Bool = {
+            if editorTextMatches(target.liveText, expected: draftAfterEdit, target: target) { return true }
+            if target.targetApp == .antigravity,
+               let caret = target.selection, caret.length == 0,
+               caret.location == (draftAfterEdit as NSString).length,
+               target.text == original {
+                return true
+            }
+            return false
+        }()
+        guard removed, !stopping, !Task.isCancelled, target.isFocused, shortcutVerified else {
             lastNativeEdit = nil
             status = "快捷指令未完成 · 草稿已备份"
             return true
+        }
+        if target.targetApp == .antigravity, target.text == original, original != draftAfterEdit {
+            staleAntigravityDraft = (staleAX: original, actual: draftAfterEdit)
+        } else {
+            staleAntigravityDraft = nil
         }
         savedDraft = nil
         status = message
@@ -1226,6 +1414,14 @@ final class TestSession: ObservableObject {
         return spoken
     }
 
+    private func editorTextMatches(_ observed: String?, expected: String, target: TypingTarget) -> Bool {
+        guard let observed else { return false }
+        if observed == expected { return true }
+        guard target.targetApp == .antigravity, observed.hasPrefix(expected) else { return false }
+        let trailing = observed.dropFirst(expected.count)
+        return !trailing.isEmpty && trailing.allSatisfy { $0 == "\n" || $0 == "\u{200B}" }
+    }
+
     private func handleNativeEnding(_ added: String, at offset: Int, original: String,
                                     target: TypingTarget) async {
         let spoken = withoutTrailingPunctuation(added)
@@ -1251,16 +1447,29 @@ final class TestSession: ObservableObject {
             log(status)
             return
         }
-        guard !Task.isCancelled, !stopping, target.isFocused, target.text == expected else { return }
+        let verifiedAfterRemoval: Bool = {
+            if editorTextMatches(target.liveText, expected: expected, target: target) { return true }
+            if target.targetApp == .antigravity,
+               let caret = target.selection, caret.length == 0, caret.location == (expected as NSString).length,
+               target.text == original {
+                return true
+            }
+            return false
+        }()
+        guard !Task.isCancelled, !stopping, target.isFocused, verifiedAfterRemoval else { return }
         if bodyExists {
             let pressed = target.press(36)
             status = pressed ? "已清除结束词并按回车" : "未能按回车"
             if pressed {
                 savedDraft = nil
+                staleAntigravityDraft = nil
                 nativeSegments.removeAll()
                 lastNativeEdit = nil
             }
         } else {
+            if target.targetApp == .antigravity, target.text == original, original != expected {
+                staleAntigravityDraft = (staleAX: original, actual: expected)
+            }
             status = "没有草稿 · 未按回车"
         }
     }
@@ -1272,20 +1481,40 @@ final class TestSession: ObservableObject {
 
         if caret.length == 0 && caret.location == NSMaxRange(range) {
             // Web editors can expose a readable caret while rejecting AX selection writes.
-            // Backspace only the verified suffix and check the editor after every key.
+            // Backspace only the verified suffix and check both text and caret after every key.
             let ending = (original as NSString).substring(with: range)
             var current = original
             var location = caret.location
+            var allowStaleAXValue = false
             for character in ending.reversed() {
-                guard target.isFocused, target.text == current, let caret = target.selection,
+                let textMatchesBefore = editorTextMatches(target.liveText, expected: current, target: target)
+                    || (allowStaleAXValue && target.targetApp == .antigravity && target.text == original)
+                guard target.isFocused, textMatchesBefore,
+                      let caret = target.selection,
                       caret.length == 0, caret.location == location, !stopping, !Task.isCancelled else {
+                    let observedCaret = target.selection.map { "\($0.location)+\($0.length)" } ?? "nil"
+                    log("退格校验中断：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
                     return false
                 }
                 let length = character.utf16.count
                 location -= length
                 let deletion = NSRange(location: location, length: length)
                 current = (current as NSString).replacingCharacters(in: deletion, with: "")
-                guard target.press(51), await waitForEditorText(current, target: target) else { return false }
+                guard target.press(51) else { return false }
+                let synced = await waitForEditorText(current, caretLocation: location, target: target,
+                                                     maxAttempts: target.targetApp == .antigravity ? 6 : 15)
+                if !synced {
+                    if target.targetApp == .antigravity, target.isFocused,
+                       let updatedCaret = target.selection,
+                       updatedCaret.length == 0, updatedCaret.location == location,
+                       target.text == original {
+                        allowStaleAXValue = true
+                        continue
+                    }
+                    let observedCaret = target.selection.map { "\($0.location)+\($0.length)" } ?? "nil"
+                    log("退格后未同步：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
+                    return false
+                }
             }
             return current == expected
         }
@@ -1294,11 +1523,20 @@ final class TestSession: ObservableObject {
         return false
     }
 
-    private func waitForEditorText(_ expected: String, target: TypingTarget) async -> Bool {
-        for _ in 0..<12 {
+    private func waitForEditorText(_ expected: String, caretLocation: Int? = nil, target: TypingTarget,
+                                   maxAttempts: Int = 15) async -> Bool {
+        for _ in 0..<maxAttempts {
             guard !Task.isCancelled, !stopping, target.isFocused else { return false }
-            if target.text == expected { return true }
-            try? await Task.sleep(for: .milliseconds(100))
+            if editorTextMatches(target.liveText, expected: expected, target: target) {
+                if let caretLocation {
+                    if let caret = target.selection, caret.length == 0, caret.location == caretLocation {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(60))
         }
         return false
     }
@@ -1417,6 +1655,7 @@ struct SettingsView: View {
     }
 
     @AppStorage("pttRecognitionEngine") private var engine = Engine.local
+    @AppStorage("pttTargetSelection") private var targetSelection = TargetSelection.auto
     @State private var dictation = ""
     @State private var showFormalSetup = false
     @State private var lastRunWasFormal = false
@@ -1593,11 +1832,17 @@ struct SettingsView: View {
                     Divider().frame(height: 18).padding(.horizontal, 4)
                     Button("启动") {
                         page = .log
-                        session.selectCodexTypingTarget { target in startSession(typing: target) }
+                        let root = Bundle.main.bundleURL.deletingLastPathComponent()
+                        session.selectTypingTarget(for: targetSelection, root: root,
+                                                   onChannelResolved: { channel in
+                                                       if Self.isBlueStacksRunning { groupChannel = channel }
+                                                   }) { target in
+                            startSession(typing: target)
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(session.running || session.inputMode != nil || engine != .doubaoAuto)
-                    .help("使用豆包自动听写，定位当前 Codex 聊天的输入框")
+                    .help(directStartHelp)
                     Button("软件辅助输入") {
                         if session.reserve(.assisted) { showFormalSetup = true }
                     }
@@ -1625,6 +1870,34 @@ struct SettingsView: View {
             if !blueStacksRunning { groupChannel = GroupChannel(detail: "BlueStacks 尚未运行") }
         }
         .onChange(of: session.doubaoFocusRequest) { _ in page = .log }
+    }
+
+    private var directStartHelp: String {
+        switch targetSelection {
+        case .auto:
+            if let matched = TypingApp.matching(channelName: groupChannel.name) {
+                return "使用豆包自动听写，按当前群名定位 \(matched.label) 聊天的输入框"
+            }
+            return "使用豆包自动听写，按当前 BlueStacks 群名自动匹配 Codex 或 Antigravity"
+        case .codex:
+            return "使用豆包自动听写，定位当前 Codex 聊天的输入框"
+        case .antigravity:
+            return "使用豆包自动听写，定位当前 Antigravity 聊天的输入框"
+        }
+    }
+
+    private var resolvedTargetSummary: String {
+        switch targetSelection {
+        case .auto:
+            if let matched = TypingApp.matching(channelName: groupChannel.name) {
+                return "当前群匹配：\(matched.label)"
+            }
+            return "等待匹配群名（群名包含 Codex 或 Antigravity）"
+        case .codex:
+            return "固定目标：Codex"
+        case .antigravity:
+            return "固定目标：Antigravity"
+        }
     }
 
     private var logTitle: String {
@@ -1707,6 +1980,16 @@ struct SettingsView: View {
                 if !checkingChannel, groupChannel.name == nil, let detail = groupChannel.detail {
                     Text(detail).font(.caption).foregroundStyle(.secondary)
                 }
+                Divider()
+                Picker("目标客户端", selection: $targetSelection) {
+                    ForEach(TargetSelection.allCases) { item in
+                        Text(item.label).tag(item)
+                    }
+                }
+                .disabled(session.running || session.selectingTypingTarget)
+                Text(resolvedTargetSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Divider()
                 LabeledContent("默认音频输入", value: route.input)
                 LabeledContent("媒体输出", value: route.output)
