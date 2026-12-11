@@ -2438,20 +2438,28 @@ struct SettingsView: View {
                 if androidLiveEnabled {
                     let emulatorConnected = groupChannel.name != nil
                         || (groupChannel.detail?.contains("打开小米对讲机群聊") == true)
-                    HStack {
-                        LabeledContent("Android 35 实时模拟器") {
-                            Label(launchingEmulator ? "正在启动并打开对讲机…" : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接（emulator-5566）" : "未连接")),
-                                  systemImage: emulatorConnected ? "checkmark.circle.fill" : "circle")
+                    let emulatorStatus = launchingEmulator
+                        ? "正在启动并打开对讲机…"
+                        : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接 · emulator-5566" : "未连接"))
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Android 35 实时模拟器")
+                            Spacer()
+                            Label(emulatorStatus, systemImage: emulatorConnected ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(emulatorConnected ? Color.green : .secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        if !emulatorConnected {
-                            Button(launchingEmulator ? "启动中…" : "启动模拟器") { launchAndroidEmulator() }
-                                .disabled(launchingEmulator)
-                        } else {
-                            Button("打开对讲机") { openXiaomiIntercomInLab() }
-                                .disabled(checkingChannel)
-                            Button("关闭模拟器") { stopAndroidEmulator() }
-                                .disabled(session.running || session.selectingTypingTarget)
+                        HStack(spacing: 8) {
+                            if !emulatorConnected {
+                                Button(launchingEmulator ? "启动中…" : "启动模拟器") { launchAndroidEmulator() }
+                                    .disabled(launchingEmulator)
+                            } else {
+                                Button("打开对讲机") { openXiaomiIntercomInLab() }
+                                    .disabled(checkingChannel)
+                                Button("关闭模拟器") { stopAndroidEmulator() }
+                                    .disabled(session.running || session.selectingTypingTarget)
+                            }
                         }
                     }
                 } else {
@@ -2463,11 +2471,15 @@ struct SettingsView: View {
                 }
                 Divider()
                 HStack {
-                    LabeledContent("当前通道", value: checkingChannel ? "读取中…" : (groupChannel.name ?? "未确认"))
-                        .help("显示模拟器当前打开的群聊，用于选择上屏目标")
+                    Text("当前通道")
+                    Text(checkingChannel ? "读取中…" : (groupChannel.name ?? "未确认"))
+                        .foregroundStyle(groupChannel.name == nil ? .secondary : .primary)
+                        .lineLimit(1)
+                    Spacer()
                     Button("刷新通道") { Task { await refreshChannel() } }
                         .disabled((!androidLiveEnabled && !blueStacksRunning) || checkingChannel)
                 }
+                .help("显示模拟器当前打开的群聊，用于选择上屏目标")
                 if !checkingChannel, groupChannel.name == nil, let detail = groupChannel.detail {
                     Text(detail).font(.caption).foregroundStyle(.secondary)
                 }
@@ -2504,32 +2516,62 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Divider()
-                LabeledContent("默认音频输入", value: route.input)
-                LabeledContent("媒体输出", value: route.output)
-                LabeledContent("系统提示音输出", value: route.alerts)
-                Divider()
-                LabeledContent("BlackHole 2ch", value: route.blackHoleInstalled ? "已检测到" : "未检测到")
-                LabeledContent("启动 · 豆包麦克风", value: route.telemicInstalled ? "Telemic" : "未检测到 Telemic")
+                LabeledContent("豆包麦克风（唯一必需）") {
+                    Label(route.telemicInstalled ? "Telemic 已就绪" : "未检测到 Telemic",
+                          systemImage: route.telemicInstalled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(route.telemicInstalled ? Color.green : Color.orange)
+                        .lineLimit(1)
+                }
                 Text(androidLiveEnabled
-                     ? "豆包麦克风选 Telemic。启动会实时读取 Android 35（emulator-5566）无外放音频并送入豆包，不干扰 Mac / UU 声音。"
+                     ? "仅需在豆包输入法语音设置里将麦克风选为 Telemic。Mac 默认输入/输出可按平时习惯自由设置（耳机、音响、UU 远程等），与对讲机音频完全隔离。"
                      : "豆包麦克风选 Telemic。启动会静音 BlueStacks 并读取小米对讲机语音缓存，停止时恢复音量。")
                     .font(.caption).foregroundStyle(.secondary)
-                if !ready {
-                    Text(requiresInput ? "传统测试和辅助输入使用 BlackHole 2ch 输入与输出。"
-                                       : "传统测试和辅助输入使用 BlackHole 2ch 输出。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button("检查音频") { refreshConnection() }
-                    Button("打开声音设置") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
-                            NSWorkspace.shared.open(url)
+                if androidLiveEnabled {
+                    DisclosureGroup("Mac 系统音频状态（不影响 Android 35 实时取音）") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            LabeledContent("默认音频输入", value: route.input)
+                            LabeledContent("媒体输出", value: route.output)
+                            LabeledContent("系统提示音输出", value: route.alerts)
+                            LabeledContent("BlackHole 2ch（旧版备用）", value: route.blackHoleInstalled ? "已检测到" : "未检测到")
+                            HStack {
+                                Button("检查音频") { refreshConnection() }
+                                Button("打开声音设置") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.callout)
+                } else {
+                    Divider()
+                    LabeledContent("默认音频输入", value: route.input)
+                    LabeledContent("媒体输出", value: route.output)
+                    LabeledContent("系统提示音输出", value: route.alerts)
+                    Divider()
+                    LabeledContent("BlackHole 2ch", value: route.blackHoleInstalled ? "已检测到" : "未检测到")
+                    if !ready {
+                        Text(requiresInput ? "传统测试和辅助输入使用 BlackHole 2ch 输入与输出。"
+                                           : "传统测试和辅助输入使用 BlackHole 2ch 输出。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("检查音频") { refreshConnection() }
+                        Button("打开声音设置") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
                         }
                     }
                 }
             }
             card("对讲机测试", icon: "waveform") {
-                Text("在 BlueStacks 打开小米对讲机群并确认语音可自动播放。开始测试后按住对讲键说话，再单独说结束词。")
+                Text(androidLiveEnabled
+                     ? "在 Android 35 模拟器打开小米对讲机群聊，点击底部「启动」后按住对讲键说话，再单独说结束词即可发送。"
+                     : "在 BlueStacks 打开小米对讲机群并确认语音可自动播放。开始测试后按住对讲键说话，再单独说结束词。")
                     .foregroundStyle(.secondary)
                 LabeledContent("结束词", value: phrase)
                 if engine != .doubao {
