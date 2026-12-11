@@ -73,10 +73,16 @@ SPEAK_STOPPED_RE = re.compile(
 CACHE_DONE_RE = re.compile(
     r"ExternalMsgHelper taskEnd->task:.*?/cache/speech/(\d+),\s*cause:\s*COMPLETED"
 )
+MEMBER_LIST_RE = re.compile(
+    r"GroupHelper onMemberListEvent:\s*MemberList>Group\{.*?name='([^']+)'.*?member_ingroup=(\d+)"
+)
+CURRENT_GROUP_RE = re.compile(
+    r"GroupHelper onGroupEvent:\s*GroupEvent\{group=Group\{.*?name='([^']+)'.*?\},\s*type=CURRENT"
+)
 
 
 class GroupFollowMonitor:
-    """Watch Android 35 Xiaomi Intercom logcat for cross-group speak events and cached first clips."""
+    """Watch Android 35 Xiaomi Intercom logcat for cross-group channel/speak events and cached first clips."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -84,6 +90,7 @@ class GroupFollowMonitor:
         self._pending_press = None  # (group_name, sid, monotonic_ts)
         self._last_stop_at = 0.0
         self._last_stop_group = None
+        self._current_group_event = None  # (group_name, monotonic_ts)
         self._completed_sids = set()
         self._last_switch_at = 0.0
         self._last_press_sid = None
@@ -151,6 +158,23 @@ class GroupFollowMonitor:
                 if done:
                     with self._lock:
                         self._completed_sids.add(done.group(1))
+                    continue
+                curr = CURRENT_GROUP_RE.search(line)
+                if curr:
+                    with self._lock:
+                        self._current_group_event = (curr.group(1).strip(), time.monotonic())
+                    continue
+                member = MEMBER_LIST_RE.search(line)
+                if member:
+                    group_name = member.group(1).strip()
+                    ingroup = int(member.group(2))
+                    if ingroup >= 1 and self._is_known_target(group_name):
+                        now = time.monotonic()
+                        with self._lock:
+                            # Do not overwrite a pending speak-triggered switch that carries a clip sid.
+                            if not self._pending_switch or self._pending_switch[0].lower() != group_name.lower():
+                                self._pending_switch = (group_name, None, now)
+                    continue
         except OSError:
             pass
 
@@ -174,6 +198,17 @@ class GroupFollowMonitor:
         with self._lock:
             self._last_switch_at = time.monotonic()
             self._pending_press = None
+
+    def wait_current_group(self, target_group, since_ts, timeout=1.2):
+        wanted = target_group.strip().lower()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                evt = self._current_group_event
+            if evt and evt[1] >= since_ts and wanted in evt[0].lower():
+                return True
+            time.sleep(0.03)
+        return False
 
     def has_new_press_since(self, ignore_sid, current_group):
         with self._lock:
@@ -412,12 +447,18 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                 switch_req = monitor.pop_switch_request(current_group)
                 if switch_req is not None:
                     target_group, first_sid = switch_req
-                    if switch_lab_group(target_group):
+                    switch_started_at = time.monotonic()
+                    tapped = switch_lab_group(target_group, known_in_group=bool(current_group), skip_confirm=True)
+                    confirmed = tapped and monitor.wait_current_group(target_group, switch_started_at, timeout=1.2)
+                    if not confirmed and tapped:
+                        confirmed = (read_lab_channel().get("name") or "").strip().lower() == target_group.strip().lower()
+                    if confirmed:
                         monitor.mark_switch_succeeded()
                         current_group = target_group
                         pre_roll.clear()
                         active_streak = 0
-                        print(f"检测到「{target_group}」群新语音 · 已自动切换群聊", flush=True)
+                        reason_label = "新语音" if first_sid else "频道切入"
+                        print(f"检测到「{target_group}」群{reason_label} · 已自动切换群聊", flush=True)
                         print(f"PTT_SWITCH_GROUP:{target_group}", flush=True)
                         switched = wait_for_app_draining(stream, raw_pending, stopping, 8.0)
                         if switched and first_sid and first_sid != "0":
@@ -440,7 +481,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                                     print("切群首条语音补播失败 · 后续语音将实时上屏", flush=True)
                         monitor.mark_switch_succeeded()
                         continue
-                    print(f"检测到「{target_group}」群语音，但未能完成切群（再按一次即可重试）", flush=True)
+                    print(f"检测到「{target_group}」群信号，但未能完成切群（再按一次即可重试）", flush=True)
                 frames = drain_raw_frames(stream, raw_pending, timeout=0.05)
                 triggered_reason = None
                 triggered_by_event = False

@@ -114,22 +114,30 @@ def _ensure_talk_tab(layout):
     return layout
 
 
-def switch_lab_group(target_name=None):
+def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False):
     """Switch Android 35 Xiaomi Intercom to target_name (or first recent group if None)."""
     if not LAB_ADB.is_file():
         return False
     wanted = (target_name or "").strip().lower()
-    layout = _lab_dump()
-    current = group_title(layout) if layout.strip().startswith("<") else None
-    if current:
-        if not wanted or wanted in current.strip().lower():
-            return True
+    if known_in_group and wanted:
         subprocess.run(
             [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "keyevent", "4"],
             capture_output=True, text=True, check=True, timeout=5,
         )
-        time.sleep(0.35)
+        time.sleep(0.25)
         layout = _lab_dump()
+    else:
+        layout = _lab_dump()
+        current = group_title(layout) if layout.strip().startswith("<") else None
+        if current:
+            if not wanted or wanted in current.strip().lower():
+                return True
+            subprocess.run(
+                [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "keyevent", "4"],
+                capture_output=True, text=True, check=True, timeout=5,
+            )
+            time.sleep(0.25)
+            layout = _lab_dump()
     layout = _ensure_talk_tab(layout)
     target_bounds = None
     for attempt in range(2):
@@ -143,10 +151,12 @@ def switch_lab_group(target_name=None):
         if target_bounds:
             break
         if attempt == 0:
-            time.sleep(0.35)
+            time.sleep(0.25)
             layout = _ensure_talk_tab(_lab_dump())
     if not target_bounds or not _tap_bounds(target_bounds):
         return False
+    if skip_confirm:
+        return True
     for delay in (0.35, 0.45):
         time.sleep(delay)
         after = _lab_dump()
