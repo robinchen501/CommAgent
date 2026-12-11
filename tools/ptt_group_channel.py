@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
+import time
 import xml.etree.ElementTree as XML
 
 
@@ -57,35 +59,8 @@ def _lab_dump():
     ).stdout
 
 
-def switch_lab_group(target_name):
-    """Switch Android 35 Xiaomi Intercom to target_name using live UI XML (no hardcoded coords)."""
-    if not LAB_ADB.is_file():
-        return False
-    wanted = target_name.strip().lower()
-    if not wanted:
-        return False
-    layout = _lab_dump()
-    current = group_title(layout) if layout.strip().startswith("<") else None
-    if current and current.strip().lower() == wanted:
-        return True
-    if current is not None:
-        subprocess.run(
-            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "keyevent", "4"],
-            capture_output=True, text=True, check=True, timeout=5,
-        )
-        import time
-        time.sleep(0.55)
-        layout = _lab_dump()
-    if not layout.strip().startswith("<"):
-        return False
-    root = XML.fromstring(layout.strip())
-    target_bounds = None
-    for node in root.iter("node"):
-        if node.get("resource-id") == RESOURCE + "tv_name":
-            if (node.get("text") or "").strip().lower() == wanted:
-                target_bounds = node.get("bounds") or ""
-                break
-    match = BOUNDS_RE.fullmatch(target_bounds or "")
+def _tap_bounds(bounds_str):
+    match = BOUNDS_RE.fullmatch(bounds_str or "")
     if not match:
         return False
     x1, y1, x2, y2 = map(int, match.groups())
@@ -94,11 +69,84 @@ def switch_lab_group(target_name):
         [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "tap", str(cx), str(cy)],
         capture_output=True, text=True, check=True, timeout=5,
     )
-    import time
+    return True
+
+
+def _find_node_bounds(layout, resource_id, predicate):
+    if not layout.strip().startswith("<"):
+        return None
+    root = XML.fromstring(layout.strip())
+    for node in root.iter("node"):
+        if node.get("resource-id") == resource_id:
+            text = (node.get("text") or "").strip()
+            if predicate(text):
+                return node.get("bounds") or ""
+    return None
+
+
+def _ensure_talk_tab(layout):
+    """If currently on Device/Mine tab (no group items visible), tap the bottom '对讲' tab."""
+    if _find_node_bounds(layout, RESOURCE + "tv_name", lambda t: bool(t)):
+        return layout
+    tab_bounds = _find_node_bounds(layout, RESOURCE + "tv_tab_title", lambda t: t == "对讲")
+    if tab_bounds and _tap_bounds(tab_bounds):
+        time.sleep(0.7)
+        return _lab_dump()
+    return layout
+
+
+def switch_lab_group(target_name=None):
+    """Switch Android 35 Xiaomi Intercom to target_name (or first recent group if None)."""
+    if not LAB_ADB.is_file():
+        return False
+    wanted = (target_name or "").strip().lower()
+    layout = _lab_dump()
+    current = group_title(layout) if layout.strip().startswith("<") else None
+    if current:
+        if not wanted or wanted in current.strip().lower():
+            return True
+        subprocess.run(
+            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "keyevent", "4"],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        time.sleep(0.55)
+        layout = _lab_dump()
+    layout = _ensure_talk_tab(layout)
+    if wanted:
+        target_bounds = _find_node_bounds(
+            layout, RESOURCE + "tv_name",
+            lambda t: t.lower() == wanted or wanted in t.lower(),
+        )
+    else:
+        target_bounds = _find_node_bounds(layout, RESOURCE + "tv_name", lambda t: bool(t))
+    if not target_bounds or not _tap_bounds(target_bounds):
+        return False
     time.sleep(0.6)
     after = _lab_dump()
     confirmed = group_title(after) if after.strip().startswith("<") else None
-    return bool(confirmed and confirmed.strip().lower() == wanted)
+    if not confirmed:
+        return False
+    return True if not wanted else (wanted in confirmed.strip().lower())
+
+
+def open_lab_intercom_and_group(target_name=None):
+    """Launch Xiaomi Intercom in Android 35 and navigate into target_name (or first recent group)."""
+    if not LAB_ADB.is_file():
+        return {"detail": "未找到实验模拟器的 adb 工具"}
+    subprocess.run(
+        [
+            str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
+            "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1",
+        ],
+        capture_output=True, text=True, timeout=8,
+    )
+    for _ in range(5):
+        time.sleep(0.8)
+        layout = _lab_dump()
+        if PACKAGE in layout:
+            break
+    switch_lab_group(target_name)
+    return read_lab_channel()
 
 
 def read_lab_channel():
@@ -135,7 +183,11 @@ def read_channel():
 
 if __name__ == "__main__":
     try:
-        result = read_channel()
+        if len(sys.argv) >= 2 and sys.argv[1] == "--open-group":
+            wanted_group = sys.argv[2] if len(sys.argv) >= 3 else None
+            result = open_lab_intercom_and_group(wanted_group)
+        else:
+            result = read_channel()
     except (OSError, subprocess.SubprocessError, XML.ParseError):
         result = {"detail": "未读到模拟器界面，请稍后刷新通道"}
     print(json.dumps(result, ensure_ascii=False))

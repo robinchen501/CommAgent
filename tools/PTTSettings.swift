@@ -1922,16 +1922,43 @@ struct SettingsView: View {
         }
     }
 
+    private nonisolated static func openLabIntercomAndGroup(keyword: String?) -> GroupChannel {
+        let root = projectRoot
+        let task = Process()
+        task.executableURL = root.appendingPathComponent(".ptt-runtime/venv/bin/python")
+        var args = [root.appendingPathComponent("tools/ptt_group_channel.py").path, "--open-group"]
+        if let keyword, !keyword.isEmpty { args.append(keyword) }
+        task.arguments = args
+        let output = Pipe()
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            if task.terminationStatus == 0 {
+                return try JSONDecoder().decode(GroupChannel.self, from: data)
+            }
+        } catch {}
+        return GroupChannel(detail: "未能打开小米对讲机群聊")
+    }
+
+    private var preferredGroupKeyword: String? {
+        guard targetSelectionID != "auto",
+              let app = targets.first(where: { $0.id == targetSelectionID }) else { return nil }
+        return app.channelKeyword
+    }
+
     private func openXiaomiIntercomInLab() {
+        guard !checkingChannel else { return }
+        let keyword = preferredGroupKeyword
+        checkingChannel = true
         Task {
-            _ = await Task.detached(priority: .utility) {
-                Self.runLabADB([
-                    "shell", "monkey", "-p", "com.ifengyu.intercom",
-                    "-c", "android.intent.category.LAUNCHER", "1"
-                ])
+            let result = await Task.detached(priority: .utility) {
+                Self.openLabIntercomAndGroup(keyword: keyword)
             }.value
-            try? await Task.sleep(for: .seconds(1))
-            await refreshChannel()
+            checkingChannel = false
+            groupChannel = result
         }
     }
 
@@ -1993,17 +2020,11 @@ struct SettingsView: View {
                 }
             }
             if booted {
-                _ = await Task.detached(priority: .utility) {
-                    Self.runLabADB([
-                        "shell", "monkey", "-p", "com.ifengyu.intercom",
-                        "-c", "android.intent.category.LAUNCHER", "1"
-                    ])
+                let keyword = preferredGroupKeyword
+                let result = await Task.detached(priority: .utility) {
+                    Self.openLabIntercomAndGroup(keyword: keyword)
                 }.value
-                for _ in 0..<6 {
-                    try? await Task.sleep(for: .seconds(2))
-                    await refreshChannel()
-                    if groupChannel.name != nil { break }
-                }
+                groupChannel = result
             } else {
                 await refreshChannel()
             }
