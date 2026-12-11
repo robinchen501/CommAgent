@@ -41,7 +41,8 @@ cat > "$build/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key><string>local.ptt.test-settings</string>
-    <key>CFBundleName</key><string>PTT 对讲机测试</string>
+    <key>CFBundleName</key><string>CommAgent</string>
+    <key>CFBundleDisplayName</key><string>CommAgent</string>
     <key>CFBundleExecutable</key><string>PTTSettings</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>

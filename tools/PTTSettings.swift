@@ -2065,7 +2065,7 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                Label("PTT 对讲机", systemImage: "waveform")
+                Label("CommAgent", systemImage: "waveform")
                     .font(.headline)
                     .padding(.bottom, 18)
                 ForEach(Page.allCases, id: \.self) { item in
@@ -2107,7 +2107,7 @@ struct SettingsView: View {
                     VStack(spacing: 0) {
                         if session.needsAccessibility {
                             HStack {
-                                Text("首次使用请授权「PTT 对讲机测试」。如果更新后开关仍开启却无法使用，请重新添加新版 App。")
+                                Text("首次使用请授权「CommAgent」。如果更新后开关仍开启却无法使用，请重新添加新版 App。")
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 Button("打开辅助功能设置") { session.openAccessibilitySettings() }
@@ -2883,7 +2883,7 @@ struct PTTSettingsApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        Window("PTT 对讲机测试", id: "ptt-test") {
+        Window("CommAgent", id: "ptt-test") {
             SettingsView(session: delegate.session)
         }
         .defaultSize(width: 720, height: 510)
