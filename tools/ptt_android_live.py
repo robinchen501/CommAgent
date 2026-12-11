@@ -123,17 +123,13 @@ class GroupFollowMonitor:
             if not self._pending_press:
                 return None
             group_name, sid, ts = self._pending_press
-            if now - ts > 3.0:
+            if now - ts > 6.0:
                 self._pending_press = None
                 return None
             if current_group and group_name.lower() != current_group.strip().lower():
                 return None
             self._pending_press = None
             return group_name, sid
-
-    def clear_pending_press(self):
-        with self._lock:
-            self._pending_press = None
 
     def is_clip_ready(self, sid):
         with self._lock:
@@ -393,7 +389,6 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                 if triggered_reason is None or stopping.is_set():
                     continue
 
-                monitor.clear_pending_press()
                 first_audio_at = time.monotonic()
                 print(triggered_reason, flush=True)
                 print("PTT_HANDSFREE_BEGIN", flush=True)
@@ -494,7 +489,6 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         print("豆包未确认写入 · 监听继续", flush=True)
                     else:
                         print("Android 35 实时取音已待命 · 等待下一段群语音", flush=True)
-                monitor.clear_pending_press()
     finally:
         monitor.close()
 
