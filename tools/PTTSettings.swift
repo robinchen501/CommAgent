@@ -668,9 +668,16 @@ final class TestSession: ObservableObject {
         }
     }
 
+    struct LogEntry: Identifiable, Equatable {
+        let id: Int
+        let text: String
+    }
+
     @Published private(set) var inputMode: InputMode?
     @Published var status = "等待开始"
-    @Published var output = ""
+    var output = ""
+    @Published private(set) var logEntries: [LogEntry] = []
+    private var nextLogID = 0
     @Published var running = false
     @Published private(set) var needsAccessibility = false
     @Published private(set) var preparingDoubao = false
@@ -919,6 +926,8 @@ final class TestSession: ObservableObject {
         task.standardOutput = pipe
         task.standardError = pipe
         output = ""
+        logEntries.removeAll()
+        nextLogID = 0
         needsAccessibility = false
         formal = thread != nil
         status = typingMode ? "正在启动实时打字" : (formal ? "正在启动正式监听" : "正在启动测试")
@@ -929,7 +938,8 @@ final class TestSession: ObservableObject {
         do {
             try task.run()
         } catch {
-            output = error.localizedDescription
+            output = ""
+            log(error.localizedDescription)
             status = "无法启动测试脚本"
             try? transcriptInput?.close()
             transcriptInput = nil
@@ -1034,11 +1044,22 @@ final class TestSession: ObservableObject {
         }
     }
 
+    func copyLogs() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(output, forType: .string)
+        status = "已复制日志"
+    }
+
     private func log(_ message: String) {
+        let stamp = logClock.string(from: Date())
         for line in message.split(whereSeparator: \.isNewline) {
-            output += "[\(logClock.string(from: Date()))] \(line)\n"
+            let formatted = "[\(stamp)] \(line)"
+            output += formatted + "\n"
+            nextLogID += 1
+            logEntries.append(LogEntry(id: nextLogID, text: formatted))
         }
         if output.count > 40_000 { output = String(output.suffix(40_000)) }
+        if logEntries.count > 180 { logEntries.removeFirst(logEntries.count - 180) }
     }
 
     private func logFirstText(_ text: String) {
@@ -2477,18 +2498,41 @@ struct SettingsView: View {
     }
 
     private var logs: some View {
-        ScrollViewReader { scroll in
-            ScrollView {
-                Text(session.output.isEmpty ? "测试开始后，这里会显示转写和结束词识别结果。" : session.output)
-                    .font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Color.clear.frame(height: 1).id("latest")
+        VStack(alignment: .trailing, spacing: 6) {
+            if !session.logEntries.isEmpty {
+                Button("复制日志") { session.copyLogs() }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .padding(.horizontal, 22)
+                    .padding(.top, 8)
             }
-            .padding(16)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
-            .padding(22)
-            .onChange(of: session.output) { _ in scroll.scrollTo("latest", anchor: .bottom) }
+            ScrollViewReader { scroll in
+                ScrollView {
+                    if session.logEntries.isEmpty {
+                        Text("测试开始后，这里会显示转写和结束词识别结果。")
+                            .font(.system(.callout, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(session.logEntries) { entry in
+                                Text(entry.text)
+                                    .font(.system(.callout, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            Color.clear.frame(height: 1).id("latest")
+                        }
+                    }
+                }
+                .padding(16)
+                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 22)
+                .padding(.bottom, 22)
+                .padding(.top, session.logEntries.isEmpty ? 22 : 4)
+                .onChange(of: session.logEntries.last?.id) { _ in
+                    scroll.scrollTo("latest", anchor: .bottom)
+                }
+            }
         }
     }
 

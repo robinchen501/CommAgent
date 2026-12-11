@@ -34,9 +34,9 @@ PCM_GAIN = 3.5
 VOICE_RMS_THRESHOLD = 0.005
 MIN_TRIGGER_FRAMES = 3  # 60 ms
 PRE_ROLL_FRAMES = 18  # 360 ms
-SILENCE_END_SECONDS = 1.5
-PRE_SPEECH_IDLE_SECONDS = 3.0
-MAX_UTTERANCE_SECONDS = 60.0
+SILENCE_END_SECONDS = 4.0
+PRE_SPEECH_IDLE_SECONDS = 4.0
+MAX_UTTERANCE_SECONDS = 120.0
 DOUBAO_ARM_LEAD_SECONDS = 0.35
 DOUBAO_EVENT_LEAD_SECONDS = 0.14
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
@@ -45,6 +45,9 @@ RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
 GROUP_SWITCH_DEBOUNCE_SECONDS = 2.0
 SPEAK_STARTED_RE = re.compile(
     r"onSpeakEvent\s*:SpeakEvent\{.*?_groupName='([^']+)'.*?sid=(\d+).*?_speakType=MEMBER_STARTED"
+)
+SPEAK_STOPPED_RE = re.compile(
+    r"onSpeakEvent\s*:SpeakEvent\{.*?_groupName='([^']+)'.*?_speakType=(?:MEMBER_STOPED|STOP_PLAYING)"
 )
 CACHE_DONE_RE = re.compile(
     r"ExternalMsgHelper taskEnd->task:.*?/cache/speech/(\d+),\s*cause:\s*COMPLETED"
@@ -58,6 +61,8 @@ class GroupFollowMonitor:
         self._lock = threading.Lock()
         self._pending_switch = None  # (group_name, sid, monotonic_ts)
         self._pending_press = None  # (group_name, sid, monotonic_ts)
+        self._last_stop_at = 0.0
+        self._last_stop_group = None
         self._completed_sids = set()
         self._last_switch_at = 0.0
         self._last_press_sid = None
@@ -96,6 +101,12 @@ class GroupFollowMonitor:
                         if self._is_known_target(group_name):
                             self._pending_switch = (group_name, sid, now)
                     continue
+                stopped = SPEAK_STOPPED_RE.search(line)
+                if stopped:
+                    with self._lock:
+                        self._last_stop_at = time.monotonic()
+                        self._last_stop_group = stopped.group(1).strip()
+                    continue
                 done = CACHE_DONE_RE.search(line)
                 if done:
                     with self._lock:
@@ -131,6 +142,14 @@ class GroupFollowMonitor:
                 return None
             self._pending_press = None
             return group_name, sid
+
+    def stopped_since(self, since_ts, current_group):
+        with self._lock:
+            if self._last_stop_at <= since_ts:
+                return False
+            if current_group and self._last_stop_group:
+                return self._last_stop_group.lower() == current_group.strip().lower()
+            return True
 
     def is_clip_ready(self, sid):
         with self._lock:
@@ -435,6 +454,10 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         if app_message(0) == "END":
                             ended_early = True
                             break
+                        if draining_reason is None and total_frames > PTT_RELEASE_GUARD_FRAMES:
+                            if monitor.stopped_since(first_audio_at + 0.25, current_group):
+                                draining_reason = "released"
+                                print(f"收到小米对讲机松手事件（有效语音 {voiced_frames * 0.02:.2f} 秒）· 正在结束豆包免按", flush=True)
                         for live_raw in drain_raw_frames(stream, raw_pending, timeout=0.005):
                             lmono, lpcm, lrms = s16_stereo_to_f32_mono(live_raw)
                             total_frames += 1
