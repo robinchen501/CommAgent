@@ -10,6 +10,12 @@
 
 CommAgent is a macOS (Apple Silicon) real-time voice relay and multi-agent command hub. Hold the PTT button on a physical walkie-talkie to dictate live, character-by-character directly into your target AI agent's native input box; say **"完毕" / "Over"** (customizable) to automatically strip the trigger phrase and press Enter. Switch channels on your radio and CommAgent automatically follows the group and routes your voice to the matching desktop agent — with **zero speaker playback** and **zero interference with Mac or remote desktop audio**.
 
+> **Zero-Friction Install with Your AI Agent (Recommended):** Paste this prompt into **Antigravity / Codex / Claude Code / Cursor** and let your AI Agent install CommAgent for you:
+>
+> ```text
+> Clone https://github.com/robinchen501/CommAgent and follow AGENT-INSTALL.md step by step to set up, build, sign, and verify CommAgent on my Mac. Pause and prompt me whenever a manual step is needed (such as macOS Accessibility permission, installing Telemic/Doubao, or signing in to Xiaomi Intercom).
+> ```
+
 ---
 
 ## Key Features
@@ -128,10 +134,17 @@ cd CommAgent
 
 ## Documentation
 
+- [AI Agent Automated Install Runbook](AGENT-INSTALL.md)
 - [Chinese README](README.md)
 - [Detailed macOS Usage Guide (ZH)](USAGE-MAC.md)
 - [Engineering Lessons Learned (ZH)](LESSONS-LEARNED.md)
 - [Maintenance & Architecture Handoff (ZH)](HANDOFF-PTT-CODEX-MAC.md)
+
+---
+
+## Disclaimer
+
+CommAgent is an independent open-source project and is not affiliated with or endorsed by Xiaomi/Fengyu, ByteDance/Doubao, OpenAI, Google, or any other third-party vendor. This repository contains no third-party proprietary binaries, APKs, or OS images; users must obtain external applications legally from official sources and comply with their respective terms of service and macOS privacy policies.
 
 ---
 

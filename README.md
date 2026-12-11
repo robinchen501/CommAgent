@@ -10,6 +10,12 @@
 
 CommAgent 是一套运行在 macOS（Apple Silicon）上的语音中继与多 Agent 调度台。按下对讲机说话即可在目标 AI 客户端的原生输入框里**逐字实时上屏**，说一声「完毕」自动清除结束词并回车发送；对讲机切换不同群聊时，自动切群并路由到对应的桌面 Agent，且全程**无外放、不干扰 Mac / 远程桌面音频**。
 
+> **小白零门槛安装（推荐）：直接把下面这句话发给你的 AI Agent（Antigravity / Codex / Claude Code / Cursor）即可让它替你一步步装好：**
+>
+> ```text
+> 请帮我克隆 https://github.com/robinchen501/CommAgent ，严格按仓库内的 AGENT-INSTALL.md 一步步在我这台 Mac 上完成 CommAgent 的环境检测、依赖安装、Android 35 模拟器搭建与构建签名；每到需要我手动操作（如系统授权、安装 Telemic/豆包、登录小米对讲机）时停下来提示我，我完成后继续。
+> ```
+
 ---
 
 ## 核心特性
@@ -163,10 +169,17 @@ cd CommAgent
 
 ## 更多文档
 
+- [AI Agent 自动安装剧本](AGENT-INSTALL.md)
 - [详细使用说明](USAGE-MAC.md)
 - [项目维护与技术交接](HANDOFF-PTT-CODEX-MAC.md)
 - [工程经验复盘](LESSONS-LEARNED.md)
 - [下一阶段规划](PLAN-NEXT-PHASES.md)
+
+---
+
+## 免责声明
+
+本项目为独立开源工具，与小米 / 蜂语、字节跳动 / 豆包、OpenAI、Google 及其他第三方软件无任何官方关联。仓库不包含任何第三方商业软件、APK 或系统镜像，所有外部组件均由用户自行通过官方渠道合法获取并遵守其用户协议与 macOS 隐私规范。
 
 ---
 
