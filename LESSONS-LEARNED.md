@@ -36,7 +36,7 @@
 ## 三、macOS 辅助功能（AX）与 Electron 桌面端实战经验
 
 1. **签名身份是辅助功能授权的生命线**
-   - 重新构建 `PTT 对讲机测试.app` 时必须沿用 `.ptt-runtime/signing-identity` 既有证书，不能用临时签名覆盖，否则 macOS 辅助功能权限会失效。
+   - 重新构建 `CommAgent.app` 时必须沿用 `.ptt-runtime/signing-identity` 既有证书，不能用临时签名覆盖，否则 macOS 辅助功能权限会失效。
    - 独立的未签名命令行探测工具 `AXIsProcessTrusted() == false`，永远读到 0 个窗口；AX 诊断必须放在已签名 App 进程或随包签名 helper 内完成。
 2. **Electron / Chromium 输入框的两大特性**
    - **懒加载 Web AX 树**：冷启动或后台自动更新重启后，渲染进程可能未展开辅助功能树，需主动设置 `AXManualAccessibility` 与 `AXEnhancedUserInterface`，且 DOM 遍历上限要足够越过左侧会话列表。

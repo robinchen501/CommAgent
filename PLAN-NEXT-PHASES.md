@@ -1,4 +1,4 @@
-# Mac PTT 对讲机 · 下一阶段执行规划
+# CommAgent（Mac PTT 对讲机）· 下一阶段执行规划
 
 更新于 2026-12-10（PST）。本文档面向接手开发的 Agent，给出**已由用户拍板确认**的路线、红线约束、分阶段任务拆解、涉及文件、验收标准和止损边界。项目现状、环境配置与历史坑点见 [项目维护交接](HANDOFF-PTT-CODEX-MAC.md)。
 
@@ -12,7 +12,7 @@
 4. **安全与签名红线**：
    - 严禁硬编码屏幕坐标盲点，严禁向未确认身份的窗口/输入框盲发按键；
    - 严禁把「全选 + 回删」作为结束词或快捷指令失败后的恢复动作；
-   - 重新构建 `PTT 对讲机测试.app` 时必须沿用 `.ptt-runtime/signing-identity` 中的既有签名身份（见 `tools/build_ptt_settings.sh`），不得用临时签名覆盖导致辅助功能授权失效；
+   - 重新构建 `CommAgent.app` 时必须沿用 `.ptt-runtime/signing-identity` 中的既有签名身份（见 `tools/build_ptt_settings.sh`），不得用临时签名覆盖导致辅助功能授权失效；
    - 更改 macOS 系统偏好或目标 App 自动更新设置前，先征得用户同意；
    - 每完成一个独立阶段并实机验证通过后做一次本地 Git 提交（仅含源码与文档，不提交音频、运行目录或 App 产物）；全部关键验收通过后再打 `v0.2.0` 标签。
 
@@ -41,10 +41,10 @@
 
 **执行步骤**：
 1. **核对授权与进程状态**：
-   - 确认系统设置「隐私与安全性 → 辅助功能」中「PTT 对讲机测试」开关有效，且运行的是项目根目录最新签名构建（`codesign --verify --deep --strict --verbose=2 'PTT 对讲机测试.app'`）。
+   - 确认系统设置「隐私与安全性 → 辅助功能」中「CommAgent」开关有效，且运行的是项目根目录最新签名构建（`codesign --verify --deep --strict --verbose=2 CommAgent.app`）。
    - 确认 Antigravity 群在当前版本仍能正常进入 `READY`（用来交叉判断是 PTT App 自身 AX 权限失效，还是仅 Codex 36969 的 AX 行为变化）。
 2. **用有授权的进程探测新版 Codex 窗口 AX 树**：
-   - 注意：独立未签名命令行工具（如临时 `swiftc` 产物）在 macOS 上 `AXIsProcessTrusted() == false`，读不到窗口树；必须在已签名的 `PTT 对讲机测试.app` 内（或随包签名 helper）输出 Codex 窗口 AX 节点摘要。
+   - 注意：独立未签名命令行工具（如临时 `swiftc` 产物）在 macOS 上 `AXIsProcessTrusted() == false`，读不到窗口树；必须在已签名的 `CommAgent.app` 内（或随包签名 helper）输出 Codex 窗口 AX 节点摘要。
    - 重点排查 4 件事：
      1. `ChatGPT.app` 36969 窗口内是否仍暴露 `AXWebArea` / `AXTextArea` / `AXTextField`，还是改为了 `AXGroup` + `contenteditable` 或其他 `AXRole`；
      2. 为什么 `kAXFocusedWindowAttribute` 有值（`focused=true`）而 `kAXFocusedUIElementAttribute` 为 `nil`（是否焦点落在了子进程 / 独立 Helper PID，或者只有鼠标点中后特定属性才非空）；
@@ -53,7 +53,7 @@
 3. **固定 Codex 版本 / 关闭后台静默更新**（需先征得用户同意）：
    - 检查 Sparkle 自动更新偏好或记录稳定版本备份路径，防止验收中途再次被后台静默升级。
 4. **修复并重签构建**：
-   - 修改 `tools/PTTSettings.swift`，执行 `./tools/build_ptt_settings.sh` 与 `codesign --verify --deep --strict --verbose=2 'PTT 对讲机测试.app'`，退出旧 App 并启动新版。
+   - 修改 `tools/PTTSettings.swift`，执行 `./tools/build_ptt_settings.sh` 与 `codesign --verify --deep --strict --verbose=2 CommAgent.app`，退出旧 App 并启动新版。
 
 **验收标准（DoD）**：
 - BlueStacks 切到 `codex` 群，点「启动」→ 日志打印 `已按当前群名「codex」匹配目标：Codex` 与 `READY`；
@@ -110,7 +110,7 @@
 - 2b–2d 已落地于 [tools/ptt_group_channel.py](tools/ptt_group_channel.py)、[tools/ptt_android_live.py](tools/ptt_android_live.py) 与 [tools/PTTSettings.swift](tools/PTTSettings.swift)，动态 XML 切群（`codex` ↔ `Antigravity`）双向已验证返回 `True`。
 
 **剩余验收项**：
-- 重启新版 `PTT 对讲机测试.app`，在不手动操作 Mac 的前提下，实体对讲机在 `codex` 群 ↔ `Antigravity` 群之间来回切换各至少 3 次，确认首条语音补播、第二句起实时上屏与零串台。
+- 重启新版 `CommAgent.app`，在不手动操作 Mac 的前提下，实体对讲机在 `codex` 群 ↔ `Antigravity` 群之间来回切换各至少 3 次，确认首条语音补播、第二句起实时上屏与零串台。
 
 ---
 

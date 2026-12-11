@@ -1,6 +1,6 @@
-# Mac 对讲机语音输入（Codex / Antigravity）· 项目维护交接
+# CommAgent（Mac 对讲机语音调度多 AI Agent）· 项目维护交接
 
-更新于 2026-12-10 09:25（PST）。这是整套项目的接手入口，覆盖设备与模拟器、曾试过的取音路线、转写与发消息、PTT App、构建签名，以及已踩过的坑。实时语音任务请先看 [Android 实时音频实验交接](#2026-12-10-android-实时音频实验交接)。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)，工程复盘见 [项目经验总结](LESSONS-LEARNED.md)；历史报告保留每轮实验的原始边界。
+更新于 2026-12-10 20:01（PST）。这是整套项目的接手入口（应用已正式更名为 **`CommAgent.app`**，沿用原 `CFBundleIdentifier = local.ptt.test-settings` 与既有签名身份），覆盖设备与模拟器、曾试过的取音路线、转写与发消息、CommAgent App、构建签名，以及已踩过的坑。实时语音任务请先看 [Android 实时音频实验交接](#2026-12-10-android-实时音频实验交接)。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)，工程复盘见 [项目经验总结](LESSONS-LEARNED.md)；历史报告保留每轮实验的原始边界。
 
 ## 接手先做什么
 
@@ -68,7 +68,12 @@ env ANDROID_HOME="$lab/sdk" ANDROID_SDK_ROOT="$lab/sdk" \
   3. App 内正式开关「使用 Android 35 实时取音（无外放）」与一键「启动模拟器」按钮；
   4. `scrcpy` 断流指数退避自动重连 + `remote_submix` 音量自动保底；
   5. **多群自动跟随（方案 B，阶段 2a–2d）**：实测小米对讲机在非当前群来语音时会在 `logcat`（`LogUtils-A`）实时输出 `MediaHelper onSpeakEvent :SpeakEvent{... _groupName='...', sid=..., _speakType=MEMBER_STARTED}`，并在松手后约 0.8 s 自动完成缓存下载（`ExternalMsgHelper taskEnd... /cache/speech/<sid>, cause: COMPLETED`）。现已接入后台 `GroupFollowMonitor`、基于实时 XML `tv_name` 的零硬编码切群（`codex` ↔ `Antigravity` 双向已验证通过）、`PTT_SWITCH_GROUP:<group>` 自动切换上屏目标（保留两客户端各自草稿）以及切群首条语音自动补播。
-- **剩余待实机回归**：重启新版 `PTT 对讲机测试.app` 后，实机验收跨群说话自动切群 + 首条补播 + 后续实时上屏，以及按 [PLAN-NEXT-PHASES.md](PLAN-NEXT-PHASES.md) 修复 Codex 36969 输入框定位与 24 小时待命压测。
+- **最新已验收能力（`v0.3.1` → `6feb623`）**：
+  - 支持 **120 秒长语音**（停顿容忍 `4.0 s` + `MEMBER_STOPED` / `STOP_PLAYING` 松手即停），已在 Antigravity 60 秒与 Codex 30 秒实机通过；
+  - SwiftUI 日志页改为 180 行 `LazyVStack` + 「复制日志」按钮，消除长日志卡顿；
+  - 支持**零代码添加任意桌面 Agent**（`.ptt-runtime/targets.json` + 「管理目标…」弹窗，群名关键词热加载）；
+  - 模拟器全生命周期集成（一键「启动模拟器」「打开对讲机」「关闭模拟器」，拉起对讲机后自动点击底部「对讲」页并进入目标群）；
+  - 应用与磁盘包正式更名为 **`CommAgent.app`**（保留原 Bundle ID 与签名）。
 
 ## 2026-12-10 本轮进展与未解决问题（接手优先读）
 
@@ -237,7 +242,7 @@ HF_HUB_DISABLE_TELEMETRY=1 .ptt-runtime/venv/bin/python -c \
 xcrun swiftc -swift-version 5 tools/capture_blackhole.swift -o .ptt-runtime/capture_blackhole
 xcrun swiftc -swift-version 5 tools/play_blackhole_sample.swift -o .ptt-runtime/play_blackhole_sample
 ./tools/build_ptt_settings.sh
-codesign --verify --deep --strict --verbose=2 'PTT 对讲机测试.app'
+codesign --verify --deep --strict --verbose=2 CommAgent.app
 ```
 
 - App ID 为 `local.ptt.test-settings`，helper ID 为 `local.ptt.test-settings.doubao-hotkey`。这台 Mac 的构建脚本读取 `.ptt-runtime/signing-identity` 的证书指纹并使用登录钥匙串中的同一私钥；指纹文件本身不包含私钥。也支持显式指定 `PTT_SIGN_IDENTITY`。
