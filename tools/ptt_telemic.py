@@ -164,7 +164,9 @@ def run_telemic(stopping):
 
         run_android_live(stopping)
         return
-    helpers = ROOT / "PTT 对讲机测试.app/Contents/Helpers"
+    helpers = ROOT / "CommAgent.app/Contents/Helpers"
+    if not helpers.is_dir():
+        helpers = ROOT / "PTT 对讲机测试.app/Contents/Helpers"
     health = DoubaoTranscriber.invoke(helpers / "play_doubao_feed", "--probe-telemic", check=False)
     if health.returncode:
         raise RuntimeError("未检测到纯输入 Telemic 设备 · 请先安装驱动")

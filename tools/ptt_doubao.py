@@ -78,8 +78,10 @@ class LiveAudioFeed:
 
 class DoubaoTranscriber:
     def __init__(self, runtime, isolated=False):
-        self.hotkey = (runtime.parent / "PTT 对讲机测试.app" / "Contents" /
-                       "Helpers" / "doubao_hotkey")
+        app_dir = runtime.parent / "CommAgent.app"
+        if not app_dir.is_dir():
+            app_dir = runtime.parent / "PTT 对讲机测试.app"
+        self.hotkey = app_dir / "Contents" / "Helpers" / "doubao_hotkey"
         self.isolated = isolated
         self.play = self.hotkey.with_name("play_doubao_feed") if isolated else runtime / "play_blackhole_sample"
         if not self.hotkey.is_file() or not self.play.is_file():

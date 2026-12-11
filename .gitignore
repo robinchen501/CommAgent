@@ -11,6 +11,7 @@ __pycache__/
 # Local runtime, signing metadata and generated bundles
 /.ptt-runtime/
 /.ptt-settings-build.*/
+/CommAgent.app/
 /PTT 对讲机测试.app/
 /state.json
 

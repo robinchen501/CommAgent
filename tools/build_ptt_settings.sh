@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-app="PTT 对讲机测试.app"
+app="CommAgent.app"
 signing_identity=${PTT_SIGN_IDENTITY:-}
 local_identity=""
 if [ -z "$signing_identity" ] && [ -f .ptt-runtime/signing-identity ]; then
