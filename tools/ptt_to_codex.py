@@ -767,7 +767,7 @@ def main():
     parser.add_argument("--clear-phrase", default="")
     parser.add_argument("--undo-phrase", default="")
     args = parser.parse_args()
-    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", args.thread):
+    if (args.send or args.thread) and not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", args.thread):
         parser.error("--thread requires a Codex chat UUID")
     if not 1 <= args.hands_free_idle_seconds <= 15:
         parser.error("--hands-free-idle-seconds must be between 1 and 15")
