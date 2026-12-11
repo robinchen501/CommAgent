@@ -161,12 +161,15 @@ struct TypingTarget {
     static func currentComposer(for targetApp: TypingApp) async -> ComposerLookup {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: targetApp.bundleIdentifier)
             .first(where: { !$0.isTerminated }) else { return .unavailable }
+        if app.isHidden { _ = app.unhide() }
         let application = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(application, 0.25)
+        AXUIElementSetMessagingTimeout(application, 0.5)
         if targetApp.enablesManualAccessibility {
             enableWebAccessibility(for: application)
         }
-        let window = element(application, kAXFocusedWindowAttribute) ?? element(application, kAXMainWindowAttribute)
+        let window = element(application, kAXFocusedWindowAttribute)
+            ?? element(application, kAXMainWindowAttribute)
+            ?? (value(application, kAXWindowsAttribute) as? [AXUIElement])?.first
         guard await bringToFront(app, window: window) else { return .background }
         if targetApp.enablesManualAccessibility {
             enableWebAccessibility(for: application)
@@ -788,6 +791,7 @@ final class TestSession: ObservableObject {
     private var handsFreeRetryText: String?
     private var draftWatch: Task<Void, Never>?
     private var directEndPhrase = "完毕"
+    private var desiredTargetApp: TypingApp?
     @Published private(set) var selectingTypingTarget = false
     @Published private(set) var offerManualTypingTarget = false
     @Published private(set) var typingMode = false
@@ -931,6 +935,7 @@ final class TestSession: ObservableObject {
         if handsFree { mode.append("--hands-free") }
         task.arguments = mode + ["--end-phrase", phrase] + options.filter { !handsFree || $0 != "--long-capture" }
         typingTarget = typing
+        desiredTargetApp = typing?.targetApp
         nativeSegments.removeAll()
         lastNativeEdit = nil
         nativeShortcutOptions = []
@@ -1024,6 +1029,7 @@ final class TestSession: ObservableObject {
                 try? self.directInput?.close()
                 self.directInput = nil
                 self.typingTarget = nil
+                self.desiredTargetApp = nil
                 try? self.transcriptInput?.close()
                 self.transcriptInput = nil
                 self.process = nil
@@ -1212,6 +1218,7 @@ final class TestSession: ObservableObject {
             replyToCapture(false)
             return
         }
+        desiredTargetApp = nextApp
         if typingTarget?.targetApp == nextApp {
             replyToCapture(true)
             return
@@ -1233,11 +1240,21 @@ final class TestSession: ObservableObject {
                 self.playFeedbackSound("Pop")
                 self.replyToCapture(true)
             } else {
-                self.status = "切群后未能定位 \(nextApp.label) 输入框"
+                let reason = Self.describeLookupFailure(result)
+                self.status = "切群后未能定位 \(nextApp.label) 输入框（\(reason)）"
                 self.log(self.status)
                 self.playFeedbackSound("Basso")
                 self.replyToCapture(false)
             }
+        }
+    }
+
+    private static func describeLookupFailure(_ result: TypingTarget.ComposerLookup) -> String {
+        switch result {
+        case .ready: return "就绪"
+        case .unavailable: return "应用未运行"
+        case .background: return "未能切到前台"
+        case .noComposer: return "已在前台但未找到输入框"
         }
     }
 
@@ -1254,8 +1271,31 @@ final class TestSession: ObservableObject {
             skipNativeDictation("未找到已选的目标输入框")
             return
         }
+        let pendingDesired = desiredTargetApp
         typingTask = Task { @MainActor in
             var target = originalTarget
+            if let desired = pendingDesired, target.targetApp != desired {
+                let retryResult = await TypingTarget.currentComposer(for: desired)
+                guard !Task.isCancelled, !self.stopping else {
+                    self.replyToCapture(false)
+                    return
+                }
+                if case .ready(let newTarget) = retryResult {
+                    target = newTarget
+                    self.typingTarget = newTarget
+                    self.staleAntigravityDraft = nil
+                    self.nativeSegments.removeAll()
+                    self.lastNativeEdit = nil
+                    self.handsFreeRetryText = nil
+                    self.status = "已自动补切到 \(desired.label)"
+                    self.log("已自动补切上屏目标：\(desired.label)")
+                    self.playFeedbackSound("Pop")
+                } else {
+                    let reason = Self.describeLookupFailure(retryResult)
+                    self.skipNativeDictation("目标 \(desired.label) 仍未就绪（\(reason)）· 已跳过以防串台")
+                    return
+                }
+            }
             let focused = await target.activate()
             if !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping,
                let recovered = await target.recoverComposer(), recovered.isFocused,
