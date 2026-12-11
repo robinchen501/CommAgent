@@ -37,7 +37,8 @@ PRE_ROLL_FRAMES = 18  # 360 ms
 SILENCE_END_SECONDS = 1.5
 PRE_SPEECH_IDLE_SECONDS = 3.0
 MAX_UTTERANCE_SECONDS = 60.0
-DOUBAO_ARM_LEAD_SECONDS = 0.38
+DOUBAO_ARM_LEAD_SECONDS = 0.35
+DOUBAO_EVENT_LEAD_SECONDS = 0.14
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
@@ -364,9 +365,11 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         continue
                 frames = drain_raw_frames(stream, raw_pending, timeout=0.05)
                 triggered_reason = None
+                triggered_by_event = False
                 press_event = monitor.pop_same_group_press(current_group)
                 if press_event is not None:
                     triggered_reason = f"收到小米对讲机按键事件（{press_event[0]}）· 提前唤起豆包"
+                    triggered_by_event = True
 
                 for raw in frames:
                     if stopping.is_set():
@@ -402,7 +405,8 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     continue
 
                 # Give Doubao a short window to open Telemic while continuing to buffer live frames.
-                lead_until = time.monotonic() + DOUBAO_ARM_LEAD_SECONDS
+                arm_lead = DOUBAO_EVENT_LEAD_SECONDS if triggered_by_event else DOUBAO_ARM_LEAD_SECONDS
+                lead_until = time.monotonic() + arm_lead
                 while not stopping.is_set() and time.monotonic() < lead_until:
                     for extra in drain_raw_frames(stream, raw_pending, timeout=0.02):
                         emono, epcm, erms = s16_stereo_to_f32_mono(extra)
@@ -476,13 +480,14 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                             break
 
                     # Brief quiet tail so Doubao flushes final syllables cleanly.
-                    if not stopping.is_set() and not ended_early:
-                        tail_until = time.monotonic() + 0.30
+                    if not stopping.is_set() and not ended_early and voiced_frames >= 5:
+                        tail_sec = 0.15 if draining_reason == "released" else 0.25
+                        tail_until = time.monotonic() + tail_sec
                         while not stopping.is_set() and time.monotonic() < tail_until:
                             drain_raw_frames(stream, raw_pending, timeout=0.02)
                 finally:
                     if not stopping.is_set():
-                        print("PTT_DIRECT_END", flush=True)
+                        print("PTT_DIRECT_END_EMPTY" if voiced_frames < 5 else "PTT_DIRECT_END", flush=True)
 
                 if not stopping.is_set():
                     if not wait_for_app_draining(stream, raw_pending, stopping, 18.0):

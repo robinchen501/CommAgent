@@ -1062,6 +1062,7 @@ final class TestSession: ObservableObject {
                     startNativeDictation(handsFree: true)
                 case "PTT_DIRECT_END": finishNativeDictation(allowEnding: true)
                 case "PTT_DIRECT_END_MORE": finishNativeDictation(allowEnding: false)
+                case "PTT_DIRECT_END_EMPTY": finishNativeDictation(allowEnding: false, fastEmptyExit: true)
                 default:
                     if line.hasPrefix("PTT_SWITCH_GROUP:") {
                         let groupName = String(line.dropFirst("PTT_SWITCH_GROUP:".count))
@@ -1313,7 +1314,7 @@ final class TestSession: ObservableObject {
         replyToCapture(true)
     }
 
-    private func finishNativeDictation(allowEnding: Bool) {
+    private func finishNativeDictation(allowEnding: Bool, fastEmptyExit: Bool = false) {
         let wasHandsFree = handsFreeActive
         typingTask = Task { @MainActor in
             var textReceived = false
@@ -1333,8 +1334,9 @@ final class TestSession: ObservableObject {
             var sawChange = false
             let started = ProcessInfo.processInfo.systemUptime
             var readableUnchangedSince = started
-            for _ in 0..<60 {
-                try? await Task.sleep(for: .milliseconds(200))
+            let unchangedLimit: TimeInterval = fastEmptyExit ? 0.35 : 3.0
+            for _ in 0..<100 {
+                try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled, !self.stopping, target.isFocused else {
                     self.status = "输入框已变化 · 未按回车"
                     return
@@ -1346,10 +1348,14 @@ final class TestSession: ObservableObject {
                 sawText = true
                 if text != before.prefix + before.suffix { sawChange = true }
                 if wasHandsFree, !sawChange,
-                   ProcessInfo.processInfo.systemUptime - readableUnchangedSince >= 3 {
-                    self.handsFreeRetryText = text
-                    unchanged = true
-                    self.status = "听写退出后 3 秒没出字 · 准备补听"
+                   ProcessInfo.processInfo.systemUptime - readableUnchangedSince >= unchangedLimit {
+                    if fastEmptyExit {
+                        self.status = "本轮无有效语音 · 已退出免按"
+                    } else {
+                        self.handsFreeRetryText = text
+                        unchanged = true
+                        self.status = "听写退出后 3 秒没出字 · 准备补听"
+                    }
                     self.log(self.status)
                     return
                 }
@@ -1362,7 +1368,7 @@ final class TestSession: ObservableObject {
                     continue
                 }
                 stableSamples += 1
-                if stableSamples < 6 { continue }
+                if stableSamples < 4 { continue }
                 self.log("豆包已写入：\(added)")
                 textReceived = true
                 if allowEnding {
