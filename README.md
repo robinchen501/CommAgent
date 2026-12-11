@@ -67,7 +67,7 @@ CommAgent.app（SwiftUI + Accessibility）
 ### 1. 克隆仓库并初始化运行环境
 
 ```sh
-git clone https://github.com/<your-username>/CommAgent.git
+git clone https://github.com/robinchen501/CommAgent.git
 cd CommAgent
 
 # 创建本地 Python 虚拟环境、安装依赖、下载 scrcpy-server v3.3.4 并检查环境

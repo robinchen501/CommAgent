@@ -67,7 +67,7 @@ CommAgent.app (SwiftUI + macOS Accessibility)
 ### 1. Clone & Initialize Local Runtime
 
 ```sh
-git clone https://github.com/<your-username>/CommAgent.git
+git clone https://github.com/robinchen501/CommAgent.git
 cd CommAgent
 
 # Create .ptt-runtime/venv, install Python deps, fetch & verify scrcpy-server v3.3.4
