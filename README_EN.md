@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/CommAgent-icon.png" width="128" height="128" alt="CommAgent Icon" />
+  <img src="assets/CommAgent-banner.jpg" alt="CommAgent — Command Multiple AI Agents with a Walkie-Talkie" width="100%" />
 </p>
 
 # CommAgent
