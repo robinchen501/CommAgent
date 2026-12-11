@@ -1334,7 +1334,7 @@ final class TestSession: ObservableObject {
             var sawChange = false
             let started = ProcessInfo.processInfo.systemUptime
             var readableUnchangedSince = started
-            let unchangedLimit: TimeInterval = fastEmptyExit ? 0.35 : 3.0
+            let unchangedLimit: TimeInterval = fastEmptyExit ? 0.35 : 1.0
             for _ in 0..<100 {
                 try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled, !self.stopping, target.isFocused else {
@@ -1354,7 +1354,7 @@ final class TestSession: ObservableObject {
                     } else {
                         self.handsFreeRetryText = text
                         unchanged = true
-                        self.status = "听写退出后 3 秒没出字 · 准备补听"
+                        self.status = "本轮未写入文字 · 已退出免按"
                     }
                     self.log(self.status)
                     return
