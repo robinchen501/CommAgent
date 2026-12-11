@@ -34,7 +34,10 @@ sign_code() {
 
 build=$(mktemp -d "./.ptt-settings-build.XXXXXX")
 trap 'rm -rf "$build"' EXIT
-mkdir -p "$build/Contents/MacOS"
+mkdir -p "$build/Contents/MacOS" "$build/Contents/Resources"
+if [ -f tools/CommAgent.icns ]; then
+    cp tools/CommAgent.icns "$build/Contents/Resources/CommAgent.icns"
+fi
 cat > "$build/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -43,6 +46,7 @@ cat > "$build/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key><string>local.ptt.test-settings</string>
     <key>CFBundleName</key><string>CommAgent</string>
     <key>CFBundleDisplayName</key><string>CommAgent</string>
+    <key>CFBundleIconFile</key><string>CommAgent</string>
     <key>CFBundleExecutable</key><string>PTTSettings</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>

@@ -1,6 +1,12 @@
+<p align="center">
+  <img src="assets/CommAgent-icon.png" width="128" height="128" alt="CommAgent Icon" />
+</p>
+
 # CommAgent
 
 > **用实体对讲机 / 网络对讲语音，实时免按调度多个 macOS AI Coding Agent（Codex、Antigravity 及任意自定义桌面 Agent）。**
+
+**中文** | [English](README_EN.md)
 
 CommAgent 是一套运行在 macOS（Apple Silicon）上的语音中继与多 Agent 调度台。按下对讲机说话即可在目标 AI 客户端的原生输入框里**逐字实时上屏**，说一声「完毕」自动清除结束词并回车发送；对讲机切换不同群聊时，自动切群并路由到对应的桌面 Agent，且全程**无外放、不干扰 Mac / 远程桌面音频**。
 
@@ -127,6 +133,14 @@ cd CommAgent
   请确保退出旧的 `CommAgent.app` 再打开新版；若未使用固定签名指纹（`.ptt-runtime/signing-identity`），请在「系统设置 → 辅助功能」中删掉旧条目后重新勾选新版 `CommAgent.app`。
 - **为什么要使用 Android 35 模拟器而不是 BlueStacks？**  
   Android 35 镜像完整加载了 `r_submix` 音频模块，配合 `scrcpy 3.3.4` 可在 `-no-audio` 无外放状态下实时直取 PCM；BlueStacks 仅能在松手后读取语音缓存（仍保留作为备用兼容路径）。
+
+---
+
+## Roadmap
+
+- [ ] 支持普通 Mac 麦克风 / 蓝牙耳机热键 PTT 模式（方便没有实体对讲机的用户直接体验）
+- [ ] 内置更多主流桌面 AI / IDE 客户端预设（Cursor、Claude Desktop、Windsurf 等）
+- [ ] `CommAgent.app` 界面英文多语言支持
 
 ---
 

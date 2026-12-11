@@ -1,0 +1,119 @@
+<p align="center">
+  <img src="assets/CommAgent-icon.png" width="128" height="128" alt="CommAgent Icon" />
+</p>
+
+# CommAgent
+
+> **Command multiple macOS AI coding agents (Codex, Antigravity, and any custom desktop Agent) in real time using a physical walkie-talkie.**
+
+[中文文档](README.md) | **English**
+
+CommAgent is a macOS (Apple Silicon) real-time voice relay and multi-agent command hub. Hold the PTT button on a physical walkie-talkie to dictate live, character-by-character directly into your target AI agent's native input box; say **"完毕" / "Over"** (customizable) to automatically strip the trigger phrase and press Enter. Switch channels on your radio and CommAgent automatically follows the group and routes your voice to the matching desktop agent — with **zero speaker playback** and **zero interference with Mac or remote desktop audio**.
+
+---
+
+## Key Features
+
+- **Live Character-by-Character Dictation**: Captures raw PCM directly from a silent Android 35 emulator (`-no-audio` + `scrcpy 3.3.4`) → input-only virtual mic **Telemic** → **Doubao IME hands-free dictation**. Text appears live before you even release the PTT key.
+- **Complete Audio Isolation**: The emulator runs with `-no-audio`, keeping your Mac speakers, headphones, system alerts, and remote desktop audio (e.g., UU Remote) 100% isolated from walkie-talkie traffic.
+- **One Channel per Agent · Auto Group Following**:
+  - Automatically routes dictation to the matching desktop app by group name keyword (e.g., `codex` → Codex, `Antigravity` → Antigravity).
+  - Monitors intercom group speech events in real time: speaking in another group automatically switches the channel, replays the first clip so nothing is lost, and switches the active desktop target without overwriting each agent's draft.
+- **Zero-Code Custom Agents**: Click **"管理目标…" (Manage Targets)** inside CommAgent to pick any running desktop app (or Chrome PWA installed as an app), bind a group keyword, and save to `.ptt-runtime/targets.json`.
+- **120-Second Long Dictation & Voice Commands**: Supports continuous speech up to 120s (4s pause tolerance + instant stop on PTT release) plus built-in voice edit commands and optional blind-operation feedback sounds (`Tink` / `Pop` / `Basso`).
+- **Integrated Emulator Lifecycle**: Launch the Android 35 emulator, open Xiaomi Intercom directly into the target group (via live XML UI matching, zero hardcoded coordinates), and shut down the emulator right from CommAgent.
+
+---
+
+## Architecture
+
+```text
+Physical Walkie-Talkie / Mobile PTT
+        │  Network Intercom Group Audio
+        ▼
+Android 35 Emulator (-no-audio, port 5566, ADB 5039)
+  ├─ Xiaomi Intercom (USAGE_MEDIA audio + logcat group events)
+  └─ scrcpy 3.3.4 raw PCM stream (48 kHz)
+        │
+        ▼
+tools/ptt_android_live.py (gain/limiter + 1.2× catch-up + PTT release detection)
+        │  UDP 127.0.0.1:47811
+        ▼
+Telemic (Input-Only Virtual Mic) ──▶ Doubao IME Hands-Free (Left Option + Right Shift)
+        │
+        ▼
+CommAgent.app (SwiftUI + macOS Accessibility)
+  ├─ Brings target Agent to front & locates native/Electron composer
+  ├─ Streams live text & executes voice edit commands
+  └─ Strips end phrase & presses Enter to send
+```
+
+---
+
+## Requirements
+
+- **OS**: macOS 13+ (Apple Silicon recommended)
+- **Dev Tools**: Xcode Command Line Tools (`xcode-select --install`), Python 3.10+
+- **Dependencies**:
+  1. **[Telemic](https://github.com/Telemic/Telemic)** (`0.8.0` signed driver recommended — dedicated input-only virtual mic for Doubao)
+  2. **Doubao IME for macOS** (Settings → Voice Input: set Microphone to **`Telemic`**, hands-free shortcut **`Left Option + Right Shift`**)
+  3. **Android 35 ARM64 Emulator** (AVD `PTTRealtime` with Google APIs Android 35 ARM64 image; install and sign in to Xiaomi Intercom inside the emulator)
+  4. **Target AI Desktop Apps**: Codex (`ChatGPT.app`), Antigravity, or any custom macOS app
+
+---
+
+## Quick Start
+
+### 1. Clone & Initialize Local Runtime
+
+```sh
+git clone https://github.com/<your-username>/CommAgent.git
+cd CommAgent
+
+# Create .ptt-runtime/venv, install Python deps, fetch & verify scrcpy-server v3.3.4
+./tools/setup.sh
+```
+
+> Local runtime files (`.ptt-runtime/`), built `CommAgent.app`, and transcripts are git-ignored by default.
+
+### 2. Build & Sign `CommAgent.app`
+
+```sh
+./tools/build_ptt_settings.sh
+```
+
+- Without a local certificate, the script uses ad-hoc signing. To preserve macOS Accessibility permissions across rebuilds, create a self-signed code-signing certificate in Keychain Access and save its 40-char SHA-1 fingerprint to `.ptt-runtime/signing-identity`.
+- If you downloaded a prebuilt `CommAgent.app` from GitHub Releases and encounter macOS Gatekeeper, run once:
+  ```sh
+  xattr -cr CommAgent.app
+  ```
+
+### 3. Permissions & Launch
+
+1. Open **System Settings → Privacy & Security → Accessibility** and enable **`CommAgent`**.
+2. Switch macOS input source to **Doubao IME** and set its microphone to **`Telemic`**.
+3. Open **`CommAgent.app`**, enable **Android 35 Live Audio**, click **Launch Emulator / Open Intercom**, then click **Start** (`启动`).
+4. Once logs show `READY`, hold your walkie-talkie PTT key to speak, and say your end phrase (`完毕`) to send.
+
+---
+
+## Roadmap
+
+- [ ] Optional direct macOS microphone / Bluetooth headset PTT mode (for users without a physical walkie-talkie)
+- [ ] Pluggable `TargetAdapter` presets for popular IDE & AI desktop apps (Cursor, Claude Desktop, Windsurf, etc.)
+- [ ] English UI localization inside `CommAgent.app`
+
+---
+
+## Documentation
+
+- [Chinese README](README.md)
+- [Detailed macOS Usage Guide (ZH)](USAGE-MAC.md)
+- [Engineering Lessons Learned (ZH)](LESSONS-LEARNED.md)
+- [Maintenance & Architecture Handoff (ZH)](HANDOFF-PTT-CODEX-MAC.md)
+
+---
+
+## License
+
+[MIT](LICENSE)
