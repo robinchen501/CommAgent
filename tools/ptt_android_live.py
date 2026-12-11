@@ -56,14 +56,14 @@ VOICE_RMS_THRESHOLD = 0.005
 MIN_TRIGGER_FRAMES = 3  # 60 ms
 PRE_ROLL_FRAMES = 18  # 360 ms
 SILENCE_END_SECONDS = 4.0
-PRE_SPEECH_IDLE_SECONDS = 4.0
+PRE_SPEECH_IDLE_SECONDS = 2.0
 MAX_UTTERANCE_SECONDS = 120.0
 DOUBAO_ARM_LEAD_SECONDS = 0.35
 DOUBAO_EVENT_LEAD_SECONDS = 0.14
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
-GROUP_SWITCH_DEBOUNCE_SECONDS = 2.0
+GROUP_SWITCH_DEBOUNCE_SECONDS = 1.0
 SPEAK_STARTED_RE = re.compile(
     r"onSpeakEvent\s*:SpeakEvent\{.*?_groupName='([^']+)'.*?sid=(\d+).*?_speakType=MEMBER_STARTED"
 )
@@ -168,8 +168,21 @@ class GroupFollowMonitor:
             self._pending_switch = None
             if self._pending_press and self._pending_press[1] == sid:
                 self._pending_press = None
-            self._last_switch_at = now
             return group_name, sid
+
+    def mark_switch_succeeded(self):
+        with self._lock:
+            self._last_switch_at = time.monotonic()
+            self._pending_press = None
+
+    def has_new_press_since(self, ignore_sid, current_group):
+        with self._lock:
+            if not self._pending_press:
+                return False
+            group_name, sid, _ = self._pending_press
+            if sid == ignore_sid:
+                return False
+            return not current_group or group_name.lower() == current_group.strip().lower()
 
     def pop_same_group_press(self, current_group):
         now = time.monotonic()
@@ -183,7 +196,7 @@ class GroupFollowMonitor:
             if current_group and group_name.lower() != current_group.strip().lower():
                 return None
             self._pending_press = None
-            return group_name, sid
+            return group_name, sid, ts
 
     def stopped_since(self, since_ts, current_group):
         with self._lock:
@@ -400,6 +413,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                 if switch_req is not None:
                     target_group, first_sid = switch_req
                     if switch_lab_group(target_group):
+                        monitor.mark_switch_succeeded()
                         current_group = target_group
                         pre_roll.clear()
                         active_streak = 0
@@ -407,11 +421,12 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         print(f"PTT_SWITCH_GROUP:{target_group}", flush=True)
                         switched = wait_for_app_draining(stream, raw_pending, stopping, 8.0)
                         if switched and first_sid and first_sid != "0":
-                            # Wait briefly for Xiaomi Intercom to finish caching the first utterance.
-                            clip_deadline = time.monotonic() + 3.0
+                            # Wait briefly for Xiaomi Intercom to finish caching the first utterance,
+                            # but break immediately if user already started a new press in the target group.
+                            clip_deadline = time.monotonic() + 1.2
                             while not stopping.is_set() and time.monotonic() < clip_deadline:
-                                drain_raw_frames(stream, raw_pending, timeout=0.05)
-                                if monitor.is_clip_ready(first_sid):
+                                drain_raw_frames(stream, raw_pending, timeout=0.04)
+                                if monitor.is_clip_ready(first_sid) or monitor.has_new_press_since(first_sid, current_group):
                                     break
                             if monitor.is_clip_ready(first_sid) and not stopping.is_set():
                                 try:
@@ -423,14 +438,19 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                                             dictate(pcm, time.monotonic(), stopping)
                                 except (OSError, ValueError, subprocess.SubprocessError):
                                     print("切群首条语音补播失败 · 后续语音将实时上屏", flush=True)
+                        monitor.mark_switch_succeeded()
                         continue
+                    print(f"检测到「{target_group}」群语音，但未能完成切群（再按一次即可重试）", flush=True)
                 frames = drain_raw_frames(stream, raw_pending, timeout=0.05)
                 triggered_reason = None
                 triggered_by_event = False
                 press_event = monitor.pop_same_group_press(current_group)
                 if press_event is not None:
-                    triggered_reason = f"收到小米对讲机按键事件（{press_event[0]}）· 提前唤起豆包"
-                    triggered_by_event = True
+                    press_group, _, press_ts = press_event
+                    has_voiced_preroll = any(r >= VOICE_RMS_THRESHOLD for _, _, r in pre_roll)
+                    if not (monitor.stopped_since(press_ts, current_group) and not has_voiced_preroll):
+                        triggered_reason = f"收到小米对讲机按键事件（{press_group}）· 提前唤起豆包"
+                        triggered_by_event = True
 
                 for raw in frames:
                     if stopping.is_set():

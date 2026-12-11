@@ -128,24 +128,32 @@ def switch_lab_group(target_name=None):
             [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "keyevent", "4"],
             capture_output=True, text=True, check=True, timeout=5,
         )
-        time.sleep(0.55)
+        time.sleep(0.35)
         layout = _lab_dump()
     layout = _ensure_talk_tab(layout)
-    if wanted:
-        target_bounds = _find_node_bounds(
-            layout, RESOURCE + "tv_name",
-            lambda t: t.lower() == wanted or wanted in t.lower(),
-        )
-    else:
-        target_bounds = _find_node_bounds(layout, RESOURCE + "tv_name", lambda t: bool(t))
+    target_bounds = None
+    for attempt in range(2):
+        if wanted:
+            target_bounds = _find_node_bounds(
+                layout, RESOURCE + "tv_name",
+                lambda t: t.lower() == wanted or wanted in t.lower(),
+            )
+        else:
+            target_bounds = _find_node_bounds(layout, RESOURCE + "tv_name", lambda t: bool(t))
+        if target_bounds:
+            break
+        if attempt == 0:
+            time.sleep(0.35)
+            layout = _ensure_talk_tab(_lab_dump())
     if not target_bounds or not _tap_bounds(target_bounds):
         return False
-    time.sleep(0.6)
-    after = _lab_dump()
-    confirmed = group_title(after) if after.strip().startswith("<") else None
-    if not confirmed:
-        return False
-    return True if not wanted else (wanted in confirmed.strip().lower())
+    for delay in (0.35, 0.45):
+        time.sleep(delay)
+        after = _lab_dump()
+        confirmed = group_title(after) if after.strip().startswith("<") else None
+        if confirmed and (not wanted or wanted in confirmed.strip().lower()):
+            return True
+    return False
 
 
 def open_lab_intercom_and_group(target_name=None):
