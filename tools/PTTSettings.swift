@@ -1615,16 +1615,19 @@ final class TestSession: ObservableObject {
                 let deletion = NSRange(location: location, length: length)
                 current = (current as NSString).replacingCharacters(in: deletion, with: "")
                 guard target.press(51) else { return false }
-                let synced = await waitForEditorText(current, caretLocation: location, target: target,
-                                                     maxAttempts: target.targetApp == .antigravity ? 6 : 15)
-                if !synced {
-                    if target.targetApp == .antigravity, target.isFocused,
-                       let updatedCaret = target.selection,
-                       updatedCaret.length == 0, updatedCaret.location == location,
-                       target.text == original {
+                let synced: Bool
+                if target.targetApp == .antigravity {
+                    synced = await waitForAntigravityBackspace(
+                        expected: current, original: original, caretLocation: location,
+                        target: target, alreadyStale: allowStaleAXValue
+                    )
+                    if synced && !editorTextMatches(target.liveText, expected: current, target: target) {
                         allowStaleAXValue = true
-                        continue
                     }
+                } else {
+                    synced = await waitForEditorText(current, caretLocation: location, target: target)
+                }
+                if !synced {
                     let observedCaret = target.selection.map { "\($0.location)+\($0.length)" } ?? "nil"
                     log("退格后未同步：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
                     return false
@@ -1637,8 +1640,29 @@ final class TestSession: ObservableObject {
         return false
     }
 
+    private func waitForAntigravityBackspace(expected: String, original: String, caretLocation: Int,
+                                             target: TypingTarget, alreadyStale: Bool) async -> Bool {
+        var caretMatchedTicks = 0
+        for _ in 0..<25 {
+            guard !Task.isCancelled, !stopping, target.isFocused else { return false }
+            let caret = target.selection
+            let caretOk = caret.map { $0.length == 0 && $0.location == caretLocation } ?? false
+            if editorTextMatches(target.liveText, expected: expected, target: target), caretOk {
+                return true
+            }
+            if caretOk, target.text == original {
+                caretMatchedTicks += 1
+                if alreadyStale || caretMatchedTicks >= 2 {
+                    return true
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return false
+    }
+
     private func waitForEditorText(_ expected: String, caretLocation: Int? = nil, target: TypingTarget,
-                                   maxAttempts: Int = 15) async -> Bool {
+                                   maxAttempts: Int = 25) async -> Bool {
         for _ in 0..<maxAttempts {
             guard !Task.isCancelled, !stopping, target.isFocused else { return false }
             if editorTextMatches(target.liveText, expected: expected, target: target) {
@@ -1650,7 +1674,7 @@ final class TestSession: ObservableObject {
                     return true
                 }
             }
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(30))
         }
         return false
     }

@@ -36,7 +36,7 @@ MIN_TRIGGER_FRAMES = 3  # 60 ms
 PRE_ROLL_FRAMES = 18  # 360 ms
 SILENCE_END_SECONDS = 1.5
 MAX_UTTERANCE_SECONDS = 60.0
-DOUBAO_ARM_LEAD_SECONDS = 0.28
+DOUBAO_ARM_LEAD_SECONDS = 0.38
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
@@ -378,8 +378,11 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, max_frames_lim
 
                     print(f"开始实时送入 Telemic · 首帧后 {time.monotonic() - first_audio_at:.2f} 秒", flush=True)
                     pcm_queue = bytearray()
-                    for _, fpcm, _ in strip_leading_chime_frames(queued):
+                    voiced_frames = 0
+                    for _, fpcm, frms in strip_leading_chime_frames(queued):
                         pcm_queue.extend(fpcm)
+                        if frms >= VOICE_RMS_THRESHOLD:
+                            voiced_frames += 1
 
                     next_send_at = time.monotonic()
                     quiet_frames = 0
@@ -407,16 +410,17 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, max_frames_lim
                                     if trim_bytes:
                                         del pcm_queue[-trim_bytes:]
                                     draining_reason = "released"
-                                    print("识别到 PTT 松开滴声 · 正在结束豆包免按", flush=True)
+                                    print(f"识别到 PTT 松开滴声（有效语音 {voiced_frames * 0.02:.2f} 秒）· 正在结束豆包免按", flush=True)
                                     continue
                                 if lrms >= VOICE_RMS_THRESHOLD:
                                     quiet_frames = 0
+                                    voiced_frames += 1
                                     pcm_queue.extend(lpcm)
                                 else:
                                     quiet_frames += 1
                                     if quiet_frames >= silence_frames_limit:
                                         draining_reason = "idle"
-                                        print(f"检测到连续静音 {idle_seconds:.1f} 秒 · 正在结束豆包免按", flush=True)
+                                        print(f"检测到连续静音 {idle_seconds:.1f} 秒（有效语音 {voiced_frames * 0.02:.2f} 秒）· 正在结束豆包免按", flush=True)
                                     else:
                                         pcm_queue.extend(lpcm)
 
