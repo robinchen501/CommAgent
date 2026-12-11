@@ -31,10 +31,11 @@ RAW_FRAME_BYTES = FRAME_SAMPLES * 4  # 3,840 bytes (stereo s16le)
 TELEMIC_PACKET_BYTES = 1920  # 10 ms mono float32 (480 samples)
 # remote_submix at 13/15 produces peaks around ~2,400/32,768; 3.5x brings speech to ~-12 dBFS.
 PCM_GAIN = 3.5
-VOICE_RMS_THRESHOLD = 0.008
+VOICE_RMS_THRESHOLD = 0.005
 MIN_TRIGGER_FRAMES = 3  # 60 ms
 PRE_ROLL_FRAMES = 18  # 360 ms
 SILENCE_END_SECONDS = 1.5
+PRE_SPEECH_IDLE_SECONDS = 3.0
 MAX_UTTERANCE_SECONDS = 60.0
 DOUBAO_ARM_LEAD_SECONDS = 0.38
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
@@ -55,8 +56,10 @@ class GroupFollowMonitor:
     def __init__(self):
         self._lock = threading.Lock()
         self._pending_switch = None  # (group_name, sid, monotonic_ts)
+        self._pending_press = None  # (group_name, sid, monotonic_ts)
         self._completed_sids = set()
         self._last_switch_at = 0.0
+        self._last_press_sid = None
         self._proc = None
         self._stop = threading.Event()
         self._thread = None
@@ -84,9 +87,13 @@ class GroupFollowMonitor:
                 match = SPEAK_STARTED_RE.search(line)
                 if match:
                     group_name, sid = match.group(1).strip(), match.group(2)
-                    if self._is_known_target(group_name):
-                        with self._lock:
-                            self._pending_switch = (group_name, sid, time.monotonic())
+                    now = time.monotonic()
+                    with self._lock:
+                        if sid != self._last_press_sid:
+                            self._last_press_sid = sid
+                            self._pending_press = (group_name, sid, now)
+                        if self._is_known_target(group_name):
+                            self._pending_switch = (group_name, sid, now)
                     continue
                 done = CACHE_DONE_RE.search(line)
                 if done:
@@ -109,6 +116,24 @@ class GroupFollowMonitor:
             self._pending_switch = None
             self._last_switch_at = now
             return group_name, sid
+
+    def pop_same_group_press(self, current_group):
+        now = time.monotonic()
+        with self._lock:
+            if not self._pending_press:
+                return None
+            group_name, sid, ts = self._pending_press
+            if now - ts > 3.0:
+                self._pending_press = None
+                return None
+            if current_group and group_name.lower() != current_group.strip().lower():
+                return None
+            self._pending_press = None
+            return group_name, sid
+
+    def clear_pending_press(self):
+        with self._lock:
+            self._pending_press = None
 
     def is_clip_ready(self, sid):
         with self._lock:
@@ -297,7 +322,7 @@ def strip_leading_chime_frames(frames):
     return items[index:] if dropped else items
 
 
-def _stream_session(stopping, idle_seconds, silence_frames_limit, max_frames_limit):
+def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_frames_limit, max_frames_limit):
     monitor = GroupFollowMonitor().start()
     try:
         current_group = read_lab_channel().get("name")
@@ -342,117 +367,134 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, max_frames_lim
                                     print("切群首条语音补播失败 · 后续语音将实时上屏", flush=True)
                         continue
                 frames = drain_raw_frames(stream, raw_pending, timeout=0.05)
+                triggered_reason = None
+                press_event = monitor.pop_same_group_press(current_group)
+                if press_event is not None:
+                    triggered_reason = f"收到小米对讲机按键事件（{press_event[0]}）· 提前唤起豆包"
+
                 for raw in frames:
                     if stopping.is_set():
                         break
                     mono, pcm, rms = s16_stereo_to_f32_mono(raw)
                     pre_roll.append((mono, pcm, rms))
+                    if triggered_reason is not None:
+                        continue
                     if rms >= VOICE_RMS_THRESHOLD:
+                        if PTTChime.is_tone_frame(mono, rms) and monitor.pop_same_group_press(current_group) is None:
+                            # Avoid arming on a stray release chime when no MEMBER_STARTED event occurred.
+                            active_streak = 0
+                            continue
                         active_streak += 1
                     else:
                         active_streak = 0
-                    if active_streak < MIN_TRIGGER_FRAMES:
-                        continue
+                    if active_streak >= MIN_TRIGGER_FRAMES:
+                        triggered_reason = f"Android 首个有效音频帧（RMS={rms:.4f}）· 正在触发豆包免按"
 
-                    first_audio_at = time.monotonic()
-                    print(f"Android 首个有效音频帧（RMS={rms:.4f}）· 正在触发豆包免按", flush=True)
-                    print("PTT_HANDSFREE_BEGIN", flush=True)
+                if triggered_reason is None or stopping.is_set():
+                    continue
 
-                    queued = deque(pre_roll)
-                    pre_roll.clear()
-                    active_streak = 0
+                monitor.clear_pending_press()
+                first_audio_at = time.monotonic()
+                print(triggered_reason, flush=True)
+                print("PTT_HANDSFREE_BEGIN", flush=True)
 
-                    if not wait_for_app_draining(stream, raw_pending, stopping, 10.0, capture_frames=queued):
-                        print("输入框或豆包未就绪 · 已跳过本段", flush=True)
-                        break
+                queued = deque(pre_roll)
+                pre_roll.clear()
+                active_streak = 0
 
-                    # Give Doubao a short window to open Telemic while continuing to buffer live frames.
-                    lead_until = time.monotonic() + DOUBAO_ARM_LEAD_SECONDS
-                    while not stopping.is_set() and time.monotonic() < lead_until:
-                        for extra in drain_raw_frames(stream, raw_pending, timeout=0.02):
-                            emono, epcm, erms = s16_stereo_to_f32_mono(extra)
-                            queued.append((emono, epcm, erms))
+                if not wait_for_app_draining(stream, raw_pending, stopping, 10.0, capture_frames=queued):
+                    print("输入框或豆包未就绪 · 已跳过本段", flush=True)
+                    continue
 
-                    if stopping.is_set():
-                        break
+                # Give Doubao a short window to open Telemic while continuing to buffer live frames.
+                lead_until = time.monotonic() + DOUBAO_ARM_LEAD_SECONDS
+                while not stopping.is_set() and time.monotonic() < lead_until:
+                    for extra in drain_raw_frames(stream, raw_pending, timeout=0.02):
+                        emono, epcm, erms = s16_stereo_to_f32_mono(extra)
+                        queued.append((emono, epcm, erms))
 
-                    print(f"开始实时送入 Telemic · 首帧后 {time.monotonic() - first_audio_at:.2f} 秒", flush=True)
-                    pcm_queue = bytearray()
-                    voiced_frames = 0
-                    for _, fpcm, frms in strip_leading_chime_frames(queued):
-                        pcm_queue.extend(fpcm)
-                        if frms >= VOICE_RMS_THRESHOLD:
-                            voiced_frames += 1
-
-                    next_send_at = time.monotonic()
-                    quiet_frames = 0
-                    total_frames = 0
-                    ended_early = False
-                    draining_reason = None
-                    chime = PTTChime()
-
-                    try:
-                        while not stopping.is_set() and total_frames < max_frames_limit:
-                            if app_message(0) == "END":
-                                ended_early = True
-                                break
-                            for live_raw in drain_raw_frames(stream, raw_pending, timeout=0.005):
-                                lmono, lpcm, lrms = s16_stereo_to_f32_mono(live_raw)
-                                total_frames += 1
-                                if draining_reason is not None:
-                                    continue
-                                tone, tone_frames = chime.observe(
-                                    lmono, lrms, check_press=False,
-                                    check_release=total_frames > PTT_RELEASE_GUARD_FRAMES,
-                                )
-                                if tone == "release":
-                                    trim_bytes = min(len(pcm_queue), max(0, tone_frames - 1) * FRAME_SAMPLES * 4)
-                                    if trim_bytes:
-                                        del pcm_queue[-trim_bytes:]
-                                    draining_reason = "released"
-                                    print(f"识别到 PTT 松开滴声（有效语音 {voiced_frames * 0.02:.2f} 秒）· 正在结束豆包免按", flush=True)
-                                    continue
-                                if lrms >= VOICE_RMS_THRESHOLD:
-                                    quiet_frames = 0
-                                    voiced_frames += 1
-                                    pcm_queue.extend(lpcm)
-                                else:
-                                    quiet_frames += 1
-                                    if quiet_frames >= silence_frames_limit:
-                                        draining_reason = "idle"
-                                        print(f"检测到连续静音 {idle_seconds:.1f} 秒（有效语音 {voiced_frames * 0.02:.2f} 秒）· 正在结束豆包免按", flush=True)
-                                    else:
-                                        pcm_queue.extend(lpcm)
-
-                            while len(pcm_queue) >= TELEMIC_PACKET_BYTES:
-                                now = time.monotonic()
-                                if now < next_send_at:
-                                    break
-                                packet = bytes(pcm_queue[:TELEMIC_PACKET_BYTES])
-                                del pcm_queue[:TELEMIC_PACKET_BYTES]
-                                udp.send(PCM_HEADER + packet)
-                                rate = CATCHUP_SPEED if len(pcm_queue) > CATCHUP_THRESHOLD_BYTES else 1.0
-                                step = (len(packet) / PCM_BYTES_PER_SECOND) / rate
-                                next_send_at = max(now, next_send_at + step)
-
-                            if draining_reason is not None and len(pcm_queue) < TELEMIC_PACKET_BYTES:
-                                break
-
-                        # Brief quiet tail so Doubao flushes final syllables cleanly.
-                        if not stopping.is_set() and not ended_early:
-                            tail_until = time.monotonic() + 0.30
-                            while not stopping.is_set() and time.monotonic() < tail_until:
-                                drain_raw_frames(stream, raw_pending, timeout=0.02)
-                    finally:
-                        if not stopping.is_set():
-                            print("PTT_DIRECT_END", flush=True)
-
-                    if not stopping.is_set():
-                        if not wait_for_app_draining(stream, raw_pending, stopping, 18.0):
-                            print("豆包未确认写入 · 监听继续", flush=True)
-                        else:
-                            print("Android 35 实时取音已待命 · 等待下一段群语音", flush=True)
+                if stopping.is_set():
                     break
+
+                print(f"开始实时送入 Telemic · 首帧后 {time.monotonic() - first_audio_at:.2f} 秒", flush=True)
+                pcm_queue = bytearray()
+                voiced_frames = 0
+                for _, fpcm, frms in strip_leading_chime_frames(queued):
+                    pcm_queue.extend(fpcm)
+                    if frms >= VOICE_RMS_THRESHOLD:
+                        voiced_frames += 1
+
+                next_send_at = time.monotonic()
+                quiet_frames = 0
+                total_frames = 0
+                ended_early = False
+                draining_reason = None
+                chime = PTTChime()
+
+                try:
+                    while not stopping.is_set() and total_frames < max_frames_limit:
+                        if app_message(0) == "END":
+                            ended_early = True
+                            break
+                        for live_raw in drain_raw_frames(stream, raw_pending, timeout=0.005):
+                            lmono, lpcm, lrms = s16_stereo_to_f32_mono(live_raw)
+                            total_frames += 1
+                            if draining_reason is not None:
+                                continue
+                            tone, tone_frames = chime.observe(
+                                lmono, lrms, check_press=False,
+                                check_release=total_frames > PTT_RELEASE_GUARD_FRAMES,
+                            )
+                            if tone == "release":
+                                trim_bytes = min(len(pcm_queue), max(0, tone_frames - 1) * FRAME_SAMPLES * 4)
+                                if trim_bytes:
+                                    del pcm_queue[-trim_bytes:]
+                                draining_reason = "released"
+                                print(f"识别到 PTT 松开滴声（有效语音 {voiced_frames * 0.02:.2f} 秒）· 正在结束豆包免按", flush=True)
+                                continue
+                            if lrms >= VOICE_RMS_THRESHOLD:
+                                quiet_frames = 0
+                                voiced_frames += 1
+                                pcm_queue.extend(lpcm)
+                            else:
+                                quiet_frames += 1
+                                limit = silence_frames_limit if voiced_frames > 0 else pre_speech_frames_limit
+                                if quiet_frames >= limit:
+                                    draining_reason = "idle"
+                                    wait_sec = idle_seconds if voiced_frames > 0 else PRE_SPEECH_IDLE_SECONDS
+                                    print(f"检测到连续静音 {wait_sec:.1f} 秒（有效语音 {voiced_frames * 0.02:.2f} 秒）· 正在结束豆包免按", flush=True)
+                                else:
+                                    pcm_queue.extend(lpcm)
+
+                        while len(pcm_queue) >= TELEMIC_PACKET_BYTES:
+                            now = time.monotonic()
+                            if now < next_send_at:
+                                break
+                            packet = bytes(pcm_queue[:TELEMIC_PACKET_BYTES])
+                            del pcm_queue[:TELEMIC_PACKET_BYTES]
+                            udp.send(PCM_HEADER + packet)
+                            rate = CATCHUP_SPEED if len(pcm_queue) > CATCHUP_THRESHOLD_BYTES else 1.0
+                            step = (len(packet) / PCM_BYTES_PER_SECOND) / rate
+                            next_send_at = max(now, next_send_at + step)
+
+                        if draining_reason is not None and len(pcm_queue) < TELEMIC_PACKET_BYTES:
+                            break
+
+                    # Brief quiet tail so Doubao flushes final syllables cleanly.
+                    if not stopping.is_set() and not ended_early:
+                        tail_until = time.monotonic() + 0.30
+                        while not stopping.is_set() and time.monotonic() < tail_until:
+                            drain_raw_frames(stream, raw_pending, timeout=0.02)
+                finally:
+                    if not stopping.is_set():
+                        print("PTT_DIRECT_END", flush=True)
+
+                if not stopping.is_set():
+                    if not wait_for_app_draining(stream, raw_pending, stopping, 18.0):
+                        print("豆包未确认写入 · 监听继续", flush=True)
+                    else:
+                        print("Android 35 实时取音已待命 · 等待下一段群语音", flush=True)
+                monitor.clear_pending_press()
     finally:
         monitor.close()
 
@@ -470,13 +512,14 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
         raise RuntimeError("请先将系统输入法切换为豆包，并在豆包设置中选择 Telemic")
 
     silence_frames_limit = max(1, int(idle_seconds * 50))
+    pre_speech_frames_limit = max(silence_frames_limit, int(PRE_SPEECH_IDLE_SECONDS * 50))
     max_frames_limit = int(MAX_UTTERANCE_SECONDS * 50)
     failures = 0
 
     while not stopping.is_set():
         started_at = time.monotonic()
         try:
-            _stream_session(stopping, idle_seconds, silence_frames_limit, max_frames_limit)
+            _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_frames_limit, max_frames_limit)
             failures = 0
         except BrokenPipeError:
             raise
