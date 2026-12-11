@@ -8,11 +8,30 @@ import time
 import xml.etree.ElementTree as XML
 
 
+import os
+import shutil
+
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / ".ptt-runtime"
 ADB = Path("/Applications/BlueStacks.app/Contents/MacOS/hd-adb")
 LAB_USE_LIVE = RUNTIME / "avd-lab/use-live"
-LAB_ADB = RUNTIME / "avd-lab/sdk/platform-tools/adb"
+
+
+def _resolve_lab_adb():
+    candidates = [RUNTIME / "avd-lab/sdk/platform-tools/adb"]
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(Path(val) / "platform-tools/adb")
+    candidates.append(Path.home() / "Library/Android/sdk/platform-tools/adb")
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("adb")
+    return Path(found) if found else candidates[0]
+
+
+LAB_ADB = _resolve_lab_adb()
 LAB_PORT = "5039"
 LAB_SERIAL = "emulator-5566"
 PACKAGE = "com.ifengyu.intercom"

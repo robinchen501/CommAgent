@@ -76,7 +76,29 @@ cd CommAgent
 
 > Local runtime files (`.ptt-runtime/`), built `CommAgent.app`, and transcripts are git-ignored by default.
 
-### 2. Build & Sign `CommAgent.app`
+### 2. Install Prerequisites & Android 35 Emulator
+
+1. **Install Telemic (Input-Only Virtual Mic)**
+   - Download and install the signed `0.8.0` `.pkg` from [Telemic Releases](https://github.com/Telemic/Telemic/releases).
+   - If `Telemic` does not appear immediately in macOS audio inputs, reboot or run:
+     ```sh
+     sudo killall coreaudiod
+     ```
+2. **Configure Doubao IME**
+   - Install **Doubao IME for macOS** and switch your macOS input source to Doubao.
+   - In **Doubao Settings → Voice Input**, set Microphone to **`Telemic`** and enable hands-free dictation shortcut **`Left Option + Right Shift`**.
+3. **Create the Android 35 ARM64 Emulator (`PTTRealtime`) & Install Xiaomi Intercom**
+   - Install [Android Studio](https://developer.android.com/studio) (default SDK path `~/Library/Android/sdk` is auto-detected by CommAgent alongside `.ptt-runtime/avd-lab/sdk`) and check **Android SDK Command-line Tools** in *SDK Manager → SDK Tools*.
+   - Run the one-line AVD installer (downloads `platform-tools`, `emulator`, Android 35 ARM64 image and creates `PTTRealtime`):
+     ```sh
+     ./tools/setup.sh --install-avd
+     ```
+   - Launch `emulator-5566` (ADB port `5039`) from `CommAgent.app` (**Launch Emulator**), then install your Xiaomi Intercom ARM64 APK, sign in, and create target groups (e.g., `codex`, `Antigravity`):
+     ```sh
+     ANDROID_ADB_SERVER_PORT=5039 ~/Library/Android/sdk/platform-tools/adb -s emulator-5566 install /path/to/xiaomi-intercom.apk
+     ```
+
+### 3. Build & Sign `CommAgent.app`
 
 ```sh
 ./tools/build_ptt_settings.sh
@@ -88,12 +110,11 @@ cd CommAgent
   xattr -cr CommAgent.app
   ```
 
-### 3. Permissions & Launch
+### 4. Permissions & Launch
 
 1. Open **System Settings → Privacy & Security → Accessibility** and enable **`CommAgent`**.
-2. Switch macOS input source to **Doubao IME** and set its microphone to **`Telemic`**.
-3. Open **`CommAgent.app`**, enable **Android 35 Live Audio**, click **Launch Emulator / Open Intercom**, then click **Start** (`启动`).
-4. Once logs show `READY`, hold your walkie-talkie PTT key to speak, and say your end phrase (`完毕`) to send.
+2. Open **`CommAgent.app`**, enable **Android 35 Live Audio**, click **Launch Emulator / Open Intercom**, then click **Start** (`启动`).
+3. Once logs show `READY`, hold your walkie-talkie PTT key to speak, and say your end phrase (`完毕`) to send.
 
 ---
 

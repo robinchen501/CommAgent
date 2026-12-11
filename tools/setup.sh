@@ -12,15 +12,18 @@ SCRCPY_SHA256="8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e"
 
 CHECK_ONLY=0
 WITH_LOCAL_STT=0
+INSTALL_AVD=0
 for arg in "$@"; do
     case "$arg" in
         --check) CHECK_ONLY=1 ;;
         --with-local-stt) WITH_LOCAL_STT=1 ;;
+        --install-avd) INSTALL_AVD=1 ;;
         -h|--help)
             cat <<'EOF'
-Usage: ./tools/setup.sh [--check] [--with-local-stt]
+Usage: ./tools/setup.sh [--check] [--install-avd] [--with-local-stt]
 
   --check           仅检查本地环境状态，不下载或安装依赖
+  --install-avd     使用本机 Android SDK 自动拉取 Android 35 ARM64 镜像并创建 PTTRealtime AVD
   --with-local-stt  额外安装 faster-whisper（仅旧版离线本地转写模式需要）
 EOF
             exit 0
@@ -35,6 +38,36 @@ done
 ok()   { printf '  [OK]   %s\n' "$1"; }
 warn() { printf '  [WARN] %s\n' "$1"; }
 info() { printf '  [INFO] %s\n' "$1"; }
+
+resolve_android_sdk() {
+    for cand in \
+        "$RUNTIME/avd-lab/sdk" \
+        "${ANDROID_HOME:-}" \
+        "${ANDROID_SDK_ROOT:-}" \
+        "$HOME/Library/Android/sdk"
+    do
+        [ -n "$cand" ] || continue
+        if [ -d "$cand/platform-tools" ] || [ -d "$cand/emulator" ] || [ -d "$cand/cmdline-tools" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_avd_ini() {
+    for cand in \
+        "$RUNTIME/avd-lab/avd/PTTRealtime.ini" \
+        "${ANDROID_AVD_HOME:-}/PTTRealtime.ini" \
+        "$HOME/.android/avd/PTTRealtime.ini"
+    do
+        if [ -f "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
 
 printf '=== CommAgent 环境检查与初始化 ===\n'
 
@@ -103,21 +136,44 @@ else
     ok "scrcpy-server v$SCRCPY_VER 已下载并通过 SHA-256 校验"
 fi
 
+# Enable Android 35 live audio mode by default on fresh setup
+if [ "$CHECK_ONLY" -eq 0 ] && [ ! -f "$RUNTIME/avd-lab/use-live" ]; then
+    mkdir -p "$RUNTIME/avd-lab"
+    touch "$RUNTIME/avd-lab/use-live"
+fi
+
 # 4. Telemic driver
 if [ -d "/Library/Audio/Plug-Ins/HAL/Telemic.driver" ] \
     || system_profiler SPAudioDataType 2>/dev/null | grep -qi "Telemic"; then
     ok "Telemic 虚拟麦克风驱动已安装"
 else
-    warn "未检测到 Telemic 虚拟麦克风（请安装 Telemic 0.8.0: https://github.com/Telemic/Telemic）"
+    warn "未检测到 Telemic 虚拟麦克风（请下载安装 Telemic 0.8.0: https://github.com/Telemic/Telemic/releases ）"
 fi
 
-# 5. Android 35 Emulator Lab
-LAB_EMU="$RUNTIME/avd-lab/sdk/emulator/emulator"
-LAB_AVD="$RUNTIME/avd-lab/avd/PTTRealtime.ini"
-if [ -x "$LAB_EMU" ] && [ -f "$LAB_AVD" ]; then
-    ok "Android 35 实时模拟器 (AVD: PTTRealtime)"
+# 5. Android 35 SDK & PTTRealtime AVD
+SDK_DIR=$(resolve_android_sdk || true)
+AVD_INI=$(resolve_avd_ini || true)
+if [ -n "$SDK_DIR" ] && [ -x "$SDK_DIR/emulator/emulator" ] && [ -n "$AVD_INI" ]; then
+    ok "Android 35 实时模拟器已就绪 (SDK: $SDK_DIR, AVD: PTTRealtime)"
+elif [ "$INSTALL_AVD" -eq 1 ]; then
+    if [ -z "$SDK_DIR" ]; then
+        warn "未找到 Android SDK。请先安装 Android Studio（会自动安装到 ~/Library/Android/sdk）并安装 Android SDK Command-line Tools，再重跑 ./tools/setup.sh --install-avd"
+        exit 1
+    fi
+    SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+    AVDMGR="$SDK_DIR/cmdline-tools/latest/bin/avdmanager"
+    if [ ! -x "$SDKMGR" ] || [ ! -x "$AVDMGR" ]; then
+        warn "在 $SDK_DIR 中未找到 cmdline-tools/latest（请在 Android Studio → SDK Manager → SDK Tools 勾选 Android SDK Command-line Tools）"
+        exit 1
+    fi
+    info "正在安装 platform-tools、emulator 与 Android 35 ARM64 系统镜像..."
+    yes | "$SDKMGR" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+    "$SDKMGR" --sdk_root="$SDK_DIR" "platform-tools" "emulator" "system-images;android-35;google_apis;arm64-v8a"
+    info "正在创建 AVD: PTTRealtime ..."
+    printf 'no\n' | "$AVDMGR" create avd -n PTTRealtime -k "system-images;android-35;google_apis;arm64-v8a" --force
+    ok "Android 35 AVD (PTTRealtime) 创建完成"
 else
-    warn "未检测到 .ptt-runtime/avd-lab 下的 Android 35 AVD (PTTRealtime)，请参考 README 配置 Android 35 ARM64 模拟器并安装小米对讲机"
+    warn "未检测到 Android 35 模拟器或 PTTRealtime AVD（安装 Android Studio 后运行 ./tools/setup.sh --install-avd 可一键创建）"
 fi
 
 # 6. Built App

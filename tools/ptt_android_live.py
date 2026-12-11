@@ -18,11 +18,30 @@ from ptt_group_channel import read_lab_channel, switch_lab_group
 from ptt_telemic import CACHE, PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, decode_clip, dictate, wait_for_app
 from ptt_to_codex import PTTChime, PTT_RELEASE_GUARD_FRAMES
 
+import os
+import shutil
+
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / ".ptt-runtime"
 TARGETS_FILE = RUNTIME / "targets.json"
 LAB = RUNTIME / "avd-lab"
-LAB_ADB = LAB / "sdk/platform-tools/adb"
+
+
+def _resolve_adb():
+    candidates = [LAB / "sdk/platform-tools/adb"]
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(Path(val) / "platform-tools/adb")
+    candidates.append(Path.home() / "Library/Android/sdk/platform-tools/adb")
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("adb")
+    return Path(found) if found else candidates[0]
+
+
+LAB_ADB = _resolve_adb()
 SCRCPY_SERVER = RUNTIME / "scrcpy/scrcpy-server-v3.3.4"
 LAB_PORT = "5039"
 LAB_SERIAL = "emulator-5566"

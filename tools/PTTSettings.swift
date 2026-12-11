@@ -1903,8 +1903,36 @@ struct SettingsView: View {
         Task { await refreshChannel() }
     }
 
+    private nonisolated static func resolveAndroidSDK() -> (sdk: URL, avdHome: URL, userHome: URL?)? {
+        let fm = FileManager.default
+        let lab = projectRoot.appendingPathComponent(".ptt-runtime/avd-lab")
+        let labSDK = lab.appendingPathComponent("sdk")
+        if fm.isExecutableFile(atPath: labSDK.appendingPathComponent("platform-tools/adb").path)
+            || fm.isExecutableFile(atPath: labSDK.appendingPathComponent("emulator/emulator").path) {
+            return (labSDK, lab.appendingPathComponent("avd"), lab)
+        }
+        let env = ProcessInfo.processInfo.environment
+        var sdkCandidates: [URL] = []
+        for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            if let path = env[key], !path.isEmpty {
+                sdkCandidates.append(URL(fileURLWithPath: path))
+            }
+        }
+        sdkCandidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Android/sdk"))
+        let defaultAVD = env["ANDROID_AVD_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".android/avd")
+        for sdk in sdkCandidates {
+            if fm.isExecutableFile(atPath: sdk.appendingPathComponent("platform-tools/adb").path)
+                || fm.isExecutableFile(atPath: sdk.appendingPathComponent("emulator/emulator").path) {
+                return (sdk, defaultAVD, nil)
+            }
+        }
+        return nil
+    }
+
     private nonisolated static func runLabADB(_ args: [String]) -> String? {
-        let adb = projectRoot.appendingPathComponent(".ptt-runtime/avd-lab/sdk/platform-tools/adb")
+        guard let resolved = resolveAndroidSDK() else { return nil }
+        let adb = resolved.sdk.appendingPathComponent("platform-tools/adb")
         guard FileManager.default.isExecutableFile(atPath: adb.path) else { return nil }
         let task = Process()
         task.executableURL = adb
@@ -1974,10 +2002,13 @@ struct SettingsView: View {
 
     private func launchAndroidEmulator() {
         guard !launchingEmulator else { return }
-        let lab = Self.projectRoot.appendingPathComponent(".ptt-runtime/avd-lab")
-        let emulator = lab.appendingPathComponent("sdk/emulator/emulator")
+        guard let resolved = Self.resolveAndroidSDK() else {
+            groupChannel = GroupChannel(detail: "未找到 Android SDK（请运行 ./tools/setup.sh --install-avd 或安装 Android Studio）")
+            return
+        }
+        let emulator = resolved.sdk.appendingPathComponent("emulator/emulator")
         guard FileManager.default.isExecutableFile(atPath: emulator.path) else {
-            groupChannel = GroupChannel(detail: "未找到 Android 35 模拟器二进制（.ptt-runtime/avd-lab）")
+            groupChannel = GroupChannel(detail: "未找到 Android 模拟器二进制（\(emulator.path)）")
             return
         }
         launchingEmulator = true
@@ -1988,11 +2019,12 @@ struct SettingsView: View {
             "-no-boot-anim", "-gpu", "swiftshader_indirect"
         ]
         var env = ProcessInfo.processInfo.environment
-        let sdk = lab.appendingPathComponent("sdk").path
-        env["ANDROID_HOME"] = sdk
-        env["ANDROID_SDK_ROOT"] = sdk
-        env["ANDROID_AVD_HOME"] = lab.appendingPathComponent("avd").path
-        env["ANDROID_USER_HOME"] = lab.path
+        env["ANDROID_HOME"] = resolved.sdk.path
+        env["ANDROID_SDK_ROOT"] = resolved.sdk.path
+        env["ANDROID_AVD_HOME"] = resolved.avdHome.path
+        if let userHome = resolved.userHome {
+            env["ANDROID_USER_HOME"] = userHome.path
+        }
         env["ANDROID_ADB_SERVER_PORT"] = "5039"
         env["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:5039"
         task.environment = env

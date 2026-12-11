@@ -76,7 +76,29 @@ cd CommAgent
 
 > 运行目录 `.ptt-runtime/`、生成的 `CommAgent.app` 及转写日志默认均在 `.gitignore` 中忽略，不会污染 Git 仓库。
 
-### 2. 编译并签名 `CommAgent.app`
+### 2. 准备前置软件与 Android 35 模拟器
+
+1. **安装 Telemic（纯输入虚拟麦克风）**
+   - 前往 [Telemic Releases](https://github.com/Telemic/Telemic/releases) 下载并安装 `0.8.0` 官方签名驱动（`.pkg`）。
+   - 安装完成后如在输入设备列表中未立即出现 `Telemic`，重启电脑或执行一次：
+     ```sh
+     sudo killall coreaudiod
+     ```
+2. **配置豆包输入法**
+   - 安装 **豆包输入法 macOS 版** 并切换系统当前输入法为豆包。
+   - 在 **豆包输入法设置 → 语音输入** 中：将麦克风显式设为 **`Telemic`**，开启免按听写快捷键 **`左 Option + 右 Shift`**。
+3. **创建 Android 35 ARM64 模拟器（`PTTRealtime`）并安装小米对讲机**
+   - 安装 [Android Studio](https://developer.android.com/studio)（默认 SDK 位于 `~/Library/Android/sdk`，CommAgent 会自动识别，也兼容项目内 `.ptt-runtime/avd-lab/sdk`），并在 Android Studio → *SDK Manager → SDK Tools* 勾选 **Android SDK Command-line Tools**。
+   - 运行一键创建命令（自动下载 `platform-tools`、`emulator`、Android 35 ARM64 镜像并创建名为 `PTTRealtime` 的 AVD）：
+     ```sh
+     ./tools/setup.sh --install-avd
+     ```
+   - 点击 `CommAgent.app` 里的 **「启动模拟器」** 启动 `emulator-5566`（ADB 端口 `5039`），然后把你自行获取的小米对讲机 ARM64 APK 安装进模拟器并登录账号、建好对应群聊（如 `codex`、`Antigravity`）：
+     ```sh
+     ANDROID_ADB_SERVER_PORT=5039 ~/Library/Android/sdk/platform-tools/adb -s emulator-5566 install /path/to/xiaomi-intercom.apk
+     ```
+
+### 3. 编译并签名 `CommAgent.app`
 
 ```sh
 ./tools/build_ptt_settings.sh
@@ -88,18 +110,13 @@ cd CommAgent
   xattr -cr CommAgent.app
   ```
 
-### 3. 授予 macOS 权限并配置豆包
+### 4. 授予 macOS 权限并启动使用
 
 1. 打开 **系统设置 → 隐私与安全性 → 辅助功能**，添加并启用 **`CommAgent`**。
-2. 将系统当前输入法切到 **豆包输入法**，并在豆包语音设置中把麦克风设为 **`Telemic`**。
-3. 在 Android 35 模拟器（`PTTRealtime`，端口 `5566`）内安装并登录 **小米对讲机**，建好对应群（例如 `codex`、`Antigravity`）。
-
-### 4. 启动使用
-
-1. 双击打开项目根目录的 **`CommAgent.app`**。
-2. 在 **「连接与音频」** 确认勾选 **「使用 Android 35 实时取音（无外放）」**。
-3. 点击 **「启动模拟器」**（或 **「打开对讲机」**），App 会自动进入「对讲」页并打开目标群。
-4. 点击底部 **「启动」**，待日志出现 `READY` 后，按住对讲机说话即可看到文字实时上屏，说完后单独说 **「完毕」** 自动发送。
+2. 双击打开项目根目录的 **`CommAgent.app`**。
+3. 在 **「连接与音频」** 确认勾选 **「使用 Android 35 实时取音（无外放）」**。
+4. 点击 **「启动模拟器」**（或 **「打开对讲机」**），App 会自动进入「对讲」页并打开目标群。
+5. 点击底部 **「启动」**，待日志出现 `READY` 后，按住对讲机说话即可看到文字实时上屏，说完后单独说 **「完毕」** 自动发送。
 
 ---
 
