@@ -126,6 +126,8 @@ class GroupFollowMonitor:
             if now - self._last_switch_at < GROUP_SWITCH_DEBOUNCE_SECONDS:
                 return None
             self._pending_switch = None
+            if self._pending_press and self._pending_press[1] == sid:
+                self._pending_press = None
             self._last_switch_at = now
             return group_name, sid
 
