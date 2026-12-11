@@ -23,7 +23,7 @@ from ptt_command_buffer import CommandBuffer, VoiceShortcuts, clean_phrase, trim
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / ".ptt-runtime"
-TARGET = "01a254f4-1302-71c3-bac6-90c8a3dd9339"
+TARGET = os.environ.get("PTT_CODEX_THREAD", "")
 CODEX = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
 FRAME_SAMPLES = 960
 FRAME_BYTES = FRAME_SAMPLES * 8

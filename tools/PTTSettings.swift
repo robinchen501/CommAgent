@@ -1853,7 +1853,7 @@ struct SettingsView: View {
     @State private var dictation = ""
     @State private var showFormalSetup = false
     @State private var lastRunWasFormal = false
-    @AppStorage("pttTargetChat") private var targetChat = "01a2597b-fc23-7cf1-8f79-669afbde7675"
+    @AppStorage("pttTargetChat") private var targetChat = ""
     @FocusState private var dictationFocused: Bool
     @ObservedObject var session: TestSession
     @AppStorage("endPhrase") private var phrase = "完毕"

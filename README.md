@@ -1,0 +1,144 @@
+# CommAgent
+
+> **用实体对讲机 / 网络对讲语音，实时免按调度多个 macOS AI Coding Agent（Codex、Antigravity 及任意自定义桌面 Agent）。**
+
+CommAgent 是一套运行在 macOS（Apple Silicon）上的语音中继与多 Agent 调度台。按下对讲机说话即可在目标 AI 客户端的原生输入框里**逐字实时上屏**，说一声「完毕」自动清除结束词并回车发送；对讲机切换不同群聊时，自动切群并路由到对应的桌面 Agent，且全程**无外放、不干扰 Mac / 远程桌面音频**。
+
+---
+
+## 核心特性
+
+- **实时逐字上屏**：基于 Android 35 模拟器无外放直取（`scrcpy` 原始 PCM）→ 纯输入虚拟麦克风 **Telemic** → **豆包输入法免按听写**，松开对讲键前文字即实时上屏。
+- **零音频串台**：模拟器使用 `-no-audio` 禁止宿主外放，Mac 的扬声器、耳机、系统提示音与远程桌面（如 UU 远程）完全不受影响。
+- **一目标一群 · 自动跟群切换**：
+  - 按群名关键词自动路由到对应桌面 Agent（如 `codex` 群 → Codex，`Antigravity` 群 → Antigravity）。
+  - 后台监听小米对讲机全群事件：在非当前群说话时自动切群、补播首句并把后续实时语音路由到新目标，各客户端草稿互不覆盖。
+- **零代码扩展任意 Agent**：在 App 内点击 **「管理目标…」**，从正在运行的应用一键填入 Bundle ID 并绑定群名关键词，即可接入 Workbuddy、千问办公、豆包桌面端或 Chrome「安装为应用」的网页版 Agent。
+- **120 秒长语音 & 语音快捷指令**：支持单次最长 120 秒连续口述（停顿容忍 4 秒 + 松手事件立即收尾），内置常用编辑口令与可选盲操作提示音（`Tink` / `Pop` / `Basso`）。
+- **模拟器全生命周期集成**：App 内一键「启动模拟器」「打开对讲机（自动切到对讲页并进入目标群）」「关闭模拟器」。
+
+---
+
+## 工作原理
+
+```text
+实体对讲机 / 手机对讲
+        │  网络对讲群语音
+        ▼
+Android 35 模拟器 (-no-audio, 端口 5566, ADB 5039)
+  ├─ 小米对讲机（实时播放 AUDIO_USAGE_MEDIA + logcat 全群事件）
+  └─ scrcpy 3.3.4 原始 PCM 直取（48 kHz）
+        │
+        ▼
+tools/ptt_android_live.py（增益限幅 + 1.2× 温和追平 + 松手事件/滴声检测）
+        │  UDP 127.0.0.1:47811
+        ▼
+Telemic（纯输入虚拟麦克风）──▶ 豆包输入法免按（左 Option + 右 Shift）
+        │
+        ▼
+CommAgent.app（SwiftUI + Accessibility）
+  ├─ 按当前群名自动前置并定位目标 Agent 输入框
+  ├─ 逐字上屏 + 识别结束词 / 语音编辑口令
+  └─ 自动退格清除结束词并回车发送
+```
+
+---
+
+## 环境要求
+
+- **系统**：macOS 13+（Apple Silicon M 系列推荐）
+- **开发工具**：Xcode Command Line Tools（`xcode-select --install`）、Python 3.10+
+- **必备软件**：
+  1. **[Telemic](https://github.com/Telemic/Telemic)**（推荐 `0.8.0` 官方签名驱动，作为豆包专用纯输入麦克风）
+  2. **豆包输入法 macOS 版**（在豆包设置 → 语音输入中：麦克风选 **`Telemic`**，开启免按快捷键 **`左 Option + 右 Shift`**）
+  3. **Android 35 ARM64 模拟器**（Android Emulator + Google APIs Android 35 ARM64 镜像，AVD 名称 `PTTRealtime`，在模拟器内自行安装并登录小米对讲机）
+  4. **目标 AI 客户端**：Codex（ChatGPT.app）、Antigravity 或任意自定义桌面应用
+
+---
+
+## 快速开始
+
+### 1. 克隆仓库并初始化运行环境
+
+```sh
+git clone https://github.com/<your-username>/CommAgent.git
+cd CommAgent
+
+# 创建本地 Python 虚拟环境、安装依赖、下载 scrcpy-server v3.3.4 并检查环境
+./tools/setup.sh
+```
+
+> 运行目录 `.ptt-runtime/`、生成的 `CommAgent.app` 及转写日志默认均在 `.gitignore` 中忽略，不会污染 Git 仓库。
+
+### 2. 编译并签名 `CommAgent.app`
+
+```sh
+./tools/build_ptt_settings.sh
+```
+
+- 首次在本地无证书时会使用临时签名（ad-hoc）；建议在钥匙串创建一枚自签名代码签名证书，并将其 40 位 SHA-1 指纹写入 `.ptt-runtime/signing-identity`，这样以后每次更新重建都不会掉 macOS 辅助功能权限。
+- 若你是从 **GitHub Releases** 直接下载的预编译 `CommAgent.app`，首次打开前如遇 Gatekeeper 提示，可在终端执行一次：
+  ```sh
+  xattr -cr CommAgent.app
+  ```
+
+### 3. 授予 macOS 权限并配置豆包
+
+1. 打开 **系统设置 → 隐私与安全性 → 辅助功能**，添加并启用 **`CommAgent`**。
+2. 将系统当前输入法切到 **豆包输入法**，并在豆包语音设置中把麦克风设为 **`Telemic`**。
+3. 在 Android 35 模拟器（`PTTRealtime`，端口 `5566`）内安装并登录 **小米对讲机**，建好对应群（例如 `codex`、`Antigravity`）。
+
+### 4. 启动使用
+
+1. 双击打开项目根目录的 **`CommAgent.app`**。
+2. 在 **「连接与音频」** 确认勾选 **「使用 Android 35 实时取音（无外放）」**。
+3. 点击 **「启动模拟器」**（或 **「打开对讲机」**），App 会自动进入「对讲」页并打开目标群。
+4. 点击底部 **「启动」**，待日志出现 `READY` 后，按住对讲机说话即可看到文字实时上屏，说完后单独说 **「完毕」** 自动发送。
+
+---
+
+## 语音快捷指令
+
+在监听过程中单独说出以下口令即可直接编辑当前草稿：
+
+| 语音口令 | 效果 |
+| --- | --- |
+| `完毕`（可在「转写参数」自定义） | 清除结束词并按回车发送 |
+| `删除两个字` / `删掉三个字` / `删除N个字` | 向前删除指定字数 |
+| `撤销上一句` / `删掉上一句` | 删除上一轮写入的内容 |
+| `清空草稿` / `全部删除` | 清空当前已写入草稿 |
+
+---
+
+## 添加自定义 Agent（无需改代码）
+
+1. 在小米对讲机里为新 Agent 新建一个群（例如群名含 `workbuddy` 或 `千问`）。
+2. 先打开你要控制的桌面应用（网页版 Agent 可用 Chrome「安装为应用」生成独立桌面 App）。
+3. 在 **CommAgent** 的 **「连接与音频」** 点击 **「管理目标…」** → 点 **「从正在运行的应用快速填入…」** 选择该应用 → 填入群名关键词 → **「添加并保存」**。
+4. 配置自动保存在 `.ptt-runtime/targets.json`，下次在该群说话即自动切换并上屏。
+
+---
+
+## 常见问题
+
+- **Mac 系统声音（默认输入/输出）需要改成 BlackHole 吗？**  
+  不需要。在 Android 35 实时取音模式下，唯一必需的音频设置是**豆包麦克风 = Telemic**；Mac 默认输入/输出可以自由选耳机、音箱或远程桌面设备，完全隔离互不干扰。
+- **更新重建 App 后按快捷键没反应 / 读不到输入框？**  
+  请确保退出旧的 `CommAgent.app` 再打开新版；若未使用固定签名指纹（`.ptt-runtime/signing-identity`），请在「系统设置 → 辅助功能」中删掉旧条目后重新勾选新版 `CommAgent.app`。
+- **为什么要使用 Android 35 模拟器而不是 BlueStacks？**  
+  Android 35 镜像完整加载了 `r_submix` 音频模块，配合 `scrcpy 3.3.4` 可在 `-no-audio` 无外放状态下实时直取 PCM；BlueStacks 仅能在松手后读取语音缓存（仍保留作为备用兼容路径）。
+
+---
+
+## 更多文档
+
+- [详细使用说明](USAGE-MAC.md)
+- [项目维护与技术交接](HANDOFF-PTT-CODEX-MAC.md)
+- [工程经验复盘](LESSONS-LEARNED.md)
+- [下一阶段规划](PLAN-NEXT-PHASES.md)
+
+---
+
+## License
+
+[MIT](LICENSE)
