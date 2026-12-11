@@ -480,14 +480,14 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                             break
 
                     # Brief quiet tail so Doubao flushes final syllables cleanly.
-                    if not stopping.is_set() and not ended_early and voiced_frames >= 5:
+                    if not stopping.is_set() and not ended_early and voiced_frames >= 12:
                         tail_sec = 0.15 if draining_reason == "released" else 0.25
                         tail_until = time.monotonic() + tail_sec
                         while not stopping.is_set() and time.monotonic() < tail_until:
                             drain_raw_frames(stream, raw_pending, timeout=0.02)
                 finally:
                     if not stopping.is_set():
-                        print("PTT_DIRECT_END_EMPTY" if voiced_frames < 5 else "PTT_DIRECT_END", flush=True)
+                        print("PTT_DIRECT_END_EMPTY" if voiced_frames < 12 else "PTT_DIRECT_END", flush=True)
 
                 if not stopping.is_set():
                     if not wait_for_app_draining(stream, raw_pending, stopping, 18.0):
