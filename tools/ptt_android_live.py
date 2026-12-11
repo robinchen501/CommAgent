@@ -2,6 +2,7 @@
 
 from collections import deque
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import re
 import secrets
@@ -19,6 +20,7 @@ from ptt_to_codex import PTTChime, PTT_RELEASE_GUARD_FRAMES
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / ".ptt-runtime"
+TARGETS_FILE = RUNTIME / "targets.json"
 LAB = RUNTIME / "avd-lab"
 LAB_ADB = LAB / "sdk/platform-tools/adb"
 SCRCPY_SERVER = RUNTIME / "scrcpy/scrcpy-server-v3.3.4"
@@ -66,14 +68,33 @@ class GroupFollowMonitor:
         self._completed_sids = set()
         self._last_switch_at = 0.0
         self._last_press_sid = None
+        self._targets_mtime = None
+        self._keywords = ("codex", "antigravity")
         self._proc = None
         self._stop = threading.Event()
         self._thread = None
 
-    @staticmethod
-    def _is_known_target(group_name):
+    def _reload_keywords(self):
+        try:
+            stat = TARGETS_FILE.stat()
+            if stat.st_mtime == self._targets_mtime:
+                return self._keywords
+            data = json.loads(TARGETS_FILE.read_text(encoding="utf-8"))
+            keywords = tuple(
+                str(item.get("channelKeyword", "")).strip().lower()
+                for item in data
+                if isinstance(item, dict) and str(item.get("channelKeyword", "")).strip()
+            )
+            self._targets_mtime = stat.st_mtime
+            if keywords:
+                self._keywords = keywords
+        except (OSError, ValueError):
+            pass
+        return self._keywords
+
+    def _is_known_target(self, group_name):
         lower = group_name.strip().lower()
-        return "codex" in lower or "antigravity" in lower
+        return any(keyword in lower for keyword in self._reload_keywords())
 
     def start(self):
         self._proc = subprocess.Popen(

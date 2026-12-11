@@ -126,7 +126,7 @@ env ANDROID_HOME="$lab/sdk" ANDROID_SDK_ROOT="$lab/sdk" \
 | 备用模拟器（旧路径） | BlueStacks Air（`emulator-5554`），支持静音读取 AMR-NB 缓存送 Telemic，或旧双 BlackHole 测试路径 |
 | macOS | 默认媒体及系统提示音保留在原扬声器或耳机（如 `HUAWEI AM08`），不与群语音混音；UU 仅听普通 Mac 声音 |
 | 豆包 | 麦克风显式选 **Telemic**。免按用左 Option + 右 Shift，Fn 为传统补听长按听写 |
-| PTT App | 选「豆包输入法（自动）」，「连接状态」开启「使用 Android 35 实时取音（无外放）」，「目标客户端」默认「自动（按当前群名）」（可选 Codex / Antigravity），可按需开关「播放发送与异常提示音」及一键「启动模拟器」，点击「启动」 |
+| PTT App | 选「豆包输入法（自动）」，「连接状态」开启「使用 Android 35 实时取音（无外放）」，支持一键「启动模拟器」（开机自动拉起小米对讲机）、「打开对讲机」与「关闭模拟器」；「目标客户端」默认「自动（按当前群名）」，支持点「管理目标…」零代码增删任意桌面 Agent（配置存 `.ptt-runtime/targets.json`，Swift 与 Python 热加载共读）；可按需开关「播放发送与异常提示音」，点击「启动」 |
 | 目标客户端 | Codex（`com.openai.codex`，`/Applications/ChatGPT.app`，26.1204.51411 / build 36969，当前 AX 焦点待复查）与 Antigravity（`com.google.antigravity`，2.39.0，已验证全链路通过） |
 
 接手时先确认模拟器实际处于目标群（当前为 `codex` 或 `Antigravity`）。曾遇到 BlueStacks 进程在运行，但前台是应用中心，PTT 收到零音频。可单独核对群语音能否自动播放。本机 ADB 常以 `127.0.0.1:5555` 连接，[ptt_group_channel.py](tools/ptt_group_channel.py) 现已同时兼容 `emulator-\d+`、`127.0.0.1:\d+` 与 `localhost:\d+`，并在无设备时自动执行一次 `hd-adb connect 127.0.0.1:5555`。群名显示失败与音频取不到是不同问题。模拟器内部使用媒体音量的其他音源仍可进入 2ch，群名本身不能给 PCM 标记来源。

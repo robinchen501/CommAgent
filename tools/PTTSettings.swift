@@ -4,67 +4,98 @@ import Carbon
 import CoreAudio
 import SwiftUI
 
-enum TypingApp: String, CaseIterable, Identifiable {
-    case codex
-    case antigravity
+struct TypingApp: Codable, Identifiable, Equatable, Hashable {
+    var id: String
+    var name: String
+    var bundleIdentifier: String
+    var channelKeyword: String
+    var builtIn: Bool = false
 
-    var id: String { rawValue }
+    var label: String { name }
+    var isCodex: Bool { bundleIdentifier == Self.codex.bundleIdentifier }
+    var usesElectronCompat: Bool { !isCodex }
+    var enablesManualAccessibility: Bool { true }
 
-    var label: String {
-        switch self {
-        case .codex: return "Codex"
-        case .antigravity: return "Antigravity"
+    static let codex = TypingApp(
+        id: "codex",
+        name: "Codex",
+        bundleIdentifier: "com.openai.codex",
+        channelKeyword: "codex",
+        builtIn: true
+    )
+
+    static let antigravity = TypingApp(
+        id: "antigravity",
+        name: "Antigravity",
+        bundleIdentifier: "com.google.antigravity",
+        channelKeyword: "antigravity",
+        builtIn: true
+    )
+
+    static let defaults: [TypingApp] = [.codex, .antigravity]
+
+    private static var storeURL: URL {
+        Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".ptt-runtime/targets.json")
+    }
+
+    static func loadAll() -> [TypingApp] {
+        guard let data = try? Data(contentsOf: storeURL),
+              let decoded = try? JSONDecoder().decode([TypingApp].self, from: data),
+              !decoded.isEmpty else {
+            saveAll(defaults)
+            return defaults
+        }
+        var result = decoded
+        for item in defaults where !result.contains(where: { $0.id == item.id }) {
+            result.insert(item, at: 0)
+        }
+        return result
+    }
+
+    static func saveAll(_ items: [TypingApp]) {
+        let url = storeURL
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(items) {
+            try? data.write(to: url, options: .atomic)
         }
     }
 
-    var bundleIdentifier: String {
-        switch self {
-        case .codex: return "com.openai.codex"
-        case .antigravity: return "com.google.antigravity"
-        }
+    static func matching(id: String) -> TypingApp? {
+        loadAll().first { $0.id == id }
     }
 
-    var enablesManualAccessibility: Bool {
-        true
-    }
-
-    static func matching(bundleIdentifier: String?) -> Self? {
+    static func matching(bundleIdentifier: String?) -> TypingApp? {
         guard let bundleIdentifier else { return nil }
-        return allCases.first { $0.bundleIdentifier == bundleIdentifier }
+        return loadAll().first { $0.bundleIdentifier == bundleIdentifier }
     }
 
-    static func matching(channelName: String?) -> Self? {
+    static func matching(channelName: String?) -> TypingApp? {
         guard let raw = channelName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
         let lower = raw.lowercased()
-        if lower.contains("antigravity") { return .antigravity }
-        if lower.contains("codex") { return .codex }
-        return nil
-    }
-}
-
-enum TargetSelection: String, CaseIterable, Identifiable {
-    case auto
-    case codex
-    case antigravity
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .auto: return "自动（按当前群名）"
-        case .codex: return "Codex"
-        case .antigravity: return "Antigravity"
+        return loadAll().first { item in
+            let kw = item.channelKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !kw.isEmpty && lower.contains(kw)
         }
     }
 
-    func resolvedApp(channelName: String?) -> TypingApp? {
-        switch self {
-        case .auto: return TypingApp.matching(channelName: channelName)
-        case .codex: return .codex
-        case .antigravity: return .antigravity
+    static func resolve(selectionID: String, channelName: String?) -> TypingApp? {
+        if selectionID == "auto" {
+            return matching(channelName: channelName)
         }
+        return matching(id: selectionID)
+    }
+
+    static func selectionLabel(for selectionID: String, in list: [TypingApp]? = nil) -> String {
+        if selectionID == "auto" { return "自动（按当前群名）" }
+        let items = list ?? loadAll()
+        return items.first(where: { $0.id == selectionID })?.label ?? selectionID
     }
 }
 
@@ -244,7 +275,7 @@ struct TypingTarget {
         guard frame.width >= 520, frame.height >= 380,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
         let system = AXUIElementCreateSystemWide()
-        let xRatio: CGFloat = targetApp == .antigravity ? 0.50 : 0.62
+        let xRatio: CGFloat = targetApp.isCodex ? 0.62 : 0.50
         let point = CGPoint(x: frame.minX + frame.width * xRatio, y: frame.maxY - 72)
         guard let hit = hitTest(system, at: point),
               ancestor(of: hit, matching: { CFEqual($0, window) }, limit: 30) != nil,
@@ -271,8 +302,8 @@ struct TypingTarget {
                                         window: AXUIElement, frame: CGRect,
                                         deadline: TimeInterval?) -> AXUIElement? {
         var candidates: [AXUIElement] = []
-        let ys: [CGFloat] = targetApp == .antigravity ? [0.88, 0.92, 0.84, 0.95, 0.78] : [0.88, 0.92, 0.84, 0.95]
-        let xs: [CGFloat] = targetApp == .antigravity ? [0.50, 0.78, 0.88, 0.35, 0.65] : [0.52, 0.66, 0.78]
+        let ys: [CGFloat] = targetApp.isCodex ? [0.88, 0.92, 0.84, 0.95] : [0.88, 0.92, 0.84, 0.95, 0.78]
+        let xs: [CGFloat] = targetApp.isCodex ? [0.52, 0.66, 0.78] : [0.50, 0.78, 0.88, 0.35, 0.65]
         for y in ys {
             for x in xs {
                 if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
@@ -294,9 +325,9 @@ struct TypingTarget {
         guard isEditable(field) else { return false }
         let labels = hints(for: field)
         if composerHint(labels, for: targetApp) { return true }
-        let excluded: [String] = targetApp == .antigravity
-            ? ["search", "搜索", "查找", "terminal", "终端", "filter", "过滤", "console", "editor", "代码编辑器"]
-            : ["search", "搜索", "查找"]
+        let excluded: [String] = targetApp.isCodex
+            ? ["search", "搜索", "查找"]
+            : ["search", "搜索", "查找", "terminal", "终端", "filter", "过滤", "console", "editor", "代码编辑器"]
         guard !labels.contains(where: { label in
             let lower = label.lowercased()
             return excluded.contains(where: { lower.contains($0) })
@@ -305,18 +336,16 @@ struct TypingTarget {
     }
 
     private static func inChatInputRegion(_ field: CGRect, for targetApp: TypingApp, window: CGRect) -> Bool {
-        switch targetApp {
-        case .codex:
+        if targetApp.isCodex {
             return field.width >= min(180, window.width * 0.28)
                 && field.midY >= window.minY + window.height * 0.72
                 && field.midX >= window.minX + window.width * 0.38
                 && window.contains(CGPoint(x: field.midX, y: field.midY))
-        case .antigravity:
-            return field.width >= min(160, window.width * 0.18)
-                && field.height <= window.height * 0.35
-                && field.midY >= window.minY + window.height * 0.65
-                && window.contains(CGPoint(x: field.midX, y: field.midY))
         }
+        return field.width >= min(160, window.width * 0.18)
+            && field.height <= window.height * 0.35
+            && field.midY >= window.minY + window.height * 0.65
+            && window.contains(CGPoint(x: field.midX, y: field.midY))
     }
 
     private static func hints(for field: AXUIElement) -> [String] {
@@ -379,19 +408,19 @@ struct TypingTarget {
             if ["prompt-textarea", "chat-composer", "message-input"].contains(text) {
                 return true
             }
-            switch targetApp {
-            case .codex:
+            if targetApp.isCodex {
                 return text.contains("和 codex 一起工作")
                     || text.contains("work with codex")
                     || text.contains("ask codex")
-            case .antigravity:
-                return text.contains("ask anything")
-                    || text.contains("ask antigravity")
-                    || text.contains("chat input")
-                    || text.contains("follow-up")
-                    || text.contains("发送消息")
-                    || text.contains("提问")
             }
+            return text.contains("ask anything")
+                || text.contains("ask antigravity")
+                || text.contains("chat input")
+                || text.contains("follow-up")
+                || text.contains("发送消息")
+                || text.contains("提问")
+                || text.contains("输入消息")
+                || text.contains("发消息")
         }
     }
 
@@ -479,7 +508,7 @@ struct TypingTarget {
     var placeholder: String? { Self.value(field, kAXPlaceholderValueAttribute) as? String }
 
     var liveText: String? {
-        if targetApp == .antigravity,
+        if targetApp?.usesElectronCompat == true,
            let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int,
            count >= 0 {
             var range = CFRange(location: 0, length: count)
@@ -782,7 +811,7 @@ final class TestSession: ObservableObject {
         if inputMode == mode && !running { inputMode = nil }
     }
 
-    func selectTypingTarget(for selection: TargetSelection, root: URL,
+    func selectTypingTarget(forSelectionID selectionID: String, root: URL,
                             onChannelResolved: @MainActor @escaping (GroupChannel) -> Void,
                             onReady: @MainActor @escaping (TypingTarget) -> Void) {
         guard reserve(.direct) else { return }
@@ -794,20 +823,21 @@ final class TestSession: ObservableObject {
         }
         selectingTypingTarget = true
         offerManualTypingTarget = false
-        status = selection == .auto ? "正在读取当前群名并定位目标输入框" : "正在定位当前 \(selection.label) 聊天的输入框"
+        let label = TypingApp.selectionLabel(for: selectionID)
+        status = selectionID == "auto" ? "正在读取当前群名并定位目标输入框" : "正在定位当前 \(label) 聊天的输入框"
         Task { @MainActor in
-            var resolvedApp = selection.resolvedApp(channelName: nil)
-            if selection == .auto {
+            var resolvedApp = TypingApp.resolve(selectionID: selectionID, channelName: nil)
+            if selectionID == "auto" {
                 let channel = await Task.detached(priority: .utility) { GroupChannel.read(from: root) }.value
                 onChannelResolved(channel)
-                resolvedApp = selection.resolvedApp(channelName: channel.name)
+                resolvedApp = TypingApp.resolve(selectionID: selectionID, channelName: channel.name)
                 if let app = resolvedApp, let channelName = channel.name {
                     self.log("已按当前群名「\(channelName)」匹配目标：\(app.label)")
                 } else {
                     selectingTypingTarget = false
                     if let channelName = channel.name {
-                        status = "当前群「\(channelName)」未匹配 Codex 或 Antigravity"
-                        self.log("当前群「\(channelName)」未匹配目标客户端，请在「连接与音频」手动选择目标或切换群聊")
+                        status = "当前群「\(channelName)」未匹配任何目标客户端"
+                        self.log("当前群「\(channelName)」未匹配目标客户端，请在「连接与音频 → 管理目标」添加映射或手动选择目标")
                     } else {
                         status = channel.detail ?? "未读到当前群名 · 请切换目标客户端或刷新通道"
                         self.log(status)
@@ -1171,15 +1201,14 @@ final class TestSession: ObservableObject {
 
     private func switchTypingTarget(forChannel channelName: String) {
         activeChannelName = channelName
-        let selectionRaw = UserDefaults.standard.string(forKey: "pttTargetSelection") ?? TargetSelection.auto.rawValue
-        let selection = TargetSelection(rawValue: selectionRaw) ?? .auto
-        guard selection == .auto else {
-            log("群已切到「\(channelName)」，当前保持固定目标：\(selection.label)")
+        let selectionID = UserDefaults.standard.string(forKey: "pttTargetSelection") ?? "auto"
+        guard selectionID == "auto" else {
+            log("群已切到「\(channelName)」，当前保持固定目标：\(TypingApp.selectionLabel(for: selectionID))")
             replyToCapture(true)
             return
         }
         guard let nextApp = TypingApp.matching(channelName: channelName) else {
-            log("群「\(channelName)」未匹配 Codex 或 Antigravity，保持原上屏目标")
+            log("群「\(channelName)」未匹配任何已配置目标，保持原上屏目标")
             replyToCapture(false)
             return
         }
@@ -1258,7 +1287,7 @@ final class TestSession: ObservableObject {
                 self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
                 return
             }
-            if target.targetApp == .antigravity, let stale = self.staleAntigravityDraft {
+            if target.targetApp?.usesElectronCompat == true, let stale = self.staleAntigravityDraft {
                 if text == stale.staleAX, selection.location <= (stale.actual as NSString).length {
                     text = stale.actual
                 } else {
@@ -1479,7 +1508,7 @@ final class TestSession: ObservableObject {
         let removed = await removeNativeText(removal, from: original, target: target, clear: action.kind == .clear)
         let shortcutVerified: Bool = {
             if editorTextMatches(target.liveText, expected: draftAfterEdit, target: target) { return true }
-            if target.targetApp == .antigravity,
+            if target.targetApp?.usesElectronCompat == true,
                let caret = target.selection, caret.length == 0,
                caret.location == (draftAfterEdit as NSString).length,
                target.text == original {
@@ -1493,7 +1522,7 @@ final class TestSession: ObservableObject {
             playFeedbackSound("Basso")
             return true
         }
-        if target.targetApp == .antigravity, target.text == original, original != draftAfterEdit {
+        if target.targetApp?.usesElectronCompat == true, target.text == original, original != draftAfterEdit {
             staleAntigravityDraft = (staleAX: original, actual: draftAfterEdit)
         } else {
             staleAntigravityDraft = nil
@@ -1554,7 +1583,7 @@ final class TestSession: ObservableObject {
     private func editorTextMatches(_ observed: String?, expected: String, target: TypingTarget) -> Bool {
         guard let observed else { return false }
         if observed == expected { return true }
-        guard target.targetApp == .antigravity, observed.hasPrefix(expected) else { return false }
+        guard target.targetApp?.usesElectronCompat == true, observed.hasPrefix(expected) else { return false }
         let trailing = observed.dropFirst(expected.count)
         return !trailing.isEmpty && trailing.allSatisfy { $0 == "\n" || $0 == "\u{200B}" }
     }
@@ -1587,7 +1616,7 @@ final class TestSession: ObservableObject {
         }
         let verifiedAfterRemoval: Bool = {
             if editorTextMatches(target.liveText, expected: expected, target: target) { return true }
-            if target.targetApp == .antigravity,
+            if target.targetApp?.usesElectronCompat == true,
                let caret = target.selection, caret.length == 0, caret.location == (expected as NSString).length,
                target.text == original {
                 return true
@@ -1608,7 +1637,7 @@ final class TestSession: ObservableObject {
                 playFeedbackSound("Basso")
             }
         } else {
-            if target.targetApp == .antigravity, target.text == original, original != expected {
+            if target.targetApp?.usesElectronCompat == true, target.text == original, original != expected {
                 staleAntigravityDraft = (staleAX: original, actual: expected)
             }
             status = "没有草稿 · 未按回车"
@@ -1629,7 +1658,7 @@ final class TestSession: ObservableObject {
             var allowStaleAXValue = false
             for character in ending.reversed() {
                 let textMatchesBefore = editorTextMatches(target.liveText, expected: current, target: target)
-                    || (allowStaleAXValue && target.targetApp == .antigravity && target.text == original)
+                    || (allowStaleAXValue && target.targetApp?.usesElectronCompat == true && target.text == original)
                 guard target.isFocused, textMatchesBefore,
                       let caret = target.selection,
                       caret.length == 0, caret.location == location, !stopping, !Task.isCancelled else {
@@ -1643,7 +1672,7 @@ final class TestSession: ObservableObject {
                 current = (current as NSString).replacingCharacters(in: deletion, with: "")
                 guard target.press(51) else { return false }
                 let synced: Bool
-                if target.targetApp == .antigravity {
+                if target.targetApp?.usesElectronCompat == true {
                     synced = await waitForAntigravityBackspace(
                         expected: current, original: original, caretLocation: location,
                         target: target, alreadyStale: allowStaleAXValue
@@ -1814,8 +1843,13 @@ struct SettingsView: View {
     }
 
     @AppStorage("pttRecognitionEngine") private var engine = Engine.local
-    @AppStorage("pttTargetSelection") private var targetSelection = TargetSelection.auto
+    @AppStorage("pttTargetSelection") private var targetSelectionID = "auto"
     @AppStorage("pttFeedbackSoundsEnabled") private var feedbackSoundsEnabled = true
+    @State private var targets: [TypingApp] = TypingApp.loadAll()
+    @State private var showTargetManager = false
+    @State private var newTargetName = ""
+    @State private var newTargetBundleID = ""
+    @State private var newTargetKeyword = ""
     @State private var dictation = ""
     @State private var showFormalSetup = false
     @State private var lastRunWasFormal = false
@@ -1844,7 +1878,7 @@ struct SettingsView: View {
     @State private var groupChannel = GroupChannel()
     @State private var checkingChannel = false
 
-    private static var projectRoot: URL {
+    private nonisolated static var projectRoot: URL {
         Bundle.main.bundleURL.deletingLastPathComponent()
     }
 
@@ -1867,6 +1901,48 @@ struct SettingsView: View {
         }
         androidLiveEnabled = Self.isAndroidLiveEnabled
         Task { await refreshChannel() }
+    }
+
+    private nonisolated static func runLabADB(_ args: [String]) -> String? {
+        let adb = projectRoot.appendingPathComponent(".ptt-runtime/avd-lab/sdk/platform-tools/adb")
+        guard FileManager.default.isExecutableFile(atPath: adb.path) else { return nil }
+        let task = Process()
+        task.executableURL = adb
+        task.arguments = ["-P", "5039", "-s", "emulator-5566"] + args
+        let output = Pipe()
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            return task.terminationStatus == 0 ? String(data: data, encoding: .utf8) : nil
+        } catch {
+            return nil
+        }
+    }
+
+    private func openXiaomiIntercomInLab() {
+        Task {
+            _ = await Task.detached(priority: .utility) {
+                Self.runLabADB([
+                    "shell", "monkey", "-p", "com.ifengyu.intercom",
+                    "-c", "android.intent.category.LAUNCHER", "1"
+                ])
+            }.value
+            try? await Task.sleep(for: .seconds(1))
+            await refreshChannel()
+        }
+    }
+
+    private func stopAndroidEmulator() {
+        Task {
+            _ = await Task.detached(priority: .utility) {
+                Self.runLabADB(["emu", "kill"])
+            }.value
+            try? await Task.sleep(for: .seconds(1))
+            await refreshChannel()
+        }
     }
 
     private func launchAndroidEmulator() {
@@ -1904,12 +1980,32 @@ struct SettingsView: View {
             return
         }
         Task {
-            for _ in 0..<20 {
+            var booted = false
+            for _ in 0..<25 {
                 try? await Task.sleep(for: .seconds(2))
-                await refreshChannel()
-                if groupChannel.name != nil || (groupChannel.detail?.contains("打开小米对讲机群聊") == true) {
+                let boot = await Task.detached(priority: .utility) {
+                    Self.runLabADB(["shell", "getprop", "sys.boot_completed"])?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }.value
+                if boot == "1" {
+                    booted = true
                     break
                 }
+            }
+            if booted {
+                _ = await Task.detached(priority: .utility) {
+                    Self.runLabADB([
+                        "shell", "monkey", "-p", "com.ifengyu.intercom",
+                        "-c", "android.intent.category.LAUNCHER", "1"
+                    ])
+                }.value
+                for _ in 0..<6 {
+                    try? await Task.sleep(for: .seconds(2))
+                    await refreshChannel()
+                    if groupChannel.name != nil { break }
+                }
+            } else {
+                await refreshChannel()
             }
             launchingEmulator = false
         }
@@ -2069,7 +2165,7 @@ struct SettingsView: View {
                     Button("启动") {
                         page = .log
                         let root = Self.projectRoot
-                        session.selectTypingTarget(for: targetSelection, root: root,
+                        session.selectTypingTarget(forSelectionID: targetSelectionID, root: root,
                                                    onChannelResolved: { channel in
                                                        if Self.isAndroidLiveEnabled || Self.isBlueStacksRunning {
                                                            groupChannel = channel
@@ -2096,6 +2192,9 @@ struct SettingsView: View {
         .sheet(isPresented: $showFormalSetup, onDismiss: { session.release(.assisted) }) {
             formalSetup
         }
+        .sheet(isPresented: $showTargetManager) {
+            targetManagerSheet
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
             let wasRunning = blueStacksRunning
             blueStacksRunning = Self.isBlueStacksRunning
@@ -2116,31 +2215,133 @@ struct SettingsView: View {
     }
 
     private var directStartHelp: String {
-        switch targetSelection {
-        case .auto:
+        if targetSelectionID == "auto" {
             if let matched = TypingApp.matching(channelName: groupChannel.name) {
                 return "使用豆包自动听写，按当前群名定位 \(matched.label) 聊天的输入框"
             }
-            return "使用豆包自动听写，按当前 BlueStacks 群名自动匹配 Codex 或 Antigravity"
-        case .codex:
-            return "使用豆包自动听写，定位当前 Codex 聊天的输入框"
-        case .antigravity:
-            return "使用豆包自动听写，定位当前 Antigravity 聊天的输入框"
+            return "使用豆包自动听写，按当前群名自动匹配已配置的目标客户端"
         }
+        let label = TypingApp.selectionLabel(for: targetSelectionID, in: targets)
+        return "使用豆包自动听写，定位当前 \(label) 聊天的输入框"
     }
 
     private var resolvedTargetSummary: String {
-        switch targetSelection {
-        case .auto:
+        if targetSelectionID == "auto" {
             if let matched = TypingApp.matching(channelName: groupChannel.name) {
-                return "当前群匹配：\(matched.label)"
+                return "当前群匹配：\(matched.label)（关键词「\(matched.channelKeyword)」）"
             }
-            return "等待匹配群名（群名包含 Codex 或 Antigravity）"
-        case .codex:
-            return "固定目标：Codex"
-        case .antigravity:
-            return "固定目标：Antigravity"
+            let keywords = targets.map(\.channelKeyword).joined(separator: " / ")
+            return "等待匹配群名（已配置关键词：\(keywords)）"
         }
+        return "固定目标：\(TypingApp.selectionLabel(for: targetSelectionID, in: targets))"
+    }
+
+    private var runningDesktopApps: [(name: String, bundleID: String)] {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        var seen = Set<String>()
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != selfPID }
+            .compactMap { app -> (String, String)? in
+                guard let bundleID = app.bundleIdentifier, !bundleID.isEmpty, seen.insert(bundleID).inserted else {
+                    return nil
+                }
+                return (app.localizedName ?? bundleID, bundleID)
+            }
+            .sorted { $0.0.localizedCaseInsensitiveCompare($1.0) == .orderedAscending }
+    }
+
+    private var targetManagerSheet: some View {
+        let running = runningDesktopApps
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("管理目标客户端与群名映射", systemImage: "square.stack.3d.up").font(.title3.bold())
+                Spacer()
+                Button("完成") { showTargetManager = false }.keyboardShortcut(.defaultAction)
+            }
+            Text("在小米对讲机新建对应群后，把群名关键词与桌面应用绑定即可自动切群跟随。网页版 Agent 建议先用 Chrome「安装为应用」生成独立 App。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(targets) { item in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(item.name)  ←  群名含「\(item.channelKeyword)」").font(.callout.bold())
+                                Text(item.bundleIdentifier).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if item.builtIn {
+                                Text("内置").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Button("删除", role: .destructive) {
+                                    targets.removeAll { $0.id == item.id }
+                                    TypingApp.saveAll(targets)
+                                    if targetSelectionID == item.id { targetSelectionID = "auto" }
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        .padding(8)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+            .frame(maxHeight: 160)
+            Divider()
+            Text("添加新目标").font(.headline)
+            if !running.isEmpty {
+                Menu("从正在运行的应用快速填入…") {
+                    ForEach(running, id: \.bundleID) { app in
+                        Button("\(app.name) (\(app.bundleID))") {
+                            newTargetName = app.name
+                            newTargetBundleID = app.bundleID
+                            if newTargetKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                newTargetKeyword = app.name
+                            }
+                        }
+                    }
+                }
+            }
+            LabeledContent("目标名称") {
+                TextField("例如：Workbuddy / 千问办公", text: $newTargetName)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+            }
+            LabeledContent("Bundle ID") {
+                TextField("自动填入或手动输入，如 com.example.app", text: $newTargetBundleID)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+            }
+            LabeledContent("群名关键词") {
+                TextField("对应小米对讲机群名，例如：workbuddy / 千问", text: $newTargetKeyword)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+            }
+            HStack {
+                Spacer()
+                Button("添加并保存") {
+                    let name = newTargetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bid = newTargetBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let kw = newTargetKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty, !bid.isEmpty, !kw.isEmpty else { return }
+                    let profile = TypingApp(id: UUID().uuidString.lowercased(),
+                                            name: name, bundleIdentifier: bid,
+                                            channelKeyword: kw, builtIn: false)
+                    targets.append(profile)
+                    TypingApp.saveAll(targets)
+                    newTargetName = ""
+                    newTargetBundleID = ""
+                    newTargetKeyword = ""
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(newTargetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || newTargetBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || newTargetKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(22)
+        .frame(width: 520)
     }
 
     private var logTitle: String {
@@ -2218,13 +2419,18 @@ struct SettingsView: View {
                         || (groupChannel.detail?.contains("打开小米对讲机群聊") == true)
                     HStack {
                         LabeledContent("Android 35 实时模拟器") {
-                            Label(launchingEmulator ? "正在启动…" : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接（emulator-5566）" : "未连接")),
+                            Label(launchingEmulator ? "正在启动并打开对讲机…" : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接（emulator-5566）" : "未连接")),
                                   systemImage: emulatorConnected ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(emulatorConnected ? Color.green : .secondary)
                         }
                         if !emulatorConnected {
                             Button(launchingEmulator ? "启动中…" : "启动模拟器") { launchAndroidEmulator() }
                                 .disabled(launchingEmulator)
+                        } else {
+                            Button("打开对讲机") { openXiaomiIntercomInLab() }
+                                .disabled(checkingChannel)
+                            Button("关闭模拟器") { stopAndroidEmulator() }
+                                .disabled(session.running || session.selectingTypingTarget)
                         }
                     }
                 } else {
@@ -2245,12 +2451,20 @@ struct SettingsView: View {
                     Text(detail).font(.caption).foregroundStyle(.secondary)
                 }
                 Divider()
-                Picker("目标客户端", selection: $targetSelection) {
-                    ForEach(TargetSelection.allCases) { item in
-                        Text(item.label).tag(item)
+                HStack {
+                    Picker("目标客户端", selection: $targetSelectionID) {
+                        Text("自动（按当前群名）").tag("auto")
+                        ForEach(targets) { item in
+                            Text(item.label).tag(item.id)
+                        }
                     }
+                    .disabled(session.running || session.selectingTypingTarget)
+                    Button("管理目标…") {
+                        targets = TypingApp.loadAll()
+                        showTargetManager = true
+                    }
+                    .disabled(session.running || session.selectingTypingTarget)
                 }
-                .disabled(session.running || session.selectingTypingTarget)
                 Text(resolvedTargetSummary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
