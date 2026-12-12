@@ -1297,15 +1297,26 @@ final class TestSession: ObservableObject {
                 }
             }
             let focused = await target.activate()
-            if !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping,
-               let recovered = await target.recoverComposer(), recovered.isFocused,
-               !Task.isCancelled, !self.stopping {
-                target = recovered
-                self.typingTarget = recovered
-                self.nativeSegments.removeAll()
-                self.lastNativeEdit = nil
-                self.handsFreeRetryText = nil
-                self.log("已在原 \(recovered.name) 窗口重新定位聊天输入框")
+            if !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping {
+                if let recovered = await target.recoverComposer(), recovered.isFocused,
+                   !Task.isCancelled, !self.stopping {
+                    target = recovered
+                    self.typingTarget = recovered
+                    self.nativeSegments.removeAll()
+                    self.lastNativeEdit = nil
+                    self.handsFreeRetryText = nil
+                    self.log("已在原 \(recovered.name) 窗口重新定位聊天输入框")
+                } else if let appToRebind = target.targetApp ?? TypingApp.matching(bundleIdentifier: target.app.bundleIdentifier),
+                          case .ready(let rebound) = await TypingTarget.currentComposer(for: appToRebind),
+                          !Task.isCancelled, !self.stopping {
+                    target = rebound
+                    self.typingTarget = rebound
+                    self.staleAntigravityDraft = nil
+                    self.nativeSegments.removeAll()
+                    self.lastNativeEdit = nil
+                    self.handsFreeRetryText = nil
+                    self.log("已重新连接 \(appToRebind.label) 新窗口并定位输入框")
+                }
             }
             guard !Task.isCancelled, !self.stopping else {
                 self.replyToCapture(false)

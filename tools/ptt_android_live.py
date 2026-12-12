@@ -524,6 +524,11 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
 
                 if not wait_for_app_draining(stream, raw_pending, stopping, 10.0, capture_frames=queued):
                     print("输入框或豆包未就绪 · 已跳过本段", flush=True)
+                    cooldown_until = time.monotonic() + 1.5
+                    while not stopping.is_set() and time.monotonic() < cooldown_until:
+                        drain_raw_frames(stream, raw_pending, timeout=0.05)
+                    pre_roll.clear()
+                    active_streak = 0
                     continue
 
                 # Give Doubao a short window to open Telemic while continuing to buffer live frames.
