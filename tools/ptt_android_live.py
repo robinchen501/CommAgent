@@ -638,10 +638,16 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
     health = DoubaoTranscriber.invoke(helpers / "play_doubao_feed", "--probe-telemic", check=False)
     if health.returncode:
         raise RuntimeError("未检测到纯输入 Telemic 设备 · 请先安装驱动")
-    sources = DoubaoTranscriber.invoke(helpers / "doubao_hotkey", "--sources").stdout
-    if not any(line.startswith("Current input source: com.bytedance.inputmethod.doubaoime")
-               for line in sources.splitlines()):
-        raise RuntimeError("请先将系统输入法切换为豆包，并在豆包设置中选择 Telemic")
+    select = DoubaoTranscriber.invoke(helpers / "doubao_hotkey", "--select-doubao", check=False)
+    if select.returncode == 0:
+        if "Switched" in (select.stdout or ""):
+            print("已自动切换系统输入法为豆包", flush=True)
+    elif select.returncode == 2:
+        raise RuntimeError("未检测到豆包输入法 · 请先安装豆包输入法 macOS 版，并在豆包设置中选择 Telemic 麦克风")
+    elif select.returncode == 3:
+        raise RuntimeError("已安装豆包输入法但未启用 · 请在「系统设置 → 键盘 → 输入法」中添加豆包输入法")
+    else:
+        raise RuntimeError("未能自动切换到豆包输入法 · 请手动切换为豆包，并在豆包设置中选择 Telemic")
 
     silence_frames_limit = max(1, int(idle_seconds * 50))
     pre_speech_frames_limit = max(silence_frames_limit, int(PRE_SPEECH_IDLE_SECONDS * 50))

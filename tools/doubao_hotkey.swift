@@ -73,6 +73,47 @@ if arguments == ["--sources"] {
     print("Current input source:", inputSourceProperty(current, kTISPropertyInputSourceID) ?? "" as CFTypeRef)
     exit(0)
 }
+if arguments == ["--select-doubao"] {
+    let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+    if inputSourceProperty(current, kTISPropertyBundleID) as? String == doubao {
+        print("Already Doubao IME")
+        exit(0)
+    }
+    let enabled = TISCreateInputSourceList(nil, false).takeRetainedValue() as! [TISInputSource]
+    let candidates = enabled.filter { source in
+        inputSourceProperty(source, kTISPropertyBundleID) as? String == doubao
+            && (inputSourceProperty(source, kTISPropertyInputSourceIsSelectCapable) as? Bool == true)
+    }
+    let preferred = candidates.first(where: {
+        inputSourceProperty($0, kTISPropertyInputSourceType) as? String == (kTISTypeKeyboardInputMode as String)
+    }) ?? candidates.first
+    if let target = preferred {
+        let status = TISSelectInputSource(target)
+        if status == noErr {
+            for _ in 0..<10 {
+                let now = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+                if inputSourceProperty(now, kTISPropertyBundleID) as? String == doubao {
+                    print("Switched to Doubao IME")
+                    exit(0)
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            print("Switched to Doubao IME")
+            exit(0)
+        }
+        fail("Failed to select Doubao IME (status=\(status)).")
+    }
+    let allInstalled = TISCreateInputSourceList(nil, true).takeRetainedValue() as! [TISInputSource]
+    let installed = allInstalled.contains {
+        inputSourceProperty($0, kTISPropertyBundleID) as? String == doubao
+    }
+    if installed {
+        fputs("Doubao IME is installed but not enabled in macOS Keyboard settings.\n", stderr)
+        exit(3)
+    }
+    fputs("Doubao IME is not installed.\n", stderr)
+    exit(2)
+}
 if arguments.count == 2, arguments[0] == "--read" {
     guard AXIsProcessTrusted() else { fail("Accessibility permission is required.") }
     let editor = checkedEditor(arguments[1])
