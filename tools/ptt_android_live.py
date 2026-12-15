@@ -63,7 +63,8 @@ DOUBAO_EVENT_LEAD_SECONDS = 0.14
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
-GROUP_SWITCH_DEBOUNCE_SECONDS = 1.0
+GROUP_SWITCH_DEBOUNCE_SECONDS = 0.25
+CHANNEL_SWITCH_COALESCE_SECONDS = 0.25
 SPEAK_STARTED_RE = re.compile(
     r"onSpeakEvent\s*:SpeakEvent\{.*?_groupName='([^']+)'.*?sid=(\d+).*?_speakType=MEMBER_STARTED"
 )
@@ -93,6 +94,7 @@ class GroupFollowMonitor:
         self._current_group_event = None  # (group_name, monotonic_ts)
         self._completed_sids = set()
         self._last_switch_at = 0.0
+        self._active_group = None
         self._last_press_sid = None
         self._targets_mtime = None
         self._keywords = ("codex", "antigravity")
@@ -171,6 +173,10 @@ class GroupFollowMonitor:
                     if ingroup >= 1 and self._is_known_target(group_name):
                         now = time.monotonic()
                         with self._lock:
+                            # Ignore self-echo from the group the simulator is already in or switching to,
+                            # so it never overwrites a rapid double-click to a third group (e.g. codex -> Antigravity -> muse).
+                            if self._active_group and group_name.lower() == self._active_group.lower():
+                                continue
                             # Do not overwrite a pending speak-triggered switch that carries a clip sid.
                             if not self._pending_switch or self._pending_switch[0].lower() != group_name.lower():
                                 self._pending_switch = (group_name, None, now)
@@ -178,14 +184,22 @@ class GroupFollowMonitor:
         except OSError:
             pass
 
+    def set_active_group(self, group_name):
+        with self._lock:
+            self._active_group = group_name.strip() if group_name else None
+
     def pop_switch_request(self, current_group):
         now = time.monotonic()
         with self._lock:
             if not self._pending_switch:
                 return None
-            group_name, sid, _ = self._pending_switch
+            group_name, sid, ts = self._pending_switch
             if current_group and group_name.lower() == current_group.strip().lower():
                 self._pending_switch = None
+                return None
+            # Coalesce rapid multi-click channel hops (e.g. codex -> Antigravity -> muse)
+            # before triggering UI clicks, while keeping voice-triggered switches instant.
+            if sid is None and now - ts < CHANNEL_SWITCH_COALESCE_SECONDS:
                 return None
             if now - self._last_switch_at < GROUP_SWITCH_DEBOUNCE_SECONDS:
                 return None
@@ -432,6 +446,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
     monitor = GroupFollowMonitor().start()
     try:
         current_group = read_lab_channel().get("name")
+        monitor.set_active_group(current_group)
         with scrcpy_raw_pcm_stream() as (stream, raw_pending), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             level = ensure_submix_volume()
             if level is not None:
@@ -447,6 +462,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                 switch_req = monitor.pop_switch_request(current_group)
                 if switch_req is not None:
                     target_group, first_sid = switch_req
+                    monitor.set_active_group(target_group)
                     switch_started_at = time.monotonic()
                     tapped = switch_lab_group(target_group, known_in_group=bool(current_group), skip_confirm=True)
                     confirmed = tapped and monitor.wait_current_group(target_group, switch_started_at, timeout=1.2)
@@ -481,6 +497,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                                     print("切群首条语音补播失败 · 后续语音将实时上屏", flush=True)
                         monitor.mark_switch_succeeded()
                         continue
+                    monitor.set_active_group(current_group)
                     print(f"检测到「{target_group}」群信号，但未能完成切群（再按一次即可重试）", flush=True)
                 frames = drain_raw_frames(stream, raw_pending, timeout=0.05)
                 triggered_reason = None

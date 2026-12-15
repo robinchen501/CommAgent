@@ -182,6 +182,8 @@ struct TypingTarget {
         case noComposer
     }
 
+    private static var compatBundleIDs = Set<String>()
+
     static func currentComposer(for targetApp: TypingApp) async -> ComposerLookup {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: targetApp.bundleIdentifier)
             .first(where: { !$0.isTerminated }) else { return .unavailable }
@@ -198,13 +200,15 @@ struct TypingTarget {
         if targetApp.enablesManualAccessibility {
             enableWebAccessibility(for: application)
         }
-        if let target = await locateComposer(for: targetApp, in: application, app: app) {
+        let knownCompat = !targetApp.builtIn && compatBundleIDs.contains(targetApp.bundleIdentifier)
+        if !knownCompat, let target = await locateComposer(for: targetApp, in: application, app: app) {
             return .ready(target)
         }
         if !targetApp.builtIn,
            let compatWin = element(application, kAXFocusedWindowAttribute)
                ?? element(application, kAXMainWindowAttribute)
                ?? window {
+            compatBundleIDs.insert(targetApp.bundleIdentifier)
             let compatTarget = Self(app: app, window: compatWin, field: compatWin,
                                     automaticallySelected: true, targetApp: targetApp,
                                     clipboardCompat: true)
