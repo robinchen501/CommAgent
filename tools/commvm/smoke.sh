@@ -29,7 +29,9 @@ check_idle
 "$adb" -P 5059 start-server
 trap '"$adb" -P 5059 kill-server' EXIT
 check_idle
-nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -cores 2 -memory 1536 >boot.log 2>&1 &
+gpu=${COMMVM_GPU:-host}
+case "$gpu" in host|swiftshader_indirect) ;; *) exit 1 ;; esac
+nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -gpu "$gpu" -cores 2 -memory 1536 >boot.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; "$adb" -P 5059 kill-server' EXIT
 until [[ $(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
@@ -37,7 +39,9 @@ until [[ $(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 
  sleep 2
 done
 [[ $(device emu avd name |sed -n '1p'|tr -d '\r') == CommVM ]]
-echo "ready at ${SECONDS}s"
+echo "ready at ${SECONDS}s gpu=$gpu"
+grep '^hw.ramSize' CommVM.avd/hardware-qemu.ini
+grep 'Increasing RAM' boot.log || true
 device shell 'svc wifi disable; svc data disable; wm size; wm density; cat /sys/devices/system/cpu/online; grep -E "MemTotal|MemAvailable" /proc/meminfo'
 device push "$lab/minbuf35.jar" /data/local/tmp/minbuf.jar
 device shell 'chmod 444 /data/local/tmp/minbuf.jar; CLASSPATH=/data/local/tmp/minbuf.jar app_process /system/bin MinBuffer'
@@ -46,6 +50,7 @@ device shell am start -W -n local.routeprobe/.RouteProbe --ei size 320 | grep St
 sleep 4
 device logcat -d -s RouteProbe:I | grep readSize
 sleep 10
+echo "RSS_KiB CPU_pct"
 for i in 1 2 3 4 5; do
  ps -p "$pid" -o rss=,%cpu=
  sleep 1
