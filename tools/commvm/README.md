@@ -63,3 +63,9 @@ LAB 指向原项目忽略目录 .ptt-runtime/voice-lab 的绝对路径。运行 
 默认请求帧数为零时，参考实现把采样率乘时长换算的点数向上对齐到 16 倍周期数。8 kHz 的 15 ms / 4 周期得 128 点，20 ms / 4 周期得 192 点，20 ms / 2 周期得 160 点。候选同步修改输入查询、开流及 TinyALSA 输入周期数。未改变输出参数。若上层指定非零帧数，需另查该分支。五项算术检查通过，仅编译了参考实现的两个计算函数。
 
 下一步在有 Android 平台依赖的 Linux 构建环境编译对应 ranchu 模块，验证空白自建镜像的 HAL 160 点、AudioRecord 最小 640 字节假设，并检查其他采样率、丢帧、静音和实际吞吐。未经验证不能替换生产镜像，不能认定这是小米噪声根因。
+
+## HAL 候选交叉编译与构建边界
+
+在本目录设置 PYTHONDONTWRITEBYTECODE=1，执行 python3 verify_hal.py 源目录 新补丁路径。校验源文件摘要，核对两个输入调用点一致，用简化结构运行提取的帧数和周期表达式。覆盖倍率 1 和 2，输入 8/16/48 kHz、输出 8/48 kHz。输出使用固定帧数检查周期设置，未测试完整输出链路。仅在主机执行，Android 35 ARM64 仅生成临时 ELF 可重定位对象，随后自动清理。补丁已通过参考源码 git apply --check。
+
+build_hal.sh 仅用于独立 Linux x86_64 Android 15 平台源码树。需要 clang++、Python 3、file、readelf 和已完成 envsetup、lunch 的 ARM64 模拟器产品。源码摘要不匹配必须先审查差异。脚本临时应用候选，调用 Soong 编译 android.hardware.audio@7.1-impl.ranchu，检查输出类型及架构，正常退出时反向应用补丁。未构建 legacy 模块。当前仅验证脚本语法与 macOS 拒绝路径，没有执行 Linux 构建、加载或小米测试。运行前需确认所选产品加载该模块。
