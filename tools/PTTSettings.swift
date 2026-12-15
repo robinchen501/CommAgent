@@ -106,6 +106,7 @@ struct TypingTarget {
     let field: AXUIElement
     var automaticallySelected = false
     var targetApp: TypingApp?
+    var clipboardCompat = false
 
     var name: String { targetApp?.label ?? app.localizedName ?? "目标 App" }
 
@@ -126,15 +127,38 @@ struct TypingTarget {
         guard let app = NSWorkspace.shared.frontmostApplication else { return "无前台应用" }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
-        let windows = (value(application, kAXWindowsAttribute) as? [AXUIElement])?.count ?? 0
+        let windows = (value(application, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        let focusedWin = element(application, kAXFocusedWindowAttribute) ?? windows.first
         let hasWin = element(application, kAXFocusedWindowAttribute) != nil
+        var focusDesc = "nil"
         if let focus = element(application, kAXFocusedUIElementAttribute) {
             let role = value(focus, kAXRoleAttribute) as? String ?? "nil"
             let sub = value(focus, kAXSubroleAttribute) as? String ?? ""
             let hasRange = value(focus, kAXSelectedTextRangeAttribute) != nil
-            return "前台=\(app.localizedName ?? "?")(\(app.bundleIdentifier ?? "?")), 窗口=\(windows)(focused=\(hasWin)), 焦点=\(role)/\(sub)(range=\(hasRange))"
+            focusDesc = "\(role)/\(sub)(range=\(hasRange))"
         }
-        return "前台=\(app.localizedName ?? "?")(\(app.bundleIdentifier ?? "?")), 窗口=\(windows)(focused=\(hasWin)), 焦点=nil"
+        var found: [String] = []
+        if let win = focusedWin {
+            var q = [win]
+            var i = 0
+            while i < q.count && i < 3000 && found.count < 8 {
+                let n = q[i]; i += 1
+                let role = value(n, kAXRoleAttribute) as? String ?? ""
+                let hasRange = value(n, kAXSelectedTextRangeAttribute) != nil
+                var settable: DarwinBoolean = false
+                let writable = AXUIElementIsAttributeSettable(n, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+                if [kAXTextAreaRole, kAXTextFieldRole, "AXWebArea", "AXComboBox"].contains(role) || (role == "AXGroup" && (hasRange || writable)) {
+                    let f = bounds(of: n).map { "\(Int($0.width))x\(Int($0.height))@y\(Int($0.midY))" } ?? "?"
+                    found.append("\(role)(w=\(writable),r=\(hasRange),\(f))")
+                }
+                if let ch = value(n, kAXChildrenAttribute) as? [AXUIElement] {
+                    // Traverse children in reverse so bottom chat composers in long WebViews are found first.
+                    q.append(contentsOf: ch.reversed().prefix(max(0, 3000 - q.count)))
+                }
+            }
+        }
+        let candStr = found.isEmpty ? "无" : found.joined(separator: ",")
+        return "前台=\(app.localizedName ?? "?")(\(app.bundleIdentifier ?? "?")), 窗口=\(windows.count)(focused=\(hasWin)), 焦点=\(focusDesc), 候选=[\(candStr)]"
     }
 
     static func selectedField() -> Self? {
@@ -176,6 +200,14 @@ struct TypingTarget {
         }
         if let target = await locateComposer(for: targetApp, in: application, app: app) {
             return .ready(target)
+        }
+        if !targetApp.builtIn,
+           let compatWin = element(application, kAXFocusedWindowAttribute)
+               ?? element(application, kAXMainWindowAttribute)
+               ?? window {
+            return .ready(Self(app: app, window: compatWin, field: compatWin,
+                               automaticallySelected: true, targetApp: targetApp,
+                               clipboardCompat: true))
         }
         return .noComposer
     }
@@ -320,7 +352,12 @@ struct TypingTarget {
         }
         let labeled = candidates.filter { composerHint(hints(for: $0), for: targetApp) }
         if labeled.count == 1 { return labeled[0] }
-        return candidates.count == 1 ? candidates[0] : nil
+        if candidates.count == 1 { return candidates[0] }
+        return candidates.max { a, b in
+            let fa = bounds(of: a) ?? .zero
+            let fb = bounds(of: b) ?? .zero
+            return (fa.midY, fa.width) < (fb.midY, fb.width)
+        }
     }
 
     private static func isComposerCandidate(_ field: AXUIElement, for targetApp: TypingApp,
@@ -347,7 +384,7 @@ struct TypingTarget {
         }
         return field.width >= min(160, window.width * 0.18)
             && field.height <= window.height * 0.35
-            && field.midY >= window.minY + window.height * 0.65
+            && field.midY >= window.minY + window.height * 0.42
             && window.contains(CGPoint(x: field.midX, y: field.midY))
     }
 
@@ -380,13 +417,13 @@ struct TypingTarget {
         var matches: [AXUIElement] = []
         var textAreas: [AXUIElement] = []
         let frame = bounds(of: window)
-        let limit = 1200
+        let limit = 4000
         while offset < nodes.count && offset < limit {
             if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
             let node = nodes[offset]
             offset += 1
             if let role = value(node, kAXRoleAttribute) as? String,
-               [kAXTextAreaRole, kAXTextFieldRole].contains(role),
+               [kAXTextAreaRole, kAXTextFieldRole, "AXGroup"].contains(role),
                (value(node, "AXHidden") as? Bool) != true,
                isEditable(node) {
                 if composerHint(hints(for: node), for: targetApp) {
@@ -397,11 +434,19 @@ struct TypingTarget {
                 }
             }
             if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
-                nodes.append(contentsOf: children.prefix(max(0, limit - nodes.count)))
+                // Reverse order so bottom chat composers inside deep WebView DOMs are visited before long message histories.
+                nodes.append(contentsOf: children.reversed().prefix(max(0, limit - nodes.count)))
             }
         }
         if matches.count == 1 { return matches[0] }
         if matches.isEmpty, textAreas.count == 1 { return textAreas[0] }
+        if matches.isEmpty, textAreas.count > 1 {
+            return textAreas.max { a, b in
+                let fa = bounds(of: a) ?? .zero
+                let fb = bounds(of: b) ?? .zero
+                return (fa.midY, fa.width) < (fb.midY, fb.width)
+            }
+        }
         return nil
     }
 
@@ -429,11 +474,18 @@ struct TypingTarget {
 
     private static func isEditable(_ field: AXUIElement) -> Bool {
         guard let role = value(field, kAXRoleAttribute) as? String,
-              [kAXTextAreaRole, kAXTextFieldRole].contains(role),
               (value(field, kAXEnabledAttribute) as? Bool) != false,
-              (value(field, kAXSubroleAttribute) as? String) != kAXSecureTextFieldSubrole,
-              value(field, kAXSelectedTextRangeAttribute) != nil else { return false }
-        return true
+              (value(field, kAXSubroleAttribute) as? String) != kAXSecureTextFieldSubrole else { return false }
+        if [kAXTextAreaRole, kAXTextFieldRole].contains(role) {
+            if value(field, kAXSelectedTextRangeAttribute) != nil { return true }
+            var settable: DarwinBoolean = false
+            return AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+        }
+        if role == "AXGroup" {
+            // Support WebKit/WKWebView contenteditable divs exposed as AXGroup with AXSelectedTextRange.
+            return value(field, kAXSelectedTextRangeAttribute) != nil
+        }
+        return false
     }
 
     private static func bounds(of target: AXUIElement) -> CGRect? {
@@ -470,6 +522,7 @@ struct TypingTarget {
 
     private func focusEditor(in application: AXUIElement) async -> Bool {
         guard !Task.isCancelled, isWindowFocused(in: application) else { return false }
+        if clipboardCompat { return true }
         if isFocused { return true }
 
         // A changed chat or detached AX element must be reselected.
@@ -501,8 +554,9 @@ struct TypingTarget {
 
     var isFocused: Bool {
         let application = AXUIElementCreateApplication(app.processIdentifier)
-        guard isWindowFocused(in: application),
-              let focus = Self.element(application, kAXFocusedUIElementAttribute) else { return false }
+        guard isWindowFocused(in: application) else { return false }
+        if clipboardCompat { return true }
+        guard let focus = Self.element(application, kAXFocusedUIElementAttribute) else { return false }
         return CFEqual(focus, field)
             || Self.ancestor(of: focus, matching: { CFEqual($0, field) }, limit: 6) != nil
     }
@@ -582,6 +636,43 @@ struct TypingTarget {
         try? await Task.sleep(for: .milliseconds(55))
         shiftUp.post(tap: .cghidEventTap)
         return true
+    }
+
+    func pressHID(_ key: CGKeyCode, flags: CGEventFlags = []) -> Bool {
+        guard isFocused,
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)
+        else { return false }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    func readTextViaClipboard() async -> String? {
+        guard isFocused else { return nil }
+        let pb = NSPasteboard.general
+        let savedString = pb.string(forType: .string)
+        let beforeCount = pb.changeCount
+        guard pressHID(CGKeyCode(kVK_ANSI_A), flags: .maskCommand) else { return nil }
+        try? await Task.sleep(for: .milliseconds(35))
+        guard pressHID(CGKeyCode(kVK_ANSI_C), flags: .maskCommand) else { return nil }
+        var copied: String? = nil
+        for _ in 0..<8 {
+            try? await Task.sleep(for: .milliseconds(25))
+            if pb.changeCount != beforeCount {
+                copied = pb.string(forType: .string) ?? ""
+                break
+            }
+        }
+        _ = pressHID(CGKeyCode(kVK_RightArrow))
+        try? await Task.sleep(for: .milliseconds(25))
+        if let savedString {
+            pb.clearContents()
+            pb.setString(savedString, forType: .string)
+        }
+        return copied ?? ""
     }
 
     func press(_ key: CGKeyCode, flags: CGEventFlags = []) -> Bool {
@@ -862,6 +953,9 @@ final class TestSession: ObservableObject {
             selectingTypingTarget = false
             switch result {
             case .ready(let target):
+                if target.clipboardCompat {
+                    self.log("\(app.label) 未暴露标准输入框，已启用兼容模式（请确保光标停留在聊天输入框内）")
+                }
                 onReady(target)
                 return
             case .unavailable:
@@ -1333,6 +1427,20 @@ final class TestSession: ObservableObject {
                     : "上一轮免按听写尚未结束 · 本段已跳过")
                 return
             }
+            if target.clipboardCompat {
+                self.draftSnapshot = DraftSnapshot(prefix: "", suffix: "")
+                let started = handsFree ? await target.pressHandsFreeShortcut() : target.fn(true)
+                self.handsFreeActive = handsFree && started
+                self.fnHeld = !handsFree && started
+                guard started else {
+                    self.draftSnapshot = nil
+                    self.skipNativeDictation("未能触发豆包听写快捷键 · 本段已跳过")
+                    return
+                }
+                self.status = "豆包免按听写（兼容模式）· 请开始说话"
+                self.replyToCapture(true)
+                return
+            }
             guard var text = target.text, let selection = target.selection,
                   selection.length == 0, selection.location >= 0 else {
                 self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
@@ -1429,6 +1537,59 @@ final class TestSession: ObservableObject {
             }
             guard let target = self.typingTarget, let before = self.draftSnapshot, !self.stopping else { return }
             self.draftSnapshot = nil
+            if target.clipboardCompat {
+                if fastEmptyExit {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    unchanged = true
+                    self.status = "本轮无有效语音 · 已退出免按"
+                    self.log(self.status)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(550))
+                guard !Task.isCancelled, !self.stopping, target.isFocused else {
+                    self.status = "窗口已切换 · 未按回车"
+                    return
+                }
+                let observed = (await target.readTextViaClipboard() ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if observed.isEmpty {
+                    unchanged = true
+                    self.status = "兼容模式未读到新文字"
+                    self.log(self.status)
+                    return
+                }
+                textReceived = true
+                self.log("豆包已写入（兼容模式）：\(observed)")
+                let spoken = self.withoutTrailingPunctuation(observed)
+                if allowEnding, spoken.hasSuffix(self.directEndPhrase) {
+                    let removeCount = max(self.directEndPhrase.count,
+                                          observed.count - (spoken.count - self.directEndPhrase.count))
+                    for _ in 0..<removeCount {
+                        _ = target.pressHID(CGKeyCode(kVK_Delete))
+                        try? await Task.sleep(for: .milliseconds(30))
+                    }
+                    try? await Task.sleep(for: .milliseconds(60))
+                    if target.pressHID(CGKeyCode(kVK_Return)) {
+                        self.status = "已清除结束词并按回车（兼容模式）"
+                        self.log(self.status)
+                        self.playFeedbackSound("Tink")
+                    } else {
+                        self.status = "兼容模式未能按回车"
+                        self.log(self.status)
+                        self.playFeedbackSound("Basso")
+                    }
+                } else if spoken.hasSuffix("清空草稿") || spoken.hasSuffix("全部删除") {
+                    _ = target.pressHID(CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
+                    try? await Task.sleep(for: .milliseconds(35))
+                    _ = target.pressHID(CGKeyCode(kVK_Delete))
+                    self.status = "已清空草稿（兼容模式）"
+                    self.log(self.status)
+                } else {
+                    self.status = "豆包已写入草稿（兼容模式）· 等待结束词"
+                    self.log(self.status)
+                }
+                return
+            }
             var previous = ""
             var stableSamples = 0
             var sawText = false
@@ -1634,7 +1795,7 @@ final class TestSession: ObservableObject {
     private func editorTextMatches(_ observed: String?, expected: String, target: TypingTarget) -> Bool {
         guard let observed else { return false }
         if observed == expected { return true }
-        guard target.targetApp?.usesElectronCompat == true, observed.hasPrefix(expected) else { return false }
+        guard observed.hasPrefix(expected) else { return false }
         let trailing = observed.dropFirst(expected.count)
         return !trailing.isEmpty && trailing.allSatisfy { $0 == "\n" || $0 == "\u{200B}" }
     }

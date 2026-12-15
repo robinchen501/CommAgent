@@ -56,16 +56,23 @@ cat > "$build/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -parse-as-library -module-cache-path "$build/cache" \
+sdk_flags=""
+if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk" ]; then
+    sdk_flags="-sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
+fi
+# shellcheck disable=SC2086
+xcrun swiftc $sdk_flags -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -parse-as-library -module-cache-path "$build/cache" \
     tools/PTTSettings.swift -o "$build/Contents/MacOS/PTTSettings"
 mkdir -p "$build/Contents/Helpers"
-xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -module-cache-path "$build/cache" \
+# shellcheck disable=SC2086
+xcrun swiftc $sdk_flags -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -module-cache-path "$build/cache" \
     tools/doubao_hotkey.swift -o "$build/Contents/Helpers/doubao_hotkey"
 sign_code local.ptt.test-settings.doubao-hotkey "$build/Contents/Helpers/doubao_hotkey"
 for helper in capture_ptt_input play_doubao_feed; do
     source=$helper
     if [ "$helper" = capture_ptt_input ]; then source=capture_blackhole; fi
-    xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -module-cache-path "$build/cache" \
+    # shellcheck disable=SC2086
+    xcrun swiftc $sdk_flags -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -module-cache-path "$build/cache" \
         "tools/$source.swift" -o "$build/Contents/Helpers/$helper"
     sign_code "local.ptt.test-settings.$helper" "$build/Contents/Helpers/$helper"
 done

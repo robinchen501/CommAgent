@@ -114,6 +114,59 @@ if arguments == ["--select-doubao"] {
     fputs("Doubao IME is not installed.\n", stderr)
     exit(2)
 }
+if arguments.count == 2, arguments[0] == "--dump-ax" {
+    guard AXIsProcessTrusted() else { fail("Accessibility permission is required.") }
+    let bid = arguments[1]
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first(where: { !$0.isTerminated }) else {
+        fail("App not running: \(bid)")
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(axApp, 0.5)
+    _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    let focused = attribute(axApp, kAXFocusedUIElementAttribute)
+    if let f = focused, CFGetTypeID(f) == AXUIElementGetTypeID() {
+        let el = f as! AXUIElement
+        print("FOCUSED:", attribute(el, kAXRoleAttribute) ?? "nil", "subrole=", attribute(el, kAXSubroleAttribute) ?? "nil", "range=", attribute(el, kAXSelectedTextRangeAttribute) != nil)
+    } else {
+        print("FOCUSED: nil")
+    }
+    guard let wins = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement], let win = wins.first else {
+        fail("No AX windows for \(bid)")
+    }
+    var queue: [(AXUIElement, Int)] = [(win, 0)]
+    var idx = 0
+    var printed = 0
+    while idx < queue.count && idx < 2000 {
+        let (node, depth) = queue[idx]
+        idx += 1
+        let role = attribute(node, kAXRoleAttribute) as? String ?? "?"
+        let subrole = attribute(node, kAXSubroleAttribute) as? String ?? ""
+        let title = attribute(node, kAXTitleAttribute) as? String ?? ""
+        let desc = attribute(node, kAXDescriptionAttribute) as? String ?? ""
+        let placeholder = attribute(node, kAXPlaceholderValueAttribute) as? String ?? ""
+        let hasRange = attribute(node, kAXSelectedTextRangeAttribute) != nil
+        var settable: DarwinBoolean = false
+        let valSettable = AXUIElementIsAttributeSettable(node, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+        let interesting = [kAXTextAreaRole, kAXTextFieldRole, "AXWebArea", "AXComboBox"].contains(role) || hasRange || valSettable
+        if interesting {
+            var posStr = ""
+            if let p = attribute(node, kAXPositionAttribute), let s = attribute(node, kAXSizeAttribute),
+               CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() {
+                var pt = CGPoint.zero; var sz = CGSize.zero
+                AXValueGetValue(p as! AXValue, .cgPoint, &pt); AXValueGetValue(s as! AXValue, .cgSize, &sz)
+                posStr = "frame=(\(Int(pt.x)),\(Int(pt.y)),\(Int(sz.width))x\(Int(sz.height)))"
+            }
+            print("[\(depth)] \(role)/\(subrole) settable=\(valSettable) range=\(hasRange) \(posStr) ph=\(placeholder) title=\(title) desc=\(desc)")
+            printed += 1
+        }
+        if let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
+            for c in children where queue.count < 2000 { queue.append((c, depth + 1)) }
+        }
+    }
+    print("Scanned \(idx) nodes, matched \(printed)")
+    exit(0)
+}
 if arguments.count == 2, arguments[0] == "--read" {
     guard AXIsProcessTrusted() else { fail("Accessibility permission is required.") }
     let editor = checkedEditor(arguments[1])
