@@ -520,9 +520,35 @@ struct TypingTarget {
         return CFEqual(current, window)
     }
 
+    private func clickCompatComposer(in application: AXUIElement) {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              let current = Self.element(application, kAXFocusedWindowAttribute), CFEqual(current, window),
+              let winFrame = Self.bounds(of: window), winFrame.width >= 400, winFrame.height >= 300 else { return }
+        // Prefer AXWebArea bounds if present so we hit the bottom-center of the chat pane (e.g. Muse '+ 消息').
+        var targetFrame = winFrame
+        var q = [window]
+        var i = 0
+        while i < q.count && i < 120 {
+            let n = q[i]; i += 1
+            if (Self.value(n, kAXRoleAttribute) as? String) == "AXWebArea", let f = Self.bounds(of: n), f.width >= 300 {
+                targetFrame = f
+                break
+            }
+            if let ch = Self.value(n, kAXChildrenAttribute) as? [AXUIElement] {
+                q.append(contentsOf: ch.prefix(max(0, 120 - q.count)))
+            }
+        }
+        let point = CGPoint(x: targetFrame.minX + targetFrame.width * 0.46, y: targetFrame.maxY - 44)
+        _ = Self.click(at: point)
+    }
+
     private func focusEditor(in application: AXUIElement) async -> Bool {
         guard !Task.isCancelled, isWindowFocused(in: application) else { return false }
-        if clipboardCompat { return true }
+        if clipboardCompat {
+            clickCompatComposer(in: application)
+            try? await Task.sleep(for: .milliseconds(120))
+            return !Task.isCancelled && isWindowFocused(in: application)
+        }
         if isFocused { return true }
 
         // A changed chat or detached AX element must be reselected.
@@ -538,7 +564,7 @@ struct TypingTarget {
     }
 
     func activate() async -> Bool {
-        if isFocused { return true }
+        if !clipboardCompat, isFocused { return true }
         guard !Task.isCancelled, await Self.bringToFront(app, window: window) else { return false }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
@@ -1555,6 +1581,12 @@ final class TestSession: ObservableObject {
                 if observed.isEmpty {
                     unchanged = true
                     self.status = "兼容模式未读到新文字"
+                    self.log(self.status)
+                    return
+                }
+                if observed.count > 1000 && observed.contains("\n") {
+                    unchanged = true
+                    self.status = "兼容模式疑似未聚焦输入框（读到过长页面文本）· 已跳过"
                     self.log(self.status)
                     return
                 }
