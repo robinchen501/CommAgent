@@ -1,0 +1,52 @@
+#!/bin/bash
+# Run only when no emulator or incoming PTT listener is active.
+set -euo pipefail
+src="$(cd "$(dirname "$0")" && pwd)"
+lab="$(cd "${LAB:?set LAB to voice-lab}" && pwd)"
+export ANDROID_HOME="$lab/api35/sdk" ANDROID_SDK_ROOT="$lab/api35/sdk"
+export ANDROID_ADB_SERVER_PORT=5059 ADB_SERVER_SOCKET=tcp:127.0.0.1:5059
+adb="$ANDROID_HOME/platform-tools/adb"
+check_idle() {
+ local procs
+ procs=$(ps -axo comm=,args=) || return 1
+ [[ -n "$procs" ]] || return 1
+ if grep -Eq 'qemu-system-|/emulator/emulator |ptt_to_codex[.]py|scrcpy-server' <<<"$procs"; then
+   echo "Busy: emulator or PTT listener present" >&2
+   return 2
+ fi
+}
+check_idle
+for port in 5059 5588 5589; do
+ if lsof -nPiTCP:$port -sTCP:LISTEN >/dev/null; then echo "port $port busy"; exit 1; fi
+done
+[[ ${1:-} == --run ]] || { echo "Idle, no launch requested"; exit 0; }
+export ANDROID_AVD_HOME="$(mktemp -d "$lab/commvm.XXXXXX")"
+cd "$ANDROID_AVD_HOME"
+"$lab/rust/bin/rustc" --edition=2021 "$src/profile.rs" -o profile
+./profile prepare
+device() { "$adb" -P 5059 -s emulator-5588 "$@"; }
+check_idle
+"$adb" -P 5059 start-server
+trap '"$adb" -P 5059 kill-server' EXIT
+check_idle
+nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -cores 2 -memory 1536 >boot.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; "$adb" -P 5059 kill-server' EXIT
+until [[ $(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+ if ! kill -0 "$pid" || ((SECONDS>120)); then tail -8 boot.log; exit 1; fi
+ sleep 2
+done
+[[ $(device emu avd name |sed -n '1p'|tr -d '\r') == CommVM ]]
+echo "ready at ${SECONDS}s"
+device shell 'svc wifi disable; svc data disable; wm size; wm density; cat /sys/devices/system/cpu/online; grep -E "MemTotal|MemAvailable" /proc/meminfo'
+device push "$lab/minbuf35.jar" /data/local/tmp/minbuf.jar
+device shell 'chmod 444 /data/local/tmp/minbuf.jar; CLASSPATH=/data/local/tmp/minbuf.jar app_process /system/bin MinBuffer'
+device install -g "$lab/apk28/route.apk"
+device shell am start -W -n local.routeprobe/.RouteProbe --ei size 320 | grep Status
+sleep 4
+device logcat -d -s RouteProbe:I | grep readSize
+sleep 10
+for i in 1 2 3 4 5; do
+ ps -p "$pid" -o rss=,%cpu=
+ sleep 1
+done
