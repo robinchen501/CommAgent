@@ -687,20 +687,32 @@ struct TypingTarget {
         guard isFocused else { return nil }
         let pb = NSPasteboard.general
         let savedString = pb.string(forType: .string)
-        let beforeCount = pb.changeCount
-        guard pressHID(CGKeyCode(kVK_ANSI_A), flags: .maskCommand) else { return nil }
-        try? await Task.sleep(for: .milliseconds(35))
-        guard pressHID(CGKeyCode(kVK_ANSI_C), flags: .maskCommand) else { return nil }
         var copied: String? = nil
-        for _ in 0..<8 {
-            try? await Task.sleep(for: .milliseconds(25))
-            if pb.changeCount != beforeCount {
-                copied = pb.string(forType: .string) ?? ""
+        for attempt in 0..<2 {
+            let beforeCount = pb.changeCount
+            guard pressHID(CGKeyCode(kVK_ANSI_A), flags: .maskCommand) else { return nil }
+            try? await Task.sleep(for: .milliseconds(50))
+            guard pressHID(CGKeyCode(kVK_ANSI_C), flags: .maskCommand) else { return nil }
+            var current: String? = nil
+            for _ in 0..<12 {
+                try? await Task.sleep(for: .milliseconds(25))
+                if pb.changeCount != beforeCount {
+                    current = pb.string(forType: .string) ?? ""
+                    break
+                }
+            }
+            _ = pressHID(CGKeyCode(kVK_RightArrow))
+            try? await Task.sleep(for: .milliseconds(30))
+            if let current, !current.isEmpty, !(attempt == 0 && savedString != nil && current == savedString) {
+                copied = current
                 break
             }
+            if attempt == 0 {
+                try? await Task.sleep(for: .milliseconds(200))
+            } else if copied == nil {
+                copied = current
+            }
         }
-        _ = pressHID(CGKeyCode(kVK_RightArrow))
-        try? await Task.sleep(for: .milliseconds(25))
         if let savedString {
             pb.clearContents()
             pb.setString(savedString, forType: .string)
@@ -1578,7 +1590,7 @@ final class TestSession: ObservableObject {
                     self.log(self.status)
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(550))
+                try? await Task.sleep(for: .milliseconds(650))
                 guard !Task.isCancelled, !self.stopping, target.isFocused else {
                     self.status = "窗口已切换 · 未按回车"
                     return

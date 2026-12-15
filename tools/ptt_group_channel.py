@@ -138,6 +138,19 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False)
             )
             time.sleep(0.25)
             layout = _lab_dump()
+    if PACKAGE not in layout:
+        subprocess.run(
+            [
+                str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
+                "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1",
+            ],
+            capture_output=True, text=True, timeout=8,
+        )
+        for _ in range(5):
+            time.sleep(0.5)
+            layout = _lab_dump()
+            if PACKAGE in layout:
+                break
     layout = _ensure_talk_tab(layout)
     target_bounds = None
     for attempt in range(2):
