@@ -205,9 +205,11 @@ struct TypingTarget {
            let compatWin = element(application, kAXFocusedWindowAttribute)
                ?? element(application, kAXMainWindowAttribute)
                ?? window {
-            return .ready(Self(app: app, window: compatWin, field: compatWin,
-                               automaticallySelected: true, targetApp: targetApp,
-                               clipboardCompat: true))
+            let compatTarget = Self(app: app, window: compatWin, field: compatWin,
+                                    automaticallySelected: true, targetApp: targetApp,
+                                    clipboardCompat: true)
+            _ = await compatTarget.focusEditor(in: application)
+            return .ready(compatTarget)
         }
         return .noComposer
     }
@@ -546,7 +548,12 @@ struct TypingTarget {
         guard !Task.isCancelled, isWindowFocused(in: application) else { return false }
         if clipboardCompat {
             clickCompatComposer(in: application)
-            try? await Task.sleep(for: .milliseconds(120))
+            try? await Task.sleep(for: .milliseconds(90))
+            // Snap caret to the very end of any existing draft so clicking never inserts mid-sentence.
+            _ = pressHID(CGKeyCode(kVK_DownArrow), flags: .maskCommand)
+            try? await Task.sleep(for: .milliseconds(25))
+            _ = pressHID(CGKeyCode(kVK_RightArrow), flags: .maskCommand)
+            try? await Task.sleep(for: .milliseconds(25))
             return !Task.isCancelled && isWindowFocused(in: application)
         }
         if isFocused { return true }
@@ -564,7 +571,7 @@ struct TypingTarget {
     }
 
     func activate() async -> Bool {
-        if !clipboardCompat, isFocused { return true }
+        if isFocused { return true }
         guard !Task.isCancelled, await Self.bringToFront(app, window: window) else { return false }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
