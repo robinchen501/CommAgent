@@ -189,14 +189,30 @@ def open_lab_intercom_and_group(target_name=None):
 def read_lab_channel():
     if not LAB_ADB.is_file():
         return {"detail": "未找到实验模拟器的 adb 工具"}
-    out = subprocess.run(
-        [str(LAB_ADB), "-P", LAB_PORT, "devices"],
-        capture_output=True, text=True, check=True, timeout=5,
-    ).stdout
-    if not re.search(rf"^{re.escape(LAB_SERIAL)}\s+device(?:\s|$)", out, flags=re.M):
+    found = False
+    for attempt in range(3):
+        out = subprocess.run(
+            [str(LAB_ADB), "-P", LAB_PORT, "devices"],
+            capture_output=True, text=True, check=True, timeout=8,
+        ).stdout
+        if re.search(rf"^{re.escape(LAB_SERIAL)}\s+device(?:\s|$)", out, flags=re.M):
+            found = True
+            break
+        if attempt < 2:
+            time.sleep(0.6)
+    if not found:
         return {"detail": f"未连接到 Android 35 实验模拟器（{LAB_SERIAL}）"}
-    layout = _lab_dump()
-    title = group_title(layout) if layout.strip().startswith("<") else None
+    title = None
+    for attempt in range(2):
+        try:
+            layout = _lab_dump()
+            title = group_title(layout) if layout.strip().startswith("<") else None
+            if title:
+                break
+        except (subprocess.SubprocessError, XML.ParseError):
+            pass
+        if attempt == 0:
+            time.sleep(0.5)
     return {"name": title} if title else {"detail": "请在 Android 35 模拟器中打开小米对讲机群聊后刷新"}
 
 
