@@ -55,3 +55,11 @@ LAB 指向原项目忽略目录 .ptt-runtime/voice-lab 的绝对路径。运行 
 | 请求关闭 | 17 s | 895 ms | 4.2G | 12.9% | 30210 | 804544 |
 
 两组均确认 2048 MiB 生效，SplashActivity 前后 PID 一致，8 kHz 单声道最小缓冲 512 字节，实际 384 点，连续读取 50 次 320 点分别耗时 2019 和 2021 ms。每种仅一次成功短测，不能将交换差异直接归因于 Vulkan。候选为 2048 MiB 加默认 host 渲染。未改变生产配置，未验证已登录群语音、音质或长时间负载。
+
+## 8 kHz 输入周期候选
+
+参考 [LineageOS 22.2 goldfish audio](https://github.com/LineageOS/android_device_generic_goldfish/tree/7c7fcd2760a94e345b02844de3c79e1aff91b845/audio)。不是 SDK 镜像的已证实同版源码。将该目录内原始 primary_device.cpp、talsa.cpp、util.cpp 放在本地实验目录，用 python3 hal_candidate.py 源目录 不存在的输出目录。脚本校验三个文件并只在输出目录生成候选，保留上游版权头。不要提交生成文件。
+
+默认请求帧数为零时，参考实现把采样率乘时长换算的点数向上对齐到 16 倍周期数。8 kHz 的 15 ms / 4 周期得 128 点，20 ms / 4 周期得 192 点，20 ms / 2 周期得 160 点。候选同步修改输入查询、开流及 TinyALSA 输入周期数。未改变输出参数。若上层指定非零帧数，需另查该分支。五项算术检查通过，仅编译了参考实现的两个计算函数。
+
+下一步在有 Android 平台依赖的 Linux 构建环境编译对应 ranchu 模块，验证空白自建镜像的 HAL 160 点、AudioRecord 最小 640 字节假设，并检查其他采样率、丢帧、静音和实际吞吐。未经验证不能替换生产镜像，不能认定这是小米噪声根因。
