@@ -1616,6 +1616,14 @@ final class TestSession: ObservableObject {
                     _ = target.pressHID(CGKeyCode(kVK_Delete))
                     self.status = "已清空草稿（兼容模式）"
                     self.log(self.status)
+                } else if let match = Self.parseCompatDeleteCommand(String(spoken), rawObserved: observed) {
+                    let totalBackspaces = match.commandChars + match.deleteCount
+                    for _ in 0..<totalBackspaces {
+                        _ = target.pressHID(CGKeyCode(kVK_Delete))
+                        try? await Task.sleep(for: .milliseconds(25))
+                    }
+                    self.status = "已删除 \(match.deleteCount) 个字（兼容模式）"
+                    self.log(self.status)
                 } else {
                     self.status = "豆包已写入草稿（兼容模式）· 等待结束词"
                     self.log(self.status)
@@ -1822,6 +1830,39 @@ final class TestSession: ObservableObject {
         var spoken = text[...]
         while let last = spoken.last, last.isWhitespace || last.isPunctuation { spoken.removeLast() }
         return spoken
+    }
+
+    private static func parseCompatDeleteCommand(_ spoken: String, rawObserved: String) -> (commandChars: Int, deleteCount: Int)? {
+        let pattern = #"(?:删除|删掉)([0-9一二两三四五六七八九十]{1,3})个?字$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: spoken, range: NSRange(spoken.startIndex..., in: spoken)),
+              let fullRange = Range(match.range, in: spoken),
+              let numRange = Range(match.range(at: 1), in: spoken) else { return nil }
+        let numText = String(spoken[numRange])
+        let count: Int?
+        if let arabic = Int(numText) {
+            count = arabic
+        } else {
+            let digits: [Character: Int] = ["一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+            if numText == "十" {
+                count = 10
+            } else if numText.count == 1, let d = digits[numText.first!] {
+                count = d
+            } else if numText.hasPrefix("十"), numText.count == 2, let d = digits[numText.last!] {
+                count = 10 + d
+            } else if numText.hasSuffix("十"), numText.count == 2, let d = digits[numText.first!] {
+                count = d * 10
+            } else if numText.count == 3, numText[numText.index(after: numText.startIndex)] == "十",
+                      let a = digits[numText.first!], let b = digits[numText.last!] {
+                count = a * 10 + b
+            } else {
+                count = nil
+            }
+        }
+        guard let deleteCount = count, (1...50).contains(deleteCount) else { return nil }
+        let cmdLen = spoken[fullRange].count
+        let trailingPunct = max(0, rawObserved.count - spoken.count)
+        return (cmdLen + trailingPunct, deleteCount)
     }
 
     private func editorTextMatches(_ observed: String?, expected: String, target: TypingTarget) -> Bool {
