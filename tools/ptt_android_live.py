@@ -64,7 +64,7 @@ CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
 GROUP_SWITCH_DEBOUNCE_SECONDS = 0.25
-CHANNEL_SWITCH_COALESCE_SECONDS = 0.25
+CHANNEL_SWITCH_COALESCE_SECONDS = 0.85
 SPEAK_STARTED_RE = re.compile(
     r"onSpeakEvent\s*:SpeakEvent\{.*?_groupName='([^']+)'.*?sid=(\d+).*?_speakType=MEMBER_STARTED"
 )
@@ -170,6 +170,15 @@ class GroupFollowMonitor:
                 if member:
                     group_name = member.group(1).strip()
                     ingroup = int(member.group(2))
+                    if ingroup == 0:
+                        with self._lock:
+                            if (
+                                self._pending_switch
+                                and self._pending_switch[1] is None
+                                and self._pending_switch[0].lower() == group_name.lower()
+                            ):
+                                self._pending_switch = None
+                        continue
                     if ingroup >= 1 and self._is_known_target(group_name):
                         now = time.monotonic()
                         with self._lock:
