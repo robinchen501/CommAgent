@@ -15,7 +15,11 @@ apk="$lab/../avd-lab/intercom.apk"
 [[ $(shasum -a 256 "$apk" | awk '{print $1}') == eba795bea228ff5a5d68f228214a3e4af552649f9931506eaae42d49e6c8d6c6 ]]
 device shell cmd connectivity airplane-mode enable
 sleep 2
-offline
+for attempt in {1..10}; do
+  if offline; then break; fi
+  sleep 1
+done
+offline || { echo "No confirmed offline state; aborting before install" >&2; exit 1; }
 device install --no-incremental "$apk"
 offline
 device shell am start -W -n com.ifengyu.intercom/.ui.SplashActivity | grep -E 'Status:|TotalTime:'

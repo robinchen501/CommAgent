@@ -31,13 +31,21 @@ trap '"$adb" -P 5059 kill-server' EXIT
 check_idle
 gpu=${COMMVM_GPU:-host}
 case "$gpu" in host|swiftshader_indirect) ;; *) exit 1 ;; esac
-mem=(-memory 1536)
+ram=${COMMVM_RAM:-1536}
+case "$ram" in 1536|2048|2560) ;; *) echo "unsupported RAM"; exit 1 ;; esac
+mem=(-memory "$ram")
+gfx=()
+case "${COMMVM_NO_VULKAN:-0}" in
+ 0) ;;
+ 1) gfx=(-feature -Vulkan) ;;
+ *) exit 1 ;;
+esac
 case "${COMMVM_LOWRAM:-0}" in
  0) ;;
  1) mem+=(-lowram) ;;
  *) exit 1 ;;
 esac
-nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -gpu "$gpu" -cores 2 "${mem[@]}" >boot.log 2>&1 &
+nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -gpu "$gpu" ${gfx[@]+"${gfx[@]}"} -cores 2 "${mem[@]}" >boot.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; "$adb" -P 5059 kill-server' EXIT
 until [[ $(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
@@ -49,15 +57,18 @@ echo "ready at ${SECONDS}s gpu=$gpu"
 grep '^hw.ramSize' CommVM.avd/hardware-qemu.ini
 grep -E 'Increasing RAM|lower bound' boot.log || true
 device shell 'svc wifi disable; svc data disable; getprop ro.config.low_ram; wm size; wm density; cat /sys/devices/system/cpu/online; grep -E "MemTotal|MemAvailable" /proc/meminfo'
-if [[ ${COMMVM_APP:-0} == 1 ]]; then
- source "$src/offline_app.sh"
-else
+audio_probe() {
 device push "$lab/minbuf35.jar" /data/local/tmp/minbuf.jar
 device shell 'chmod 444 /data/local/tmp/minbuf.jar; CLASSPATH=/data/local/tmp/minbuf.jar app_process /system/bin MinBuffer'
 device install -g "$lab/apk28/route.apk"
 device shell am start -W -n local.routeprobe/.RouteProbe --ei size 320 | grep Status
 sleep 4
 device logcat -d -s RouteProbe:I | grep readSize
+}
+if [[ ${COMMVM_APP:-0} == 1 ]]; then
+ source "$src/offline_app.sh"
+else
+ audio_probe
 fi
 sleep 10
 echo "RSS_KiB CPU_pct"
@@ -74,3 +85,7 @@ done
 vmmap -summary "$pid" 2>/dev/null | grep 'Physical footprint:' || echo "physical footprint unavailable"
 device shell 'grep -E "MemAvailable|SwapFree" /proc/meminfo'
 if [[ ${COMMVM_APP:-0} == 1 ]]; then app_sample; fi
+if [[ ${COMMVM_APP:-0} == 1 && ${COMMVM_POST_AUDIO:-0} == 1 ]]; then
+ offline
+ audio_probe
+fi
