@@ -49,12 +49,16 @@ echo "ready at ${SECONDS}s gpu=$gpu"
 grep '^hw.ramSize' CommVM.avd/hardware-qemu.ini
 grep -E 'Increasing RAM|lower bound' boot.log || true
 device shell 'svc wifi disable; svc data disable; getprop ro.config.low_ram; wm size; wm density; cat /sys/devices/system/cpu/online; grep -E "MemTotal|MemAvailable" /proc/meminfo'
+if [[ ${COMMVM_APP:-0} == 1 ]]; then
+ source "$src/offline_app.sh"
+else
 device push "$lab/minbuf35.jar" /data/local/tmp/minbuf.jar
 device shell 'chmod 444 /data/local/tmp/minbuf.jar; CLASSPATH=/data/local/tmp/minbuf.jar app_process /system/bin MinBuffer'
 device install -g "$lab/apk28/route.apk"
 device shell am start -W -n local.routeprobe/.RouteProbe --ei size 320 | grep Status
 sleep 4
 device logcat -d -s RouteProbe:I | grep readSize
+fi
 sleep 10
 echo "RSS_KiB CPU_pct"
 for i in 1 2 3 4 5; do
@@ -69,3 +73,4 @@ for i in 1 2 3 4 5; do
 done
 vmmap -summary "$pid" 2>/dev/null | grep 'Physical footprint:' || echo "physical footprint unavailable"
 device shell 'grep -E "MemAvailable|SwapFree" /proc/meminfo'
+if [[ ${COMMVM_APP:-0} == 1 ]]; then app_sample; fi
