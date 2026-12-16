@@ -101,10 +101,11 @@ if __name__ == '__main__':
     p.add_argument('feed', type=Path)
     p.add_argument('bindings', type=Path)
     p.add_argument('output', type=Path)
+    p.add_argument('--original', action='store_true', help='use original gain instead of -3 dB')
     args = p.parse_args()
     raw = sys.stdin.buffer.read(262145)
     if len(raw) > 262144:
         p.error('batch too large')
     router, settings = configuration(json.loads(args.bindings.read_text()))
     replay(router,
-           map(json.loads, raw.decode().splitlines()), args.feed.resolve(), args.output, **settings)
+           map(json.loads, raw.decode().splitlines()), args.feed.resolve(), args.output, original=args.original, **settings)

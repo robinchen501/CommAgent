@@ -7,6 +7,7 @@ import tempfile
 import wave
 
 import numpy as np
+from reply_gain import prepare_pcm
 from audit import HEADER, decode, samples
 from decode_opencore import FRAME_SIZES
 
@@ -84,7 +85,7 @@ def analyze(x, y, tags):
 
 
 def attenuate(x):
-    return np.rint(x.astype(float)*10**(-3/20)).astype('<i2')
+    return np.frombuffer(prepare_pcm(x.astype('<i2').tobytes()), '<i2')
 
 
 if __name__ == '__main__':

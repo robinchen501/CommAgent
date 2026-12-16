@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import wave
+from reply_gain import prepare_pcm
 
 
 def replies(lines):
@@ -59,12 +60,12 @@ def render(text, voice="Tingting", rate=180):
         return bytes(3200) + raw + bytes(4000)
 
 
-def run(lines, feed, sink, voice="Tingting", rate=180, limit=180):
+def run(lines, feed, sink, voice="Tingting", rate=180, limit=180, *, original=False):
     # Validate the whole bounded batch before emitting the first reply.
     for index, text in enumerate(list(replies(lines)), 1):
         if len(text) > limit:
             raise ValueError("configured length exceeded")
-        pcm = render(text, voice, rate)
+        pcm = prepare_pcm(render(text, voice, rate), original=original)
         frames = subprocess.run([feed, '--batch'], input=pcm, capture_output=True,
                                 check=True, timeout=10).stdout
         if frames != pcm + bytes(-len(pcm) % 320):
@@ -78,12 +79,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('feed', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--original', action='store_true', help='use original gain instead of -3 dB')
     args = parser.parse_args()
     batch = sys.stdin.buffer.read(262145)
     if len(batch) > 262144:
         parser.error('batch too large')
     with tempfile.TemporaryFile() as sink:
-        run(batch.decode().splitlines(), args.feed.resolve(), sink)
+        run(batch.decode().splitlines(), args.feed.resolve(), sink, original=args.original)
         if not sink.tell():
             parser.error('no eligible replies')
         sink.seek(0)
