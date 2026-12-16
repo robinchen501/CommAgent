@@ -153,3 +153,15 @@ python3 -B resource_probe.py --samples 61 每秒读取一次 ps，默认要求�
     COMMVM_PRESET=balanced COMMVM_APP=1 COMMVM_POST_AUDIO=1 COMMVM_SAMPLES=61 bash smoke.sh --run
 
 本轮只验证忙碌拦截、统计与进程身份，未重启正式实例。下一次用同样的 APP、POST_AUDIO 和 SAMPLES 参数，分别跑默认档和均衡档，对比来宾交换、应用存活、录音完整性及 Mac 资源分布。
+
+### P5 离线回复队列
+
+按 P3 方法编译 feed。在 Apple Silicon Mac 上运行以下命令，输出路径必须不存在，建议使用私有临时目录。
+
+    python3 -B reply_queue.py "$d/feed" "$d/result.pcm" <<'JSON'
+    {"agent":"A","turn_id":"1","role":"assistant","phase":"final_answer","text":"测试完成。"}
+    JSON
+
+上例的 JSON 和结束符执行时需顶格。仅接受手工准备的标准化 JSONL，读到 EOF 后开始处理，不读取真实聊天。每批最多 256 KiB、16 条有效回复，每条清理后最多 180 字符。按 agent 和 turn_id 批内去重，按输入顺序处理。简单 Markdown 清理不提供隐私过滤。使用系统 Tingting 合成文件，afconvert 转为 8 kHz 单声道 PCM16LE，峰值限制为 14000，首尾分别加 200/250 ms 静音。Rust batch 只补末帧，逐字节校验后输出单个私有文件，不覆盖已有路径。不会自动删除用户指定的输出。
+
+python3 -B -m unittest test_reply_queue。实测两个来源、三条事件含一次重复，实际输出 179 和 152 帧，共 105920 字节。未测听感、实时流、晓晓、真实 Agent 适配、群路由或发射。接入前需保留来源和群映射，避免把不同目标的回复发送到同一群。
