@@ -69,3 +69,11 @@ LAB 指向原项目忽略目录 .ptt-runtime/voice-lab 的绝对路径。运行 
 在本目录设置 PYTHONDONTWRITEBYTECODE=1，执行 python3 verify_hal.py 源目录 新补丁路径。校验源文件摘要，核对两个输入调用点一致，用简化结构运行提取的帧数和周期表达式。覆盖倍率 1 和 2，输入 8/16/48 kHz、输出 8/48 kHz。输出使用固定帧数检查周期设置，未测试完整输出链路。仅在主机执行，Android 35 ARM64 仅生成临时 ELF 可重定位对象，随后自动清理。补丁已通过参考源码 git apply --check。
 
 build_hal.sh 仅用于独立 Linux x86_64 Android 15 平台源码树。需要 clang++、Python 3、file、readelf 和已完成 envsetup、lunch 的 ARM64 模拟器产品。源码摘要不匹配必须先审查差异。脚本临时应用候选，调用 Soong 编译 android.hardware.audio@7.1-impl.ranchu，检查输出类型及架构，正常退出时反向应用补丁。未构建 legacy 模块。当前仅验证脚本语法与 macOS 拒绝路径，没有执行 Linux 构建、加载或小米测试。运行前需确认所选产品加载该模块。
+
+### API 35 周期数对照（2026-12-15）
+
+仅在空闲时使用独立空白 AVD，设好 LAB 后执行
+`COMMVM_LOWRAM=1 COMMVM_RAM=2048 COMMVM_PERIOD5=1 COMMVM_PARTITION=system bash smoke.sh --run`。
+将 system 换为 vendor 可做另一组。仅支持已核对摘要的实验 SDK 和支持克隆的 APFS。每次在运行目录克隆一份镜像，只把唯一的 tinyalsa period_count 从 4 改成 5。system 组还需同目录的 SDK 空白加密模板。禁止与 COMMVM_APP=1 同用。
+
+参考代码预测 8 kHz 下 120 帧按 80 的倍数向上取整到 160。分别指定 vendor 和 system 副本，启动配置命中副本，但两组实际均为 HAL 128 帧、活动录音 384 帧，8/16/48 kHz 最小缓冲均为 512/1024/3072 字节。system 组 320 样本每次，2014 ms 读完 16000 样本。运行时 /vendor 来自 dm-4，getprop 未返回周期值。无法确认 HAL 读取了改动，不能据此否定帧对齐假设。下一步在独立平台构建中记录 HAL 实际周期与帧数，先验证加载，再比较静音频谱。本轮未发群语音。
