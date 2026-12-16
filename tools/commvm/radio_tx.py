@@ -1,4 +1,5 @@
 """Single-shot CommVM transport. No retries, no host audio output."""
+from contextlib import contextmanager
 import hashlib
 import re
 import subprocess
@@ -61,7 +62,7 @@ PROBE_SHA = b'3644b05359be6ee6556e0f14d942ca21a1b18968cf434aeddcc36cdfc6e37245'
 REFERENCE_SHA = '5ad312029a30f0a52192ee8af68009338fa7ddcd377bd53e0be2b3a71ffbdf9b'
 
 
-def verify_capture(reference, capture):
+def verify_capture(reference, capture, report=None):
     import numpy as np
     if len(capture) != 8100 + 96000:
         raise ValueError('incomplete probe')
@@ -70,6 +71,8 @@ def verify_capture(reference, capture):
         return samples[:len(samples)//160*160].reshape(-1,160).std(axis=1)
     ref = envelope(reference)
     actual = envelope(capture[8100:])
+    if report is not None:
+        report['peak'] = int(np.abs(np.frombuffer(capture[8100:], '<i2').astype(int)).max())
     if actual.max() < 330 or ref.max() < 330:
         raise ValueError('silent probe')
     windows = np.lib.stride_tricks.sliding_window_view(actual, len(ref))
@@ -80,13 +83,16 @@ def verify_capture(reference, capture):
     aligned = windows[i]
     head = int(np.flatnonzero(ref > 300)[0])
     gain = np.linalg.norm(aligned)/np.linalg.norm(ref)
+    head_ratio = np.linalg.norm(aligned[head:head+10]) / max(1, gain*np.linalg.norm(ref[head:head+10]))
+    if report is not None:
+        report.update(correlation=float(scores[i]), head_ratio=float(head_ratio), gain=float(gain))
     if (not np.isfinite(scores[i]) or scores[i] < .85 or gain < .1 or
-            np.linalg.norm(aligned[head:head+10]) < .7*gain*np.linalg.norm(ref[head:head+10])):
+            head_ratio < .7):
         raise ValueError('weak or mismatched probe')
     return float(scores[i])
 
 
-def preflight(profile, command, adb, send, valid):
+def preflight(profile, command, adb, send, valid, report=None):
     reference = (profile.resolve().parent/'test-minus3.pcm').read_bytes()
     if (hashlib.sha256(reference).hexdigest() != REFERENCE_SHA or
             adb('shell','sha256sum',PROBE).split()[0] != PROBE_SHA):
@@ -103,13 +109,14 @@ def preflight(profile, command, adb, send, valid):
             raw, err = proc.communicate(timeout=3)
             if proc.returncode or b'xruns=0' not in err.splitlines() or not valid():
                 raise RuntimeError('probe failed')
-            return verify_capture(reference, raw)
+            return verify_capture(reference, raw, report)
         finally:
             if proc.poll() is None:
                 proc.kill()
 
 
-def transmit(rt, group, pcm, valid):
+@contextmanager
+def transport(rt, valid):
     import grpc
     sys.path.insert(0, str(rt/'grpc_gen'))
     try:
@@ -127,13 +134,29 @@ def transmit(rt, group, pcm, valid):
         raise ValueError('wrong AVD')
     if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
-    if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
-        raise ValueError('invalid PCM')
     cert = (profile/'cert').read_bytes()
     creds = grpc.ssl_channel_credentials(cert, (profile/'key').read_bytes(), cert)
     with grpc.secure_channel('127.0.0.1:8568', creds, options=[('grpc.enable_retries',0)]) as ch:
         grpc.channel_ready_future(ch).result(timeout=3)
         stub = rpc.EmulatorControllerStub(ch)
+        def inject(pcm):
+            data = bytes(11200)+pcm+bytes(4800)
+            data += bytes(-len(data)%320)
+            fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
+            stream_packets(stub.injectAudio, data,
+                           lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)
+        def idle():
+            if not valid():
+                return False
+            state = adb('shell','cmd appops get com.ifengyu.intercom RECORD_AUDIO')
+            return b'RECORD_AUDIO: allow' in state and b'running' not in state
+        yield profile, command, adb, inject, idle, stub, pb
+
+
+def transmit(rt, group, pcm, valid):
+    if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
+        raise ValueError('invalid PCM')
+    with transport(rt, valid) as (profile, command, adb, inject, idle, stub, pb):
         x,y = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
         if b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus'):
             raise ValueError('wrong activity')
@@ -144,19 +167,8 @@ def transmit(rt, group, pcm, valid):
             state = adb('shell','cmd appops get com.ifengyu.intercom RECORD_AUDIO')
             return any(b'RECORD_AUDIO: allow' in line and b'running' in line
                        for line in state.splitlines())
-        def inject(pcm):
-            data = bytes(11200)+pcm+bytes(4800)
-            data += bytes(-len(data)%320)
-            fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
-            stream_packets(stub.injectAudio, data,
-                           lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)
         if not isolated_music(adb('shell','dumpsys audio')):
             raise ValueError('audio route changed')
-        def idle():
-            if not valid():
-                return False
-            state = adb('shell','cmd appops get com.ifengyu.intercom RECORD_AUDIO')
-            return b'RECORD_AUDIO: allow' in state and b'running' not in state
         try:
             preflight(profile, command, adb, inject, idle)
         except Exception as exc:
