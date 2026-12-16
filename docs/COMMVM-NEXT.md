@@ -1,5 +1,9 @@
 # CommVM 短交接 · 2026-12-16
 
+**最新实机确认 · 15:57 PST**　代码 749f04e，留存标签 `commvm-clear-warmup-20261216`。Robin 确认「可以了 声音清晰完整」。下方阻塞与待验证描述为此前记录。
+
+本地连续 10 次回录通过后，使用 −3 dB 参考句，检测小米录音活跃后等待 300 ms 并复查，再注入。一次授权发话正常松键，唯一新增缓存稳定，6.42 秒，峰值 20336，包络相关 0.9664，归一化句首 0.865。实验入站监听暂停，直接调用实验分支 radio_tx.transmit。尚未验证长时间双向运行，未确认底噪消失。该次授权已用完，不自动重发。
+
 在 `/Users/robin/.codex/worktrees/commvm/duijiangji` 的 `codex/commvm-v044` 分支继续。已包含 v0.4.4 基线 73d926a。先读 AGENTS.md、HANDOFF-PTT-CODEX-MAC.md 和 docs/HANDOFF-COMMVM-XIAOMI.md，检查 git status。主目录另有其他分支在用。
 
 **目标** 恢复 AI 中文语音经 CommVM 回传小米实体对讲机。曾多次清晰，用户选定降 3 dB 版本。保留入站实时听写与 UU 隔离，只用 CommVM emulator-5588，ADB 5059，gRPC 8568。不要启动 5566。
