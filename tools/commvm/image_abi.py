@@ -5,9 +5,6 @@ import io
 from pathlib import Path
 import struct
 
-from dissect.extfs import ExtFS
-from dissect.util.stream import RangeStream
-from elftools.elf.elffile import ELFFile
 from audit import artifact
 
 HAL = '/lib64/hw/android.hardware.audio@7.1-impl.ranchu.so'
@@ -25,6 +22,7 @@ def partition(f, name):
     if digest.hexdigest() != HASHES[name]:
         raise ValueError('unreviewed SDK image: ' + name)
     # Fixed GPT and linear super offsets apply only to these exact hashes.
+    from dissect.util.stream import RangeStream
     if name == 'vendor':
         return RangeStream(f, 1048576, 109051904)
     base = 2097152
@@ -43,6 +41,7 @@ def partition(f, name):
 
 
 def abi(data):
+    from elftools.elf.elffile import ELFFile
     elf = ELFFile(io.BytesIO(data))
     dyn = elf.get_section_by_name('.dynamic')
     needed = {t.needed for t in dyn.iter_tags('DT_NEEDED')}
@@ -70,6 +69,7 @@ def compare(stock, candidate, provider):
 
 
 def main():
+    from dissect.extfs import ExtFS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('sdk', type=Path)
     parser.add_argument('--candidate', nargs=2, metavar=('FILE', 'SHA256'))

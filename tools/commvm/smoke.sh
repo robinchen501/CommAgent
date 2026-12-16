@@ -16,8 +16,14 @@ check_idle() {
  fi
 }
 if [[ ${COMMVM_VERIFY_HAL:-0} == 1 && ${COMMVM_APP:-0} != 0 ]]; then exit 1; fi
+cores=2
 case "${COMMVM_PRESET:-custom}" in
  custom) ;;
+ lean)
+   cores=1
+   export COMMVM_RAM=1536 COMMVM_LOWRAM=1 COMMVM_GPU=host COMMVM_NO_VULKAN=0
+   echo 'lean: 1 vCPU, 1536 MiB, lowram, host, default Vulkan'
+   ;;
  balanced)
    export COMMVM_RAM=2048 COMMVM_LOWRAM=1 COMMVM_GPU=host COMMVM_NO_VULKAN=0
    echo 'balanced: 2048 MiB, lowram, host, default Vulkan'
@@ -86,7 +92,7 @@ if [[ ${COMMVM_QUALITY:-0} == 1 ]]; then
  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -config ssl.cnf -keyout key -out cert 2>ssl.log
  mem+=(-grpc 8568 -grpc-tls-key "$PWD/key" -grpc-tls-cer "$PWD/cert" -grpc-tls-ca "$PWD/cert")
 fi
-nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -gpu "$gpu" ${gfx[@]+"${gfx[@]}"} -cores 2 "${mem[@]}" >boot.log 2>&1 &
+nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -gpu "$gpu" ${gfx[@]+"${gfx[@]}"} -cores "$cores" "${mem[@]}" >boot.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; "$adb" -P 5059 kill-server' EXIT
 until [[ $(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
