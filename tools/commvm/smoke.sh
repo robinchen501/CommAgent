@@ -64,7 +64,18 @@ if [[ ${COMMVM_PERIOD5:-0} == 1 ]]; then
 fi
 if [[ -n ${COMMVM_HAL_DIR:-} ]]; then
  [[ ${COMMVM_VERIFY_HAL:-0} == 1 && ${COMMVM_PERIOD5:-0} == 0 && "$COMMVM_HAL_DIR" == "$lab"/hal-stage.*/images ]] || exit 1
- mem+=(-system "$COMMVM_HAL_DIR/system.img" -vendor "$COMMVM_HAL_DIR/vendor.img")
+ base="$ANDROID_HOME/system-images/android-35/google_apis/arm64-v8a"
+ images="$PWD/isolated-sdk"
+ mkdir "$images"
+ for f in "$base"/*; do
+   case "${f##*/}" in system.img|vendor.img) f="$COMMVM_HAL_DIR/${f##*/}" ;; esac
+   cp -cR "$f" "$images/"
+ done
+ sed -i '' "s|^image.sysdir.1 = .*|image.sysdir.1 = $images/|" CommVM.avd/config.ini
+ if [[ ${COMMVM_UNIT_PERIOD:-0} == 1 ]]; then
+   python3 "$src/unit_period.py" "$images"
+ fi
+ mem+=(-verbose -show-kernel -sysdir "$images")
 fi
 nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -gpu "$gpu" ${gfx[@]+"${gfx[@]}"} -cores 2 "${mem[@]}" >boot.log 2>&1 &
 pid=$!
@@ -83,6 +94,11 @@ if [[ ${COMMVM_PERIOD5:-0} == 1 ]]; then
  device shell 'grep " /vendor " /proc/mounts; getprop ro.hardware.audio.tinyalsa.period_count; lshal 2>/dev/null | grep -m2 audio@7' || true
 fi
 if [[ -n ${COMMVM_HAL_DIR:-} ]]; then
+ opened=$(lsof -nP -p "$pid" -Fn)
+ for disk in system vendor; do
+   grep -Fx "n$images/$disk.img" <<<"$opened" || { echo "Unexpected $disk disk"; exit 1; }
+ done
+ grep -Ei 'verity.*(correct|corrupt|error)|fec.*correct' boot.log | tail -4 || true
  device shell getprop ro.hardware.audio
  device shell 'ps -A | grep -i audio' || true
  device logcat -d | grep -Ei 'impl.ranchu|audio.*(dlopen|cannot link|load.*module)|verity.*(error|corrupt)|CommVMInput' | tail -15 || true

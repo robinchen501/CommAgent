@@ -187,3 +187,13 @@ channel 只用于确认的群切换或失去群信息（group 为 null），不�
 使用 image_abi.py 的 Python 环境执行 python -B stage_hal.py SDK目录 候选库 "$LAB/hal-stage.XXXXXX/images" 候选SHA256。父目录先用 mktemp -d "$LAB/hal-stage.XXXXXX" 创建，替换示例中的随机后缀。目标 images 必须不存在，仅限可克隆的 APFS。原始 SDK 摘要固定，候选长度 285816，末尾补 8 个零字节保留 ext4 文件长度，块 27 和 63 均为零空洞。独立 vendor 与 system 内 vendor 回读一致。候选原始摘要 69cf5e277b392358af3d8d467057fe9bd1ed40e726f54bb2eb0be0a77ce76e10，补齐后 b4bedc4f0cdc718667c15dbdff8e1b3ac79e36f9707dd99dd4f2b5153ca613dd。
 
 空闲时设置 COMMVM_HAL_DIR 为上述 images 绝对路径，COMMVM_VERIFY_HAL=1 COMMVM_PRESET=balanced bash smoke.sh --run。只测空白实例。两次完整冷启动分别读完 16000 点耗时 2023、2161 ms，均为 8 kHz、最小 512 字节、活动 384 点、HAL 128 帧。配置指向副本，主音频接口加载，但访客摘要不可读，未见 CommVMInputV1，运行验收失败。不能由此推定修改无效或验证启动机制。下一步核对模拟器实际磁盘后端与构建产物的源代码对应关系，优先在自建调试镜像中从源头集成模块。未测试音质或发群。
+
+### 修正实际磁盘选择，160 帧加载验证通过
+
+此前 -system 和 -vendor 虽写进 hardware-qemu.ini，lsof 证实运行时打开原始 SDK 两张磁盘。旧 period5 试验也缺乏实际磁盘证据，不宜据此判断属性无效。新流程在每次实验目录克隆完整 SDK 图像目录，指定 image.sysdir.1 和 -sysdir，要求 lsof 同时看到两张副本。用户态摘要权限不足不再阻止探针。需 APFS 及 macOS lsof。
+
+沿用上一节的 COMMVM_HAL_DIR 和 LAB，运行
+
+    COMMVM_UNIT_PERIOD=1 COMMVM_VERIFY_HAL=1 COMMVM_PRESET=balanced bash smoke.sh --run
+
+默认镜像 period_size_multiplier=2，新模块日志显示 2×160、buffer=320，AudioFlinger 160 帧，未通过严格检查。开启上述独立倍率开关只在本次新副本上设为 1，实际日志 CommVMInputV1 rate=8000 frames=160 periods=2 size=80 buffer=160，AudioFlinger 160，最小 640 字节、活动轨道 480 点，50×320 点耗时 2135 ms。16/48 kHz 最小缓冲仍为 1024/3072 字节。倍率为全局实验属性，可能同时影响输出和其他输入，不能直接用于生产。仅验证加载及几何参数，未验证小米客户端音质。后续需对照默认倍率、单倍率下的静音和语音。
