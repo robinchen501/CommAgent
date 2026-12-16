@@ -116,3 +116,15 @@ Mac 已核对清华镜像 manifest 标签、实际 goldfish 提交及补丁。�
 两份独立 PCM 的 160 点结果均低于 .000007，参考 PCM 为零。zero.amr 总 RMS .00000223，来源不明，不作小米实录证据。以上样本并非同次配对。支持存在 40 ms 周期成分，不能由此定位 HAL 或编码器。后续使用相同素材、相同路由，分开核对候选加载、连续录音、缓存及独立接收听感，复用历史 voice_lab 首尾和对齐筛查。禁止将静音或无输出判为修复。
 
 hal 子命令只检查传输摘要、ELF 头与标记，不加载文件。下一步仍需独立镜像集成和 check_runtime.py 验证。无真实候选产物时只做合成头测试。
+
+### API 35 原版模块和候选 ABI 初筛
+
+独立 Python 环境安装 dissect.extfs==3.14 和 pyelftools==0.32。SDK_DIR 指向含 system.img 和 vendor.img 的原始 API 35 google_apis/arm64-v8a 目录。无需开模拟器。
+
+    python -B image_abi.py "$SDK_DIR"
+    python -B image_abi.py "$SDK_DIR" --candidate "$SO" "$SERVER_SHA256"
+    python -B -m unittest test_image_abi
+
+先核对整镜像摘要，再只读解析指定版本 GPT 中的 standalone vendor 和 super 内的线性 vendor。两处 /lib64/hw/android.hardware.audio@7.1-impl.ranchu.so 均为 285824 字节，SHA256 为 9c5be55ecdc4209f0c9f433b40efb5b62ac16e6626fb1f4af7c7193fd47e52ce，直接依赖 19 个。两处 /lib64/libtinyalsav2.so 也逐字节一致，均导出 pcm_get_buffer_size。无法仅凭相同内容判定实际运行时挂载哪份。
+
+候选还须通过 audit.py 的摘要、头和标记检查，SONAME 与依赖集合不变、公开导出不缺失、新增强导入仅允许上述缓冲查询。符号按名称筛查，未验证版本、调用约定、链接器命名空间或镜像加载。真实编译产物仍待验证。工具不加载库、不写镜像、不操作 ADB。
