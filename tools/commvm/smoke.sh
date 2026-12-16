@@ -62,6 +62,10 @@ if [[ ${COMMVM_PERIOD5:-0} == 1 ]]; then
  if [[ $partition == system ]]; then cp -c -n "$ANDROID_HOME/system-images/android-35/google_apis/arm64-v8a/encryptionkey.img" "$PWD/encryptionkey.img"; fi
  mem+=("-$partition" "$PWD/period5.img")
 fi
+if [[ -n ${COMMVM_HAL_DIR:-} ]]; then
+ [[ ${COMMVM_VERIFY_HAL:-0} == 1 && ${COMMVM_PERIOD5:-0} == 0 && "$COMMVM_HAL_DIR" == "$lab"/hal-stage.*/images ]] || exit 1
+ mem+=(-system "$COMMVM_HAL_DIR/system.img" -vendor "$COMMVM_HAL_DIR/vendor.img")
+fi
 nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -gpu "$gpu" ${gfx[@]+"${gfx[@]}"} -cores 2 "${mem[@]}" >boot.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; "$adb" -P 5059 kill-server' EXIT
@@ -77,6 +81,12 @@ device shell 'svc wifi disable; svc data disable; getprop ro.config.low_ram; wm 
 if [[ ${COMMVM_PERIOD5:-0} == 1 ]]; then
  grep 'Partition.initPath.*period5.img' CommVM.avd/hardware-qemu.ini
  device shell 'grep " /vendor " /proc/mounts; getprop ro.hardware.audio.tinyalsa.period_count; lshal 2>/dev/null | grep -m2 audio@7' || true
+fi
+if [[ -n ${COMMVM_HAL_DIR:-} ]]; then
+ device shell getprop ro.hardware.audio
+ device shell 'ps -A | grep -i audio' || true
+ device logcat -d | grep -Ei 'impl.ranchu|audio.*(dlopen|cannot link|load.*module)|verity.*(error|corrupt)|CommVMInput' | tail -15 || true
+ device shell sha256sum /vendor/lib64/hw/android.hardware.audio@7.1-impl.ranchu.so || echo "Guest digest unavailable"
 fi
 audio_probe() {
 device push "$lab/minbuf35.jar" /data/local/tmp/minbuf.jar
@@ -95,7 +105,7 @@ echo "$active"
 sleep 3
 if [[ ${COMMVM_VERIFY_HAL:-0} == 1 ]]; then
  device logcat -d -T "$since" -s RouteProbe:I | grep readSize
- { echo "$active"; device logcat -d -T "$since" | grep -F 'CommVMInputV1 rate='; } | python3 "$src/check_runtime.py"
+ { echo "$active"; device logcat -d -T "$since" | grep -F 'CommVMInputV1 rate=' | tee /dev/stderr; } | python3 "$src/check_runtime.py"
 else
  device logcat -d -s RouteProbe:I | grep readSize
 fi
@@ -105,7 +115,7 @@ if [[ ${COMMVM_APP:-0} == 1 ]]; then
 else
  audio_probe
 fi
-if [[ ${COMMVM_PERIOD5:-0} == 1 ]]; then exit 0; fi
+if [[ ${COMMVM_PERIOD5:-0} == 1 || -n ${COMMVM_HAL_DIR:-} ]]; then exit 0; fi
 sleep 10
 if [[ -n ${COMMVM_SAMPLES:-} ]]; then
  python3 -B "$src/resource_probe.py" --samples "$COMMVM_SAMPLES" --pid "$pid"

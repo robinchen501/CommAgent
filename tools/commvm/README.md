@@ -181,3 +181,9 @@ channel 只用于确认的群切换或失去群信息（group 为 null），不�
 ### 双向语音设置
 
 实验版侧栏「双向语音」默认关闭。保存到 App 同级 .ptt-runtime/reply-plan.json，使用客户端 id 映射完整群名，独立于入站关键词。将此文件作为 routed_reply.py 的第二个位置参数替代 bindings.json，离线批处理会读取开关、音色、语速、长度与绑定。旧数组参数仍供手工测试，不受 App 开关控制。未连接真实聊天或发射。macOS 需已安装对应中文声音。配置和输出仅留本机。
+
+### 首次候选镜像试验
+
+使用 image_abi.py 的 Python 环境执行 python -B stage_hal.py SDK目录 候选库 "$LAB/hal-stage.XXXXXX/images" 候选SHA256。父目录先用 mktemp -d "$LAB/hal-stage.XXXXXX" 创建，替换示例中的随机后缀。目标 images 必须不存在，仅限可克隆的 APFS。原始 SDK 摘要固定，候选长度 285816，末尾补 8 个零字节保留 ext4 文件长度，块 27 和 63 均为零空洞。独立 vendor 与 system 内 vendor 回读一致。候选原始摘要 69cf5e277b392358af3d8d467057fe9bd1ed40e726f54bb2eb0be0a77ce76e10，补齐后 b4bedc4f0cdc718667c15dbdff8e1b3ac79e36f9707dd99dd4f2b5153ca613dd。
+
+空闲时设置 COMMVM_HAL_DIR 为上述 images 绝对路径，COMMVM_VERIFY_HAL=1 COMMVM_PRESET=balanced bash smoke.sh --run。只测空白实例。两次完整冷启动分别读完 16000 点耗时 2023、2161 ms，均为 8 kHz、最小 512 字节、活动 384 点、HAL 128 帧。配置指向副本，主音频接口加载，但访客摘要不可读，未见 CommVMInputV1，运行验收失败。不能由此推定修改无效或验证启动机制。下一步核对模拟器实际磁盘后端与构建产物的源代码对应关系，优先在自建调试镜像中从源头集成模块。未测试音质或发群。
