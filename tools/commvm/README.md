@@ -197,3 +197,14 @@ channel 只用于确认的群切换或失去群信息（group 为 null），不�
     COMMVM_UNIT_PERIOD=1 COMMVM_VERIFY_HAL=1 COMMVM_PRESET=balanced bash smoke.sh --run
 
 默认镜像 period_size_multiplier=2，新模块日志显示 2×160、buffer=320，AudioFlinger 160 帧，未通过严格检查。开启上述独立倍率开关只在本次新副本上设为 1，实际日志 CommVMInputV1 rate=8000 frames=160 periods=2 size=80 buffer=160，AudioFlinger 160，最小 640 字节、活动轨道 480 点，50×320 点耗时 2135 ms。16/48 kHz 最小缓冲仍为 1024/3072 字节。倍率为全局实验属性，可能同时影响输出和其他输入，不能直接用于生产。仅验证加载及几何参数，未验证小米客户端音质。后续需对照默认倍率、单倍率下的静音和语音。
+
+### 2026-12-15 空白 AVD 音质对照
+
+使用 COMMVM_PRESET=balanced COMMVM_QUALITY=1 bash smoke.sh --run 测原版。候选组额外设置上一节的 COMMVM_HAL_DIR、COMMVM_UNIT_PERIOD=1 和 COMMVM_VERIFY_HAL=1。需本地 Git 对象 6dc4371 的 check.py、clip_check.py、实验 runtime 的 venv、grpc_gen、OpenCORE、live-codec 和 36080 点 test.pcm。仅限单实例空白 AVD。通过本地双向 TLS gRPC 注入，确认无默认网络后才开始，禁止与 COMMVM_APP 同用。每组静音一次、晓晓三次，逐轮采集 6 秒 AAudio MIC 及同源 MediaCodec AMR-NB，300 帧模式 6，逐轮检查 40 ms 周期和首尾。临时音频不留存。
+
+| HAL | 静音 MIC RMS | 静音 AMR RMS | 三次 AMR 包络相关 | 语音 AMR 交替 RMS 最大值 |
+|---|---:|---:|---|---:|
+| 160 帧 2×80 | .0000312 | .0000611 | .9905 / .9782 / .9667 | .0000020 |
+| 128 帧原版 | .0000234 | .0000596 | .9939 / .9852 / .9984 | .0000000 |
+
+八轮均通过，日志 xruns=0。原版同样未复现小米缓存的周期干扰，不能证明更换 HAL 修复了问题。包络相关不代表听感或字准确率。仅比较独立探针，下一步优先找小米本地录音或离线预览的同源数据，不能用模拟结果替代群回传验收。

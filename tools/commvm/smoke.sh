@@ -77,6 +77,15 @@ if [[ -n ${COMMVM_HAL_DIR:-} ]]; then
  fi
  mem+=(-verbose -show-kernel -sysdir "$images")
 fi
+if [[ ${COMMVM_QUALITY:-0} == 1 ]]; then
+ [[ ${COMMVM_APP:-0} == 0 ]] || exit 1
+ ! lsof -nPiTCP:8568 -sTCP:LISTEN >/dev/null || exit 1
+ git -C "$src/../.." archive 6dc4371 tools/voice_lab/{check,clip_check}.py | tar xf -
+ export LAB="$lab" LAB_TLS="$PWD"
+ printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n' > ssl.cnf
+ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -config ssl.cnf -keyout key -out cert 2>ssl.log
+ mem+=(-grpc 8568 -grpc-tls-key "$PWD/key" -grpc-tls-cer "$PWD/cert" -grpc-tls-ca "$PWD/cert")
+fi
 nice -n 10 "$ANDROID_HOME/emulator/emulator" -avd CommVM -port 5588 -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -gpu "$gpu" ${gfx[@]+"${gfx[@]}"} -cores 2 "${mem[@]}" >boot.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; "$adb" -P 5059 kill-server' EXIT
@@ -130,6 +139,10 @@ if [[ ${COMMVM_APP:-0} == 1 ]]; then
  source "$src/offline_app.sh"
 else
  audio_probe
+fi
+if [[ ${COMMVM_QUALITY:-0} == 1 ]]; then
+ "$lab/../venv/bin/python" -Bu "$src/quality_trial.py"
+ exit 0
 fi
 if [[ ${COMMVM_PERIOD5:-0} == 1 || -n ${COMMVM_HAL_DIR:-} ]]; then exit 0; fi
 sleep 10
