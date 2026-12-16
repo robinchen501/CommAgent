@@ -26,6 +26,10 @@ def button(xml, group):
     return (left+right)//2, (top+bottom)//2
 
 
+# AppOps can become active before the microphone actually consumes PCM.
+CAPTURE_WARMUP = .30
+
+
 def hold(touch, recording, inject, valid, timeout=2):
     if not valid() or recording() or not valid():
         raise RuntimeError('busy or cancelled')
@@ -34,7 +38,14 @@ def hold(touch, recording, inject, valid, timeout=2):
         end = time.monotonic()+timeout
         while valid() and time.monotonic() < end:
             if recording():
-                if valid() and time.monotonic() < end:
+                ready = time.monotonic() + CAPTURE_WARMUP
+                if ready >= end:
+                    break
+                while time.monotonic() < ready:
+                    if not valid():
+                        raise RuntimeError('stopped')
+                    time.sleep(.02)
+                if valid() and recording() and valid() and time.monotonic() < end:
                     inject()
                     return
                 break
@@ -102,7 +113,7 @@ def preflight(profile, command, adb, send, valid, report=None):
     with subprocess.Popen(command+['shell','-T',PROBE], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         try:
-            time.sleep(.3)
+            time.sleep(CAPTURE_WARMUP)
             if proc.poll() is not None or not valid():
                 raise RuntimeError('probe unavailable')
             send(reference)

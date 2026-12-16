@@ -5,9 +5,23 @@ from radio_tx import button, hold
 class RadioTests(unittest.TestCase):
     def test_ready(self):
         edges = []
-        states = iter([False, False, True])
+        states = iter([False, False, True, True])
         hold(edges.append, lambda:next(states), lambda:edges.append('audio'), lambda:True)
         self.assertEqual(edges, [200,'audio',0])
+
+    def test_capture_must_stay_active(self):
+        edges = []
+        states = iter([False, True, False])
+        with self.assertRaises(RuntimeError):
+            hold(edges.append, lambda:next(states), self.fail, lambda:True)
+        self.assertEqual(edges, [200, 0])
+
+    def test_cancel_during_warmup(self):
+        edges = []
+        valid = iter([True, True, True, False])
+        with self.assertRaisesRegex(RuntimeError, 'stopped'):
+            hold(edges.append, lambda:bool(edges), self.fail, lambda:next(valid))
+        self.assertEqual(edges, [200, 0])
 
     def test_timeout_and_cancel(self):
         edges = []
