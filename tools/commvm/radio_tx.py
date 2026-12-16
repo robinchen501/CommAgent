@@ -41,6 +41,19 @@ def hold(touch, recording, inject, valid, timeout=2):
         touch(0)
 
 
+def isolated_music(dump):
+    # In single-AVD mode scrcpy is the active sink. Muting the entire
+    # stream here would silence incoming speech. Require speaker index zero.
+    music = dump.split(b'- STREAM_MUSIC:', 1)
+    if len(music) != 2:
+        return False
+    block = music[1].split(b'\n- STREAM_', 1)[0]
+    if re.search(rb'(?m)^\s*Muted: true\s*$', block):
+        return True
+    return bool(re.search(rb'(?m)^\s*Devices: remote_submix\(8000\)\s*$', block)
+                and re.search(rb'(?m)^\s*Current:.*?\b2 \(speaker\): 0(?:,|$)', block))
+
+
 def transmit(rt, group, pcm, valid):
     import grpc
     sys.path.insert(0, str(rt/'grpc_gen'))
@@ -57,7 +70,7 @@ def transmit(rt, group, pcm, valid):
             '-P','5059','-s','emulator-5588',*args], timeout=4, stderr=subprocess.DEVNULL)
     if adb('emu','avd','name').splitlines()[0] != b'CommVM':
         raise ValueError('wrong AVD')
-    if b'Muted: true' not in adb('shell','dumpsys audio').split(b'- STREAM_MUSIC:')[1][:60]:
+    if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
     if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
         raise ValueError('invalid PCM')
@@ -95,4 +108,6 @@ def transmit(rt, group, pcm, valid):
                     raise RuntimeError('stopped')
                 time.sleep(.03)
             call.result()
+        if not isolated_music(adb('shell','dumpsys audio')):
+            raise ValueError('audio route changed')
         hold(touch, recording, inject, valid)

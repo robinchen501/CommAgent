@@ -24,7 +24,7 @@ import shutil
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / ".ptt-runtime"
 TARGETS_FILE = RUNTIME / "targets.json"
-LAB = RUNTIME / "avd-lab"
+LAB = RUNTIME / "voice-lab/api35"
 
 
 def _resolve_adb():
@@ -43,8 +43,7 @@ def _resolve_adb():
 
 LAB_ADB = _resolve_adb()
 SCRCPY_SERVER = RUNTIME / "scrcpy/scrcpy-server-v3.3.4"
-LAB_PORT = "5039"
-LAB_SERIAL = "emulator-5566"
+from ptt_group_channel import LAB_PORT, LAB_SERIAL
 
 # scrcpy raw audio: 48 kHz, stereo, signed 16-bit little-endian (4 bytes per stereo frame).
 FRAME_SAMPLES = 960  # 20 ms
@@ -392,7 +391,7 @@ def scrcpy_raw_pcm_stream():
                 candidate.close()
             time.sleep(0.15)
         if stream is None:
-            raise RuntimeError("未能从 emulator-5566 建立 scrcpy 实时 PCM 流")
+            raise RuntimeError("未能从 emulator-5588 建立 scrcpy 实时 PCM 流")
         yield stream, bytearray(initial)
     finally:
         if stream is not None:
@@ -424,7 +423,7 @@ def drain_raw_frames(stream, raw_pending, timeout=0.05):
     if readable:
         chunk = stream.recv(32768)
         if not chunk:
-            raise RuntimeError("emulator-5566 实时 PCM 连接已断开")
+            raise RuntimeError("emulator-5588 实时 PCM 连接已断开")
         raw_pending.extend(chunk)
     frames = []
     while len(raw_pending) >= RAW_FRAME_BYTES:
@@ -495,7 +494,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             udp.connect(("127.0.0.1", 47811))
             pre_roll = deque(maxlen=PRE_ROLL_FRAMES)
             active_streak = 0
-            print("READY · Android 35 实时取音（emulator-5566 → Telemic），等待群语音", flush=True)
+            print("READY · Android 35 实时取音（emulator-5588 → Telemic），等待群语音", flush=True)
 
             while not stopping.is_set():
                 if app_message(0) == "END":

@@ -28,3 +28,12 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(button(xml,'A'),(30,40))
         with self.assertRaises(ValueError):
             button(xml,'B')
+
+    def test_single_vm_audio_guard(self):
+        from radio_tx import isolated_music
+        data = (b'- STREAM_MUSIC:\n   Muted: false\n   Current: 2 (speaker): 0, 40000000 (default): 5\n'
+                b'   Devices: remote_submix(8000)\n- STREAM_ALARM:\n   Muted: true\n')
+        self.assertTrue(isolated_music(data))
+        for unsafe in (data.replace(b': 0,', b': 1,'), data.replace(b'8000)', b'8000), speaker(2)'),
+                       data.replace(b'remote_submix(8000)', b'speaker(2)'), b''):
+            self.assertFalse(isolated_music(unsafe))

@@ -90,3 +90,9 @@ Robin 在原版和 −3 dB 多轮实机对比后选定 −3 dB。最后一次该
 - P4：监听完成记录限制 256 条。smoke.sh 新增 COMMVM_PRESET=lean，仅用于空闲隔离实验，申请 1 核 1536 MiB lowram，保留 balanced。未启动负载对照，不将申请值当作 RSS。
 - P5：独立工作树下 .ptt-runtime 使用独立设置、avd-lab/use-live 和共享排他锁，依赖指向本机 venv、SDK、scrcpy、grpc_gen、lib 和本次实验 voice-lab/tx-profile。只在已确认原有 5566 入站稳定且独立 5588 具备静音、登录、群名、麦克风双层授权、定制 HAL 和本机双向 TLS 8568 后试用。检查 openssl x509 -in .ptt-runtime/voice-lab/tx-profile/cert -noout -dates。本轮证书 2026-12-17 07:28:21 UTC 到期，届时按实验启动流程配对更新服务端和客户端，勿关闭证书验证。端口探测不证明握手成功。
 - 经用户明确同意后在「双向语音」开启生成和本次发射，绑定 Codex 完整群名及指定聊天 UUID，保存后点「启动」。默认不发射，停止后需重新开启保存。先仅测试一条非敏感短回复，核对句首、停顿、回声、松键和 UU 隔离。未获新授权不发消息。用完停止监听，退出实验 App，不动正式包。
+
+## 2026-12-16 单机修正（取代上文双实例要求）
+
+实验版启动、停止、查群、scrcpy 和回传统一使用 CommVM 5588 / ADB 5059 / mTLS 8568。不要再启动 PTTRealtime 5566，也不要用 launchctl submit 启动模拟器，后者退出后会被重新拉起。实验版沿用 avd-lab/use-live 作为功能开关，实际 AVD 从 voice-lab/tx-profile 的真实目录读取，SDK 位于其父目录 api35/sdk，保留自定义 images、-no-audio 和双向证书。未配置时禁止回退至生产实例。
+
+已核对 CommVM、codex 群与 scrcpy PCM 帧。单机收音期间 Android 采用 remote_submix，不能强制静音整个媒体流。回传前检查全局媒体静音或仅 remote_submix 且扬声器索引零，其他路由拒发。未做在线双向语音测试。实验 App 仍需在界面核对目标客户端，当前群名不代表一定选中了 Codex 客户端。

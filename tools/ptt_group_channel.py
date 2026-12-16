@@ -18,7 +18,7 @@ LAB_USE_LIVE = RUNTIME / "avd-lab/use-live"
 
 
 def _resolve_lab_adb():
-    candidates = [RUNTIME / "avd-lab/sdk/platform-tools/adb"]
+    candidates = [RUNTIME / "voice-lab/api35/sdk/platform-tools/adb"]
     for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
         val = os.environ.get(env_key)
         if val:
@@ -32,8 +32,8 @@ def _resolve_lab_adb():
 
 
 LAB_ADB = _resolve_lab_adb()
-LAB_PORT = "5039"
-LAB_SERIAL = "emulator-5566"
+LAB_PORT = "5059"
+LAB_SERIAL = "emulator-5588"
 PACKAGE = "com.ifengyu.intercom"
 RESOURCE = PACKAGE + ":id/"
 DUMP = """p=/data/local/tmp/ptt-channel-$$.xml
@@ -214,7 +214,7 @@ def read_lab_channel():
         if attempt < 2:
             time.sleep(0.6)
     if not found:
-        return {"detail": f"未连接到 Android 35 实验模拟器（{LAB_SERIAL}）"}
+        return {"detail": f"未连接到 CommVM（{LAB_SERIAL}）"}
     title = None
     for attempt in range(2):
         try:

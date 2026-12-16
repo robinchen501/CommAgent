@@ -2238,29 +2238,12 @@ struct SettingsView: View {
 
     private nonisolated static func resolveAndroidSDK() -> (sdk: URL, avdHome: URL, userHome: URL?)? {
         let fm = FileManager.default
-        let lab = projectRoot.appendingPathComponent(".ptt-runtime/avd-lab")
-        let labSDK = lab.appendingPathComponent("sdk")
-        if fm.isExecutableFile(atPath: labSDK.appendingPathComponent("platform-tools/adb").path)
-            || fm.isExecutableFile(atPath: labSDK.appendingPathComponent("emulator/emulator").path) {
-            return (labSDK, lab.appendingPathComponent("avd"), lab)
-        }
-        let env = ProcessInfo.processInfo.environment
-        var sdkCandidates: [URL] = []
-        for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-            if let path = env[key], !path.isEmpty {
-                sdkCandidates.append(URL(fileURLWithPath: path))
-            }
-        }
-        sdkCandidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Android/sdk"))
-        let defaultAVD = env["ANDROID_AVD_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".android/avd")
-        for sdk in sdkCandidates {
-            if fm.isExecutableFile(atPath: sdk.appendingPathComponent("platform-tools/adb").path)
-                || fm.isExecutableFile(atPath: sdk.appendingPathComponent("emulator/emulator").path) {
-                return (sdk, defaultAVD, nil)
-            }
-        }
-        return nil
+        let lab = projectRoot.appendingPathComponent(".ptt-runtime/voice-lab")
+        let profile = lab.appendingPathComponent("tx-profile").resolvingSymlinksInPath()
+        let sdk = profile.deletingLastPathComponent().appendingPathComponent("api35/sdk")
+        guard fm.isExecutableFile(atPath: sdk.appendingPathComponent("platform-tools/adb").path),
+              fm.fileExists(atPath: profile.appendingPathComponent("CommVM.ini").path) else { return nil }
+        return (sdk, profile, nil)
     }
 
     private nonisolated static func runLabADB(_ args: [String]) -> String? {
@@ -2269,7 +2252,7 @@ struct SettingsView: View {
         guard FileManager.default.isExecutableFile(atPath: adb.path) else { return nil }
         let task = Process()
         task.executableURL = adb
-        task.arguments = ["-P", "5039", "-s", "emulator-5566"] + args
+        task.arguments = ["-P", "5059", "-s", "emulator-5588"] + args
         let output = Pipe()
         task.standardOutput = output
         task.standardError = FileHandle.nullDevice
@@ -2336,7 +2319,7 @@ struct SettingsView: View {
     private func launchAndroidEmulator() {
         guard !launchingEmulator else { return }
         guard let resolved = Self.resolveAndroidSDK() else {
-            groupChannel = GroupChannel(detail: "未找到 Android SDK（请运行 ./tools/setup.sh --install-avd 或安装 Android Studio）")
+            groupChannel = GroupChannel(detail: "未找到 CommVM 配置，请检查 voice-lab/tx-profile 和 API 35 SDK")
             return
         }
         let emulator = resolved.sdk.appendingPathComponent("emulator/emulator")
@@ -2344,12 +2327,22 @@ struct SettingsView: View {
             groupChannel = GroupChannel(detail: "未找到 Android 模拟器二进制（\(emulator.path)）")
             return
         }
+        let profile = resolved.avdHome
+        let key = profile.appendingPathComponent("key").path
+        let cert = profile.appendingPathComponent("cert").path
+        let images = profile.appendingPathComponent("images").path
+        guard [key, cert, images].allSatisfy({ FileManager.default.isReadableFile(atPath: $0) }) else {
+            groupChannel = GroupChannel(detail: "缺少 CommVM 镜像或证书")
+            return
+        }
         launchingEmulator = true
         let task = Process()
         task.executableURL = emulator
         task.arguments = [
-            "-avd", "PTTRealtime", "-port", "5566", "-no-audio",
-            "-no-boot-anim", "-gpu", "swiftshader_indirect"
+            "-avd", "CommVM", "-port", "5588", "-no-snapshot", "-no-audio",
+            "-no-boot-anim", "-no-sim", "-gpu", "host", "-cores", "2",
+            "-memory", "2048", "-lowram", "-sysdir", images, "-grpc", "8568",
+            "-grpc-tls-key", key, "-grpc-tls-cer", cert, "-grpc-tls-ca", cert
         ]
         var env = ProcessInfo.processInfo.environment
         env["ANDROID_HOME"] = resolved.sdk.path
@@ -2358,8 +2351,8 @@ struct SettingsView: View {
         if let userHome = resolved.userHome {
             env["ANDROID_USER_HOME"] = userHome.path
         }
-        env["ANDROID_ADB_SERVER_PORT"] = "5039"
-        env["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:5039"
+        env["ANDROID_ADB_SERVER_PORT"] = "5059"
+        env["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:5059"
         task.environment = env
         task.standardInput = FileHandle.nullDevice
         task.standardOutput = FileHandle.nullDevice
@@ -2373,8 +2366,13 @@ struct SettingsView: View {
         }
         Task {
             var booted = false
-            for _ in 0..<25 {
+            for _ in 0..<45 {
                 try? await Task.sleep(for: .seconds(2))
+                if !task.isRunning {
+                    groupChannel = GroupChannel(detail: "CommVM 启动退出，请检查 5588 端口和证书")
+                    launchingEmulator = false
+                    return
+                }
                 let boot = await Task.detached(priority: .utility) {
                     Self.runLabADB(["shell", "getprop", "sys.boot_completed"])?
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2795,7 +2793,7 @@ struct SettingsView: View {
         let ready = route.ready(requiresInput: requiresInput)
         return VStack(spacing: 14) {
             card("连接状态", icon: "link") {
-                Toggle("使用 Android 35 实时取音（无外放）", isOn: Binding(
+                Toggle("使用 CommVM 实时取音（无外放）", isOn: Binding(
                     get: { androidLiveEnabled },
                     set: { setAndroidLiveMode($0) }
                 ))
@@ -2806,10 +2804,10 @@ struct SettingsView: View {
                         || (groupChannel.detail?.contains("打开小米对讲机群聊") == true)
                     let emulatorStatus = launchingEmulator
                         ? "正在启动并打开对讲机…"
-                        : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接 · emulator-5566" : "未连接"))
+                        : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接 · emulator-5588" : "未连接"))
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("Android 35 实时模拟器")
+                            Text("CommVM 收发模拟器")
                             Spacer()
                             Label(emulatorStatus, systemImage: emulatorConnected ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(emulatorConnected ? Color.green : .secondary)
@@ -3109,7 +3107,7 @@ struct SettingsView: View {
                     .disabled(!plan.enabled || session.running)
                 if session.armReplies {
                     TextField("接收 PTT 提问的 Codex 聊天 UUID", text: $targetChat)
-                    Text("保存后点「启动」。仅回传本次对讲提交的 Codex 最终回复。需要 Android 实时入站和独立 CommVM。")
+                    Text("保存后点「启动」。仅回传本次对讲提交的 Codex 最终回复。仅使用 CommVM 5588 收发。")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("轻柔降低停顿底噪（实验）", isOn: Binding(
                         get: { plan.soften ?? false }, set: { plan.soften = $0 }))
