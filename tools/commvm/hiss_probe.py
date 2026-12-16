@@ -78,7 +78,12 @@ def analyze(x, y, tags):
     quiet[1:-1] = np.maximum.reduce([ref[:-2], ref[1:-1], ref[2:]]) < 30
     quiet[:active[0]+1] = False
     quiet[active[-1]:] = False
-    return dict(offset_ms=i*20, correlation=round(float(scores[i]), 4),
+    # Normalize by whole-sentence gain, not the selected output level.
+    gain = np.linalg.norm(aligned) / np.linalg.norm(a)
+    head = slice(active[0], active[0]+10)
+    ratio = np.linalg.norm(aligned[head]) / (gain*np.linalg.norm(a[head]))
+    return dict(head_200ms=round(float(ratio), 3), weak_head=bool(ratio < .7),
+                offset_ms=i*20, correlation=round(float(scores[i]), 4),
                 speech=stats(aligned[active]), pause=stats(aligned[quiet]),
                 before=stats(b[:i]), after=stats(b[i+len(a):]),
                 by_mode={str(m): stats(b[tags == m]) for m in (6, 8, 15)})
