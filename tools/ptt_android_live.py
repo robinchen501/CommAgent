@@ -92,10 +92,12 @@ class GroupFollowMonitor:
         self._last_stop_at = 0.0
         self._last_stop_group = None
         self._current_group_event = None  # (group_name, monotonic_ts)
-        self._completed_sids = set()
+        self._completed_sids = deque(maxlen=256)
         self._last_switch_at = 0.0
         self._active_group = None
         self._last_press_sid = None
+        self.reply_muted = None
+        self._reply_sid = None
         self._targets_mtime = None
         self._keywords = ("codex", "antigravity")
         self._proc = None
@@ -144,8 +146,11 @@ class GroupFollowMonitor:
                     group_name, sid = match.group(1).strip(), match.group(2)
                     now = time.monotonic()
                     with self._lock:
+                        if self.reply_muted == group_name:
+                            continue
                         if sid != self._last_press_sid:
                             self._last_press_sid = sid
+                            self._reply_sid = sid
                             self._pending_press = (group_name, sid, now)
                         if self._is_known_target(group_name):
                             self._pending_switch = (group_name, sid, now)
@@ -159,12 +164,15 @@ class GroupFollowMonitor:
                 done = CACHE_DONE_RE.search(line)
                 if done:
                     with self._lock:
-                        self._completed_sids.add(done.group(1))
+                        self._completed_sids.append(done.group(1))
                     continue
                 curr = CURRENT_GROUP_RE.search(line)
                 if curr:
                     with self._lock:
-                        self._current_group_event = (curr.group(1).strip(), time.monotonic())
+                        channel = curr.group(1).strip()
+                        if self._active_group != channel:
+                            self._reply_sid = None
+                        self._current_group_event = (channel, time.monotonic())
                     continue
                 member = MEMBER_LIST_RE.search(line)
                 if member:
@@ -192,6 +200,12 @@ class GroupFollowMonitor:
                     continue
         except OSError:
             pass
+
+    def reply_current(self, group, sid):
+        with self._lock:
+            return (self._active_group == group and self._reply_sid == sid
+                    and not self._stop.is_set() and self._thread.is_alive()
+                    and (not self._pending_switch or self._pending_switch[0] == group))
 
     def set_active_group(self, group_name):
         with self._lock:
@@ -419,7 +433,7 @@ def drain_raw_frames(stream, raw_pending, timeout=0.05):
     return frames
 
 
-def wait_for_app_draining(stream, raw_pending, stopping, seconds, capture_frames=None):
+def wait_for_app_draining(stream, raw_pending, stopping, seconds, capture_frames=None, bridge=None):
     """Wait for PTT App reply while continuously draining scrcpy so TCP never stalls."""
     deadline = time.monotonic() + seconds
     while not stopping.is_set() and time.monotonic() < deadline:
@@ -428,6 +442,10 @@ def wait_for_app_draining(stream, raw_pending, stopping, seconds, capture_frames
                 mono, pcm, rms = s16_stereo_to_f32_mono(raw)
                 capture_frames.append((mono, pcm, rms))
         message = app_message(0)
+        if message and message.startswith("OK:"):
+            if bridge:
+                bridge.submitted(message[3:])
+            return True
         if message in ("OK", "SKIP", "NO_TEXT"):
             return message == "OK"
     return False
@@ -453,7 +471,21 @@ def strip_leading_chime_frames(frames):
 
 def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_frames_limit, max_frames_limit):
     monitor = GroupFollowMonitor().start()
+    bridge = None
     try:
+        if os.environ.get("COMMVM_ARMED"):
+            from commvm.live_reply import load_bridge
+            bridge = load_bridge(RUNTIME, stopping, monitor, os.environ["COMMVM_ARMED"])
+            if bridge:
+                try:
+                    cert = RUNTIME / "voice-lab/tx-profile/cert"
+                    subprocess.run(["/usr/bin/openssl","x509","-checkend","60","-noout","-in",str(cert)],
+                                   check=True,timeout=2,capture_output=True)
+                    with socket.create_connection(("127.0.0.1",8568),timeout=.3):
+                        print("CommVM 已绑定 · 发射前将复核设备与群名",flush=True)
+                except (OSError, subprocess.SubprocessError):
+                    print("CommVM 发射端未连接或证书失效 · 仅保留入站，准备好后重启监听",flush=True)
+                    bridge = None
         current_group = read_lab_channel().get("name")
         monitor.set_active_group(current_group)
         with scrcpy_raw_pcm_stream() as (stream, raw_pending), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -468,8 +500,18 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             while not stopping.is_set():
                 if app_message(0) == "END":
                     pass
+                if bridge:
+                    if bridge.busy(current_group):
+                        monitor.reply_muted = current_group
+                        pre_roll.clear()
+                        active_streak = 0
+                        drain_raw_frames(stream, raw_pending, timeout=.05)
+                        continue
+                    monitor.reply_muted = None
                 switch_req = monitor.pop_switch_request(current_group)
                 if switch_req is not None:
+                    if bridge:
+                        bridge.cancel()
                     target_group, first_sid = switch_req
                     monitor.set_active_group(target_group)
                     switch_started_at = time.monotonic()
@@ -540,6 +582,8 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                 if triggered_reason is None or stopping.is_set():
                     continue
 
+                if bridge:
+                    bridge.begin(current_group, press_event)
                 first_audio_at = time.monotonic()
                 print(triggered_reason, flush=True)
                 print("PTT_HANDSFREE_BEGIN", flush=True)
@@ -647,11 +691,13 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         print("PTT_DIRECT_END_EMPTY" if voiced_frames < 12 else "PTT_DIRECT_END", flush=True)
 
                 if not stopping.is_set():
-                    if not wait_for_app_draining(stream, raw_pending, stopping, 18.0):
+                    if not wait_for_app_draining(stream, raw_pending, stopping, 18.0, bridge=bridge):
                         print("豆包未确认写入 · 监听继续", flush=True)
                     else:
                         print("Android 35 实时取音已待命 · 等待下一段群语音", flush=True)
     finally:
+        if bridge:
+            bridge.close()
         monitor.close()
 
 

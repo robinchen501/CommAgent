@@ -8,7 +8,10 @@ import subprocess
 import sys
 import tempfile
 import wave
-from reply_gain import prepare_pcm
+if __package__:
+    from .reply_gain import prepare_pcm
+else:
+    from reply_gain import prepare_pcm
 
 
 def replies(lines):

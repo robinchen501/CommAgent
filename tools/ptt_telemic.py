@@ -108,6 +108,8 @@ def wait_for_app(stopping, seconds):
     deadline = time.monotonic() + seconds
     while not stopping.is_set() and time.monotonic() < deadline:
         message = app_message(0.2)
+        if message and message.startswith("OK:"):
+            return True
         if message in ("OK", "SKIP", "NO_TEXT"):
             return message == "OK"
     return False

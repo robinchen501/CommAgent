@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ApplicationServices
 import Carbon
 import CoreAudio
@@ -923,6 +924,9 @@ final class TestSession: ObservableObject {
 
     private var typingTarget: TypingTarget?
     private var staleAntigravityDraft: (staleAX: String, actual: String)?
+    @Published var armReplies = false
+    var savedReplyHash: String?
+    private var replyDigest: String?
     private var directInput: FileHandle?
     private var typingTask: Task<Void, Never>?
     private var draftSnapshot: DraftSnapshot?
@@ -1069,6 +1073,18 @@ final class TestSession: ObservableObject {
 
         let task = Process()
         let pipe = Pipe()
+        replyDigest = nil
+        var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "COMMVM_ARMED")
+        if armReplies && typing != nil && handsFree {
+            guard let savedReplyHash,
+                  FileManager.default.fileExists(atPath: root.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path) else {
+                status = "回传需要保存绑定并启用 Android 实时入站"
+                return
+            }
+            env["COMMVM_ARMED"] = savedReplyHash
+        }
+        task.environment = env
         task.executableURL = launcher
         task.currentDirectoryURL = root
         var mode = manualDictation ? ["--transcript-stdin"] : ["--seconds", String(thread == nil && typing == nil ? seconds : 0)]
@@ -1177,6 +1193,8 @@ final class TestSession: ObservableObject {
                 self.transcriptInput = nil
                 self.process = nil
                 self.running = false
+                self.armReplies = false
+                self.savedReplyHash = nil
                 self.inputMode = nil
             }
         }
@@ -1316,7 +1334,8 @@ final class TestSession: ObservableObject {
     }
 
     private func replyToCapture(_ ok: Bool, unchanged: Bool = false) {
-        let response = ok ? "OK" : (unchanged ? "NO_TEXT" : "SKIP")
+        defer { replyDigest = nil }
+        let response = ok && replyDigest != nil ? "OK:" + (replyDigest ?? "") : ok ? "OK" : (unchanged ? "NO_TEXT" : "SKIP")
         try? directInput?.write(contentsOf: Data((response + "\n").utf8))
     }
 
@@ -1934,6 +1953,10 @@ final class TestSession: ObservableObject {
         guard !Task.isCancelled, !stopping, target.isFocused, verifiedAfterRemoval else { return }
         if bodyExists {
             let pressed = target.press(36)
+            if pressed && armReplies && target.targetApp?.isCodex == true {
+                let message = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+                replyDigest = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+            }
             status = pressed ? "已清除结束词并按回车" : "未能按回车"
             if pressed {
                 savedDraft = nil
@@ -3039,6 +3062,9 @@ struct SettingsView: View {
         var voice = "Tingting"
         var rate = 180
         var limit = 100
+        var live: Bool?
+        var chat: String?
+        var soften: Bool?
         var groups: [String: String] = [:]
     }
     @State private var plan = ReplyPlan()
@@ -3056,6 +3082,8 @@ struct SettingsView: View {
     private func savePlan() {
         do {
             var saved = plan
+            saved.live = session.armReplies
+            saved.chat = formalTarget
             saved.groups = [:]
             for item in targets {
                 let group = (plan.groups[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3063,7 +3091,9 @@ struct SettingsView: View {
             }
             let url = Self.planURL
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(saved).write(to: url, options: .atomic)
+            let data = try JSONEncoder().encode(saved)
+            try data.write(to: url, options: .atomic)
+            session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             planStatus = "已保存到本机"
         } catch { planStatus = "保存失败，请检查目录权限" }
     }
@@ -3071,12 +3101,19 @@ struct SettingsView: View {
         VStack(spacing: 14) {
             card("自动回复", icon: "arrow.left.arrow.right") {
                 HStack {
-                    Toggle("启用离线自动回复", isOn: $plan.enabled).toggleStyle(.switch)
+                    Toggle("生成语音回复", isOn: $plan.enabled).toggleStyle(.switch)
                     Spacer()
-                    Label("仅离线", systemImage: "speaker.slash").foregroundStyle(.secondary)
+                    Label("−3 dB", systemImage: "waveform").foregroundStyle(.secondary)
                 }
-                Text("仅供离线队列生成语音文件。尚未接入实时聊天，不会外放或向群发射。")
-                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("允许向绑定群自动发射（本次启动）", isOn: $session.armReplies)
+                    .disabled(!plan.enabled || session.running)
+                if session.armReplies {
+                    TextField("接收 PTT 提问的 Codex 聊天 UUID", text: $targetChat)
+                    Text("保存后点「启动」。仅回传本次对讲提交的 Codex 最终回复。需要 Android 实时入站和独立 CommVM。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("轻柔降低停顿底噪（实验）", isOn: Binding(
+                        get: { plan.soften ?? false }, set: { plan.soften = $0 }))
+                }
                 Divider()
                 Picker("中文音色", selection: $plan.voice) {
                     Text("婷婷").tag("Tingting")
@@ -3110,11 +3147,20 @@ struct SettingsView: View {
                     Spacer()
                     Text(planStatus).font(.caption)
                     Button("保存设置") { savePlan() }.buttonStyle(.borderedProminent)
-                        .disabled(invalidRoute || !loadedPlan)
+                        .disabled(invalidRoute || !loadedPlan || session.running ||
+                            (session.armReplies && (!plan.enabled || formalTarget == nil ||
+                            (plan.groups["codex"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)))
                 }
             }
         }
-        .onChange(of: plan) { _ in planStatus = "" }
+        .disabled(session.running)
+        .onChange(of: session.armReplies) { _ in session.savedReplyHash = nil; planStatus = "" }
+        .onChange(of: plan) { _ in
+            session.savedReplyHash = nil
+            planStatus = ""
+            if !plan.enabled { session.armReplies = false }
+        }
+        .onChange(of: targetChat) { _ in session.savedReplyHash = nil; planStatus = "" }
         .onAppear {
             guard !loadedPlan else { return }
             do {

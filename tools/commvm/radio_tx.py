@@ -51,7 +51,7 @@ def transmit(rt, group, pcm, valid):
         sys.path.pop(0)
     lab = rt/'voice-lab'
     # Bind the exact isolated instance, never auto-pick the first connected device.
-    profile = lab/'handset.OrTjFQ'
+    profile = lab/'tx-profile'
     def adb(*args):
         return subprocess.check_output([str(lab/'api35/sdk/platform-tools/adb'),
             '-P','5059','-s','emulator-5588',*args], timeout=4, stderr=subprocess.DEVNULL)

@@ -1,0 +1,103 @@
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from commvm.live_reply import Bridge, digest, follow, load_bridge
+
+
+def events(text='完成'):
+    def event(kind, **kw):
+        return dict(type='event_msg',payload=dict(type=kind,turn_id='a',**kw))
+    def msg(role, text, phase=None):
+        kind = 'input_text' if role=='user' else 'output_text'
+        return dict(type='response_item',payload=dict(type='message',role=role,phase=phase,
+                    content=[dict(text=text,type=kind)]))
+    return [event('task_started'),msg('user','测试'),msg('assistant','稍等','commentary'),
+            msg('assistant',text,'final_answer'),event('task_complete',last_agent_message=text)]
+
+
+class LiveTests(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.rt = Path(d.name)
+        self.path = self.rt/'chat.jsonl'
+        self.path.write_text('old\n')
+        self.plan = dict(enabled=True,live=True,voice='Tingting',limit=100,rate=180,
+                         groups={'codex':'A'},chat='a'*36)
+        self.stop = threading.Event()
+        self.monitor = Mock()
+        self.bridge = Bridge(self.rt,self.stop,self.monitor,self.plan)
+        self.addCleanup(self.bridge.close)
+
+    def test_matching(self):
+        self.assertEqual(follow(events(),digest('测试')),'完成')
+        self.assertIsNone(follow(events(),digest('其他')))
+        for rows in (events()[:-1],events()[:2]+events(),events()[:3]+events()[4:]):
+            self.assertIsNone(follow(rows,digest('测试')))
+        rows = events()
+        rows[-1]['payload']['turn_id']='b'
+        self.assertIsNone(follow(rows,digest('测试')))
+
+    def test_config_pin(self):
+        data = json.dumps(self.plan).encode()
+        (self.rt/'reply-plan.json').write_bytes(data)
+        self.assertIsNone(load_bridge(self.rt,self.stop,self.monitor,'bad'))
+        self.assertIsNotNone(load_bridge(self.rt,self.stop,self.monitor,hashlib.sha256(data).hexdigest()))
+
+    def prepare(self):
+        with patch('commvm.live_reply.rollout',return_value=self.path):
+            self.bridge.begin('A',('A','sid',0))
+        with self.path.open('a') as f:
+            for row in events():
+                print(json.dumps(row),file=f)
+        with patch('commvm.live_reply.render',return_value=b'\x10\x27'*1600):
+            self.bridge.submitted(digest('测试'))
+            self.bridge.worker.join(2)
+        self.assertIsNotNone(self.bridge.ready)
+
+    def test_cancel_before_send(self):
+        self.prepare()
+        self.monitor.reply_current.return_value=False
+        self.assertFalse(self.bridge.busy('A'))
+        self.assertIsNone(self.bridge.ready)
+
+    def test_cancel_after_switch(self):
+        self.prepare()
+        self.assertFalse(self.bridge.busy('B'))
+        self.assertFalse(self.bridge.busy('A'))
+
+    def test_half_duplex(self):
+        self.prepare()
+        entered = threading.Event()
+        def mock_send(rt,group,pcm,valid):
+            self.assertEqual(group,'A')
+            self.assertTrue(valid())
+            self.assertEqual(int.from_bytes(pcm[:2],'little'),7079)
+            entered.set()
+            self.stop.wait(1)
+        with patch('commvm.live_reply.transmit',side_effect=mock_send) as send:
+            self.assertTrue(self.bridge.busy('A'))
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(self.bridge.busy('A'))
+            self.stop.set()
+            self.bridge.worker.join(1)
+            self.assertTrue(self.bridge.busy('A'))
+            self.assertFalse(send.call_args.args[-1]())
+            send.assert_called_once()
+
+    def test_stop_after_render(self):
+        self.prepare()
+        self.stop.set()
+        self.assertFalse(self.bridge.busy('A'))
+
+    def test_missing_press(self):
+        self.bridge.begin('A',None)
+        self.bridge.submitted(digest('测试'))
+        self.assertIsNone(self.bridge.worker)
