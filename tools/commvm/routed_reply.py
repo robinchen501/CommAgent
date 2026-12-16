@@ -59,12 +59,27 @@ class Router:
         return self.group in self.routes and token == (self.group, self.epoch)
 
 
-def replay(router, events, feed, output):
+def configuration(value):
+    if isinstance(value, list):
+        return Router(value), {}
+    if value.get('enabled') is not True:
+        raise ValueError('offline replies disabled')
+    voice, rate, limit = (value[k] for k in ('voice','rate','limit'))
+    if voice not in ('Tingting','Eddy (中文（中国大陆）)') or type(rate) != int or not 120 <= rate <= 240:
+        raise ValueError('invalid voice settings')
+    if type(limit) != int or not 20 <= limit <= 180 or not value['groups']:
+        raise ValueError('invalid reply limit or missing groups')
+    return Router((g,a) for a,g in value['groups'].items()), dict(voice=voice,rate=rate,limit=limit)
+
+
+def replay(router, events, feed, output, **settings):
     # Prevalidate all events. Never mix distinct turns in a single PCM file.
     jobs = []
     for event in events:
         job = router.accept(event)
         if job:
+            if len(next(replies([json.dumps(job[1])]))) > settings.get('limit', 180):
+                raise ValueError('configured length exceeded')
             jobs.append(job)
         if len(jobs) > 16:
             raise ValueError('batch limit')
@@ -75,7 +90,7 @@ def replay(router, events, feed, output):
     for i, ((group, epoch), event) in enumerate(jobs):
         filename = f'{i:02}.pcm'
         with (output/filename).open('xb') as sink:
-            run([json.dumps(event)], feed, sink)
+            run([json.dumps(event)], feed, sink, **settings)
         manifest.append(dict(file=filename, group=group, epoch=epoch, agent=name(event['agent'])))
     # Historical replay only. The manifest is never a live send authorization.
     (output/'routes.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -90,5 +105,6 @@ if __name__ == '__main__':
     raw = sys.stdin.buffer.read(262145)
     if len(raw) > 262144:
         p.error('batch too large')
-    replay(Router(json.loads(args.bindings.read_text())),
-           map(json.loads, raw.decode().splitlines()), args.feed.resolve(), args.output)
+    router, settings = configuration(json.loads(args.bindings.read_text()))
+    replay(router,
+           map(json.loads, raw.decode().splitlines()), args.feed.resolve(), args.output, **settings)

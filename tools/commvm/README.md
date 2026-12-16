@@ -177,3 +177,7 @@ python3 -B routed_reply.py "$d/feed" bindings.json 新输出目录 < events.json
 channel 只用于确认的群切换或失去群信息（group 为 null），不要用轮询心跳代替。每次事件清除未完成轮次，切回原群也不会复活旧请求。start 必须由可信入站适配器携带原始群与唯一轮次。仅同一批内去重。按回复到达时的状态回放历史，单条独立 PCM，routes.json 最后生成，含本机群映射，勿提交。离线实测两群输出 117 和 119 帧，跨群迟到的一条被丢弃。
 
 本工具不接收真实 Agent 或 ADB 事件。回放文件不用于直接发射。真实接入需在合成完成和发送前再次检查 Router.current，失去群信息或切换时中止，且不能仅凭同名群授权。运行 python3 -B -m unittest test_routed_reply test_reply_queue。
+
+### 双向语音设置
+
+实验版侧栏「双向语音」默认关闭。保存到 App 同级 .ptt-runtime/reply-plan.json，使用客户端 id 映射完整群名，独立于入站关键词。将此文件作为 routed_reply.py 的第二个位置参数替代 bindings.json，离线批处理会读取开关、音色、语速、长度与绑定。旧数组参数仍供手工测试，不受 App 开关控制。未连接真实聊天或发射。macOS 需已安装对应中文声音。配置和输出仅留本机。

@@ -38,3 +38,15 @@ class TestRouter(unittest.TestCase):
         for pair in [['codex','B'], ['Muse','a']]:
             with self.assertRaises(ValueError):
                 Router([['Codex','A'], pair])
+
+class PlanTest(unittest.TestCase):
+    def test_settings(self):
+        from routed_reply import configuration
+        plan = dict(enabled=True, voice='Tingting', rate=180, limit=100, groups={'A':'群一'})
+        router, options = configuration(plan)
+        self.assertEqual(router.routes, {'群一':'a'})
+        self.assertEqual(options['limit'], 100)
+        for change in [dict(enabled=False), dict(rate=250), dict(limit=1), dict(voice='unknown'),
+                       dict(groups={}), dict(groups={'a':'群一','b':'群一 '})]:
+            with self.assertRaises(ValueError):
+                configuration(dict(plan, **change))

@@ -36,11 +36,11 @@ def replies(lines):
         yield text
 
 
-def render(text):
+def render(text, voice="Tingting", rate=180):
     with tempfile.TemporaryDirectory() as folder:
         src, audio, wav = [Path(folder)/name for name in ('in.txt','out.aiff','out.wav')]
         src.write_text(text, encoding='utf-8')
-        subprocess.run(['/usr/bin/say','-v','Tingting','-f',src,'-o',audio],
+        subprocess.run(['/usr/bin/say','-v',voice,'-r',str(rate),'-f',src,'-o',audio],
                        check=True, timeout=30, capture_output=True)
         subprocess.run(['/usr/bin/afconvert','-f','WAVE','-d','LEI16@8000','-c','1',audio,wav],
                        check=True, timeout=15, capture_output=True)
@@ -59,10 +59,12 @@ def render(text):
         return bytes(3200) + raw + bytes(4000)
 
 
-def run(lines, feed, sink):
+def run(lines, feed, sink, voice="Tingting", rate=180, limit=180):
     # Validate the whole bounded batch before emitting the first reply.
     for index, text in enumerate(list(replies(lines)), 1):
-        pcm = render(text)
+        if len(text) > limit:
+            raise ValueError("configured length exceeded")
+        pcm = render(text, voice, rate)
         frames = subprocess.run([feed, '--batch'], input=pcm, capture_output=True,
                                 check=True, timeout=10).stdout
         if frames != pcm + bytes(-len(pcm) % 320):

@@ -2132,6 +2132,7 @@ struct SettingsView: View {
         case connection = "连接与音频"
         case parameters = "转写参数"
         case shortcuts = "语音快捷指令"
+        case replies = "双向语音"
         case log = "测试日志"
 
         var icon: String {
@@ -2139,6 +2140,7 @@ struct SettingsView: View {
             case .connection: return "link"
             case .parameters: return "slider.horizontal.3"
             case .shortcuts: return "bolt"
+            case .replies: return "waveform.and.mic"
             case .log: return "text.alignleft"
             }
         }
@@ -2498,6 +2500,7 @@ struct SettingsView: View {
                             case .connection: connection
                             case .parameters: parameters
                             case .shortcuts: shortcuts
+                            case .replies: replySettings
                             case .log: EmptyView()
                             }
                         }
@@ -3029,6 +3032,98 @@ struct SettingsView: View {
             }
         }
         .disabled(session.running)
+    }
+
+    private struct ReplyPlan: Codable, Equatable {
+        var enabled = false
+        var voice = "Tingting"
+        var rate = 180
+        var limit = 100
+        var groups: [String: String] = [:]
+    }
+    @State private var plan = ReplyPlan()
+    @State private var planStatus = ""
+    @State private var loadedPlan = false
+    private static var planURL: URL {
+        projectRoot.appendingPathComponent(".ptt-runtime/reply-plan.json")
+    }
+    private var invalidRoute: Bool {
+        let names = targets.compactMap { plan.groups[$0.id] }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return Set(names).count != names.count || (plan.enabled && names.isEmpty)
+    }
+    private func savePlan() {
+        do {
+            var saved = plan
+            saved.groups = [:]
+            for item in targets {
+                let group = (plan.groups[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !group.isEmpty { saved.groups[item.id] = group }
+            }
+            let url = Self.planURL
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(saved).write(to: url, options: .atomic)
+            planStatus = "已保存到本机"
+        } catch { planStatus = "保存失败，请检查目录权限" }
+    }
+    private var replySettings: some View {
+        VStack(spacing: 14) {
+            card("自动回复", icon: "arrow.left.arrow.right") {
+                HStack {
+                    Toggle("启用离线自动回复", isOn: $plan.enabled).toggleStyle(.switch)
+                    Spacer()
+                    Label("仅离线", systemImage: "speaker.slash").foregroundStyle(.secondary)
+                }
+                Text("仅供离线队列生成语音文件。尚未接入实时聊天，不会外放或向群发射。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Divider()
+                Picker("中文音色", selection: $plan.voice) {
+                    Text("婷婷").tag("Tingting")
+                    Text("Eddy").tag("Eddy (中文（中国大陆）)")
+                }
+                HStack {
+                    Text("语速")
+                    Slider(value: Binding(get: { Double(plan.rate) }, set: { plan.rate = Int($0) }),
+                           in: 120...240, step: 10)
+                    Text("\(plan.rate) 词/分").monospacedDigit()
+                }
+                Stepper("回复上限  \(plan.limit) 字", value: $plan.limit, in: 20...180, step: 10)
+                Text("超过上限时停止本批生成，避免截断回复。").font(.caption).foregroundStyle(.secondary)
+            }
+            card("回话群绑定", icon: "person.2") {
+                Text("填写完整群名，每个群只能绑定一个客户端。留空不回复。")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(targets) { item in
+                    HStack {
+                        Text(item.label).frame(width: 120, alignment: .leading)
+                        TextField("完整群名", text: Binding(get: { plan.groups[item.id] ?? "" },
+                            set: { plan.groups[item.id] = $0 }))
+                    }
+                }
+                if invalidRoute {
+                    Text("请检查群名是否重复，启用时至少填写一个群。").foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("管理客户端…") { showTargetManager = true }
+                        .disabled(session.running || session.selectingTypingTarget)
+                    Spacer()
+                    Text(planStatus).font(.caption)
+                    Button("保存设置") { savePlan() }.buttonStyle(.borderedProminent)
+                        .disabled(invalidRoute || !loadedPlan)
+                }
+            }
+        }
+        .onChange(of: plan) { _ in planStatus = "" }
+        .onAppear {
+            guard !loadedPlan else { return }
+            do {
+                if FileManager.default.fileExists(atPath: Self.planURL.path) {
+                    plan = try JSONDecoder().decode(ReplyPlan.self, from: Data(contentsOf: Self.planURL))
+                }
+                loadedPlan = true
+            } catch { planStatus = "无法读取原设置，已禁止覆盖" }
+        }
     }
 
     private var shortcuts: some View {
