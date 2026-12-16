@@ -21,4 +21,5 @@ artifact="$ANDROID_PRODUCT_OUT/vendor/lib64/hw/$mod.so"
 test -s "$artifact"
 readelf -h "$artifact" | grep -E 'Machine:.*AArch64'
 readelf -h "$artifact" | grep -E 'Type:.*DYN'
+grep -aFq 'CommVMInputV1 rate=' "$artifact"
 sha256sum "$artifact"

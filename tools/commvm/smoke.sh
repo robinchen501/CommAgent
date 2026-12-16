@@ -15,6 +15,7 @@ check_idle() {
    return 2
  fi
 }
+if [[ ${COMMVM_VERIFY_HAL:-0} == 1 && ${COMMVM_APP:-0} != 0 ]]; then exit 1; fi
 check_idle
 for port in 5059 5588 5589; do
  if lsof -nPiTCP:$port -sTCP:LISTEN >/dev/null; then echo "port $port busy"; exit 1; fi
@@ -73,11 +74,23 @@ audio_probe() {
 device push "$lab/minbuf35.jar" /data/local/tmp/minbuf.jar
 device shell 'chmod 444 /data/local/tmp/minbuf.jar; CLASSPATH=/data/local/tmp/minbuf.jar app_process /system/bin MinBuffer'
 device install -g "$lab/apk28/route.apk"
+local since
+if [[ ${COMMVM_VERIFY_HAL:-0} == 1 ]]; then
+ since=$(device shell date +%s.%3N | tr -d '\r')
+ [[ $since =~ ^[0-9]+[.][0-9]{3}$ ]] || return 1
+fi
 device shell am start -W -n local.routeprobe/.RouteProbe --ei size 320 | grep Status
 sleep 1
-device shell dumpsys media.audio_flinger | awk '/^Input thread/{p=1} p && /HAL frame count|Sample rate:|Standby:/{print} /FrmCnt FrmRdy Sil/{p=0}'
+local active
+active=$(device shell dumpsys media.audio_flinger | awk '/^Input thread/{p=1} p && /HAL frame count|Sample rate:|Standby:/{print} /FrmCnt FrmRdy Sil/{p=0}')
+echo "$active"
 sleep 3
-device logcat -d -s RouteProbe:I | grep readSize
+if [[ ${COMMVM_VERIFY_HAL:-0} == 1 ]]; then
+ device logcat -d -T "$since" -s RouteProbe:I | grep readSize
+ { echo "$active"; device logcat -d -T "$since" | grep -F 'CommVMInputV1 rate='; } | python3 "$src/check_runtime.py"
+else
+ device logcat -d -s RouteProbe:I | grep readSize
+fi
 }
 if [[ ${COMMVM_APP:-0} == 1 ]]; then
  source "$src/offline_app.sh"

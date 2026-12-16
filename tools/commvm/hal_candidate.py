@@ -27,6 +27,16 @@ def build(src, dest):
                                {condition} ? 2 : talsa::pcmGetPcmPeriodSettings().periodCount,''')
     talsa = talsa.replace(setting, setting[6:] + '''
     if (!isOut && sampleRateHz == 8000) periodSettings.periodCount = 2;''')
+    end = '    return pcm;'
+    if talsa.count(end) != 1:
+        raise ValueError('unexpected PCM success path')
+    talsa = talsa.replace(end, """
+    if (!isOut && sampleRateHz == 8000) {
+        ALOGI("CommVMInputV1 rate=%zu frames=%zu periods=%u size=%u buffer=%u",
+              sampleRateHz, frameCount, unsigned(pcm_config.period_count),
+              unsigned(pcm_config.period_size), unsigned(::pcm_get_buffer_size(pcmRaw)));
+    }
+""" + end)
     # Compile the reference implementation's arithmetic in isolation.
     funcs = [re.search(r'size_t '+name+r'\([^)]*\) \{.*?\n\}',util,re.S).group()
              for name in ('align','getBufferSizeFrames')]

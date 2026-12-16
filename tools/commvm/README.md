@@ -77,3 +77,9 @@ build_hal.sh 仅用于独立 Linux x86_64 Android 15 平台源码树。需要 cl
 将 system 换为 vendor 可做另一组。仅支持已核对摘要的实验 SDK 和支持克隆的 APFS。每次在运行目录克隆一份镜像，只把唯一的 tinyalsa period_count 从 4 改成 5。system 组还需同目录的 SDK 空白加密模板。禁止与 COMMVM_APP=1 同用。
 
 参考代码预测 8 kHz 下 120 帧按 80 的倍数向上取整到 160。分别指定 vendor 和 system 副本，启动配置命中副本，但两组实际均为 HAL 128 帧、活动录音 384 帧，8/16/48 kHz 最小缓冲均为 512/1024/3072 字节。system 组 320 样本每次，2014 ms 读完 16000 样本。运行时 /vendor 来自 dm-4，getprop 未返回周期值。无法确认 HAL 读取了改动，不能据此否定帧对齐假设。下一步在独立平台构建中记录 HAL 实际周期与帧数，先验证加载，再比较静音频谱。本轮未发群语音。
+
+### 8 kHz 候选模块运行判据
+
+build_hal.sh 会核对产物中的 CommVMInputV1 字符串。需另行将构建产物集成到独立实验镜像，脚本不会安装模块。仅在空闲、空白实验机上执行 `COMMVM_VERIFY_HAL=1 bash smoke.sh --run`。使用设备时钟截取 RouteProbe 启动后的日志。要求一次成功的 PCM prepare、两个 80 帧周期、tinyalsa 报告的缓冲 160 帧，同时 AudioFlinger 仅有一个活动输入且为 8 kHz / 160 帧。倍率 2、重复打开、缺失标记或其他输入同时存在均拒绝通过。标记不包含音频或群信息。
+
+本机仅运行 python3 -B -m unittest test_runtime、表达式编译及补丁检查。未编译完整模块，未实测设备日志。即使运行判据通过仍需独立检查录音频谱。
