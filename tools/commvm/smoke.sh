@@ -16,6 +16,14 @@ check_idle() {
  fi
 }
 if [[ ${COMMVM_VERIFY_HAL:-0} == 1 && ${COMMVM_APP:-0} != 0 ]]; then exit 1; fi
+case "${COMMVM_PRESET:-custom}" in
+ custom) ;;
+ balanced)
+   export COMMVM_RAM=2048 COMMVM_LOWRAM=1 COMMVM_GPU=host COMMVM_NO_VULKAN=0
+   echo 'balanced: 2048 MiB, lowram, host, default Vulkan'
+   ;;
+ *) echo "unsupported preset" >&2; exit 1 ;;
+esac
 check_idle
 for port in 5059 5588 5589; do
  if lsof -nPiTCP:$port -sTCP:LISTEN >/dev/null; then echo "port $port busy"; exit 1; fi
@@ -99,6 +107,9 @@ else
 fi
 if [[ ${COMMVM_PERIOD5:-0} == 1 ]]; then exit 0; fi
 sleep 10
+if [[ -n ${COMMVM_SAMPLES:-} ]]; then
+ python3 -B "$src/resource_probe.py" --samples "$COMMVM_SAMPLES" --pid "$pid"
+fi
 echo "RSS_KiB CPU_pct"
 for i in 1 2 3 4 5; do
  ps -p "$pid" -o rss=,%cpu=
