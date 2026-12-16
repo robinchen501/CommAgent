@@ -1,4 +1,5 @@
 """Single-shot CommVM transport. No retries, no host audio output."""
+import hashlib
 import re
 import subprocess
 import sys
@@ -55,6 +56,59 @@ def isolated_music(dump):
                 and re.search(rb'(?m)^\s*Current:.*?\b2 \(speaker\): 0(?:,|$)', block))
 
 
+PROBE = '/data/local/tmp/commvm-local-probe-0849'
+PROBE_SHA = b'3644b05359be6ee6556e0f14d942ca21a1b18968cf434aeddcc36cdfc6e37245'
+REFERENCE_SHA = '5ad312029a30f0a52192ee8af68009338fa7ddcd377bd53e0be2b3a71ffbdf9b'
+
+
+def verify_capture(reference, capture):
+    import numpy as np
+    if len(capture) != 8100 + 96000:
+        raise ValueError('incomplete probe')
+    def envelope(data):
+        samples = np.frombuffer(data, '<i2').astype(float)
+        return samples[:len(samples)//160*160].reshape(-1,160).std(axis=1)
+    ref = envelope(reference)
+    actual = envelope(capture[8100:])
+    if actual.max() < 330 or ref.max() < 330:
+        raise ValueError('silent probe')
+    windows = np.lib.stride_tricks.sliding_window_view(actual, len(ref))
+    centered = windows - windows.mean(axis=1, keepdims=True)
+    r = ref - ref.mean()
+    scores = np.sum(centered*r, axis=1) / np.maximum(1, np.linalg.norm(centered,axis=1)*np.linalg.norm(r))
+    i = int(scores.argmax())
+    aligned = windows[i]
+    head = int(np.flatnonzero(ref > 300)[0])
+    gain = np.linalg.norm(aligned)/np.linalg.norm(ref)
+    if (not np.isfinite(scores[i]) or scores[i] < .85 or gain < .1 or
+            np.linalg.norm(aligned[head:head+10]) < .7*gain*np.linalg.norm(ref[head:head+10])):
+        raise ValueError('weak or mismatched probe')
+    return float(scores[i])
+
+
+def preflight(profile, command, adb, send, valid):
+    reference = (profile.resolve().parent/'test-minus3.pcm').read_bytes()
+    if (hashlib.sha256(reference).hexdigest() != REFERENCE_SHA or
+            adb('shell','sha256sum',PROBE).split()[0] != PROBE_SHA):
+        raise ValueError('unknown probe')
+    if not valid():
+        raise RuntimeError('busy')
+    with subprocess.Popen(command+['shell','-T',PROBE], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            time.sleep(.3)
+            if proc.poll() is not None or not valid():
+                raise RuntimeError('probe unavailable')
+            send(reference)
+            raw, err = proc.communicate(timeout=3)
+            if proc.returncode or b'xruns=0' not in err.splitlines() or not valid():
+                raise RuntimeError('probe failed')
+            return verify_capture(reference, raw)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def transmit(rt, group, pcm, valid):
     import grpc
     sys.path.insert(0, str(rt/'grpc_gen'))
@@ -66,9 +120,9 @@ def transmit(rt, group, pcm, valid):
     lab = rt/'voice-lab'
     # Bind the exact isolated instance, never auto-pick the first connected device.
     profile = lab/'tx-profile'
+    command = [str(lab/'api35/sdk/platform-tools/adb'), '-P','5059','-s','emulator-5588']
     def adb(*args):
-        return subprocess.check_output([str(lab/'api35/sdk/platform-tools/adb'),
-            '-P','5059','-s','emulator-5588',*args], timeout=4, stderr=subprocess.DEVNULL)
+        return subprocess.check_output(command+list(args), timeout=4, stderr=subprocess.DEVNULL)
     if adb('emu','avd','name').splitlines()[0] != b'CommVM':
         raise ValueError('wrong AVD')
     if not isolated_music(adb('shell','dumpsys audio')):
@@ -90,7 +144,7 @@ def transmit(rt, group, pcm, valid):
             state = adb('shell','cmd appops get com.ifengyu.intercom RECORD_AUDIO')
             return any(b'RECORD_AUDIO: allow' in line and b'running' in line
                        for line in state.splitlines())
-        def inject():
+        def inject(pcm):
             data = bytes(11200)+pcm+bytes(4800)
             data += bytes(-len(data)%320)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
@@ -98,7 +152,23 @@ def transmit(rt, group, pcm, valid):
                            lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)
         if not isolated_music(adb('shell','dumpsys audio')):
             raise ValueError('audio route changed')
-        hold(touch, recording, inject, valid)
+        def idle():
+            if not valid():
+                return False
+            state = adb('shell','cmd appops get com.ifengyu.intercom RECORD_AUDIO')
+            return b'RECORD_AUDIO: allow' in state and b'running' not in state
+        try:
+            preflight(profile, command, adb, inject, idle)
+        except Exception as exc:
+            reason = {'silent probe': '录音静音', 'weak or mismatched probe': '录音偏弱或不匹配',
+                      'unknown probe': '探针校验失败', 'incomplete probe': '录音不完整'}
+            print('回传自检未通过 · 未按对讲键 · '+reason.get(str(exc), type(exc).__name__), flush=True)
+            raise
+        if (button(adb('exec-out','uiautomator','dump','/dev/tty'), group) != (x,y)
+                or not isolated_music(adb('shell','dumpsys audio'))
+                or b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus')):
+            raise ValueError('target changed')
+        hold(touch, recording, lambda: inject(pcm), valid)
 
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""

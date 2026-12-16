@@ -54,3 +54,31 @@ class RadioTests(unittest.TestCase):
             stream_packets(inject, bytes(640), bytes, valid)
         self.assertEqual(packets,[bytes(320)]*2)
         self.assertEqual(set(polls),{owner})
+
+    def test_capture_guard(self):
+        import numpy as np
+        from radio_tx import verify_capture
+        rng = np.random.default_rng(5588)
+        ref = rng.normal(size=(220,160))*rng.uniform(1000,7000,(220,1))
+        x = ref.astype('<i2').tobytes()
+        def record(samples):
+            return bytes(8100+40*320)+samples.astype('<i2').tobytes()+bytes(40*320)
+        self.assertGreater(verify_capture(x,record(ref)),.99)
+        weak = ref.copy()
+        weak[:10] = 0
+        for bad in (b'', bytes(104100), record(weak), record(ref[::-1]), record(ref*.01)):
+            with self.assertRaises(ValueError):
+                verify_capture(x,bad)
+
+    def test_no_press_when_probe_fails(self):
+        import sys
+        from unittest.mock import patch, MagicMock
+        import radio_tx
+        modules = {name:MagicMock() for name in ('grpc','emulator_controller_pb2','emulator_controller_pb2_grpc')}
+        replies = [b'CommVM', b'', b'', b'com.ifengyu.intercom.ui.talk.TalkActivity', b'']
+        with patch.dict(sys.modules,modules), patch.object(radio_tx.subprocess,'check_output',side_effect=replies), \
+                patch.object(radio_tx,'button',return_value=(12,34)), patch.object(radio_tx,'isolated_music',return_value=True), \
+                patch.object(radio_tx,'preflight',side_effect=ValueError('silent probe')), patch.object(radio_tx,'hold') as hold:
+            with self.assertRaisesRegex(ValueError,'silent probe'):
+                radio_tx.transmit(MagicMock(),'A',bytes(1600),lambda:True)
+            hold.assert_not_called()
