@@ -83,3 +83,16 @@ build_hal.sh 仅用于独立 Linux x86_64 Android 15 平台源码树。需要 cl
 build_hal.sh 会核对产物中的 CommVMInputV1 字符串。需另行将构建产物集成到独立实验镜像，脚本不会安装模块。仅在空闲、空白实验机上执行 `COMMVM_VERIFY_HAL=1 bash smoke.sh --run`。使用设备时钟截取 RouteProbe 启动后的日志。要求一次成功的 PCM prepare、两个 80 帧周期、tinyalsa 报告的缓冲 160 帧，同时 AudioFlinger 仅有一个活动输入且为 8 kHz / 160 帧。倍率 2、重复打开、缺失标记或其他输入同时存在均拒绝通过。标记不包含音频或群信息。
 
 本机仅运行 python3 -B -m unittest test_runtime、表达式编译及补丁检查。未编译完整模块，未实测设备日志。即使运行判据通过仍需独立检查录音频谱。
+
+### Linux 租机准备
+
+本机 bash pack_hal.sh 仅打包 HEAD 的四个脚本。传输压缩包和校验文件后，在独立目录执行 sha256sum -c hal.tar.gz.sha256 再解压。Ubuntu 22.04 使用系统 Python、Git、Repo、clang++、file、binutils 及 AOSP 构建依赖。先检查实际数据卷配额、容器内存限制、可执行挂载和网络。清华镜像的 Repo 启动仓库可设置 REPO_URL=https://mirrors.tuna.tsinghua.edu.cn/git/git-repo 。不在系统盘同步。以下路径按实际数据盘替换。
+
+    bash linux_stage.sh check /data/commvm
+    bash linux_stage.sh probe /data/commvm
+    bash linux_stage.sh sync /data/commvm
+    bash linux_stage.sh build /data/commvm
+
+check 仅做初筛，不能识别所有平台配额。56 GB 为本实验允许尝试的下限，60 GB 仍有内存不足风险。probe 先核对 Android 15 r1 goldfish 的提交和源码摘要。sync 首次检查空间并同步单仓库，复核后才同步完整树。断线后同目录重跑 sync，另行确认剩余空间。build 尝试 ARM64 手机产品和六路并行模块构建。仅在独立实验源码树执行，禁用其他并发构建。模块仍需后续镜像集成。
+
+Mac 已核对清华镜像 manifest 标签、实际 goldfish 提交及补丁。未验证租机容器权限、Repo 全量同步、lunch、Soong 或设备加载。

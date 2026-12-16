@@ -16,7 +16,7 @@ work=$(mktemp -d)
 PYTHONDONTWRITEBYTECODE=1 python3 "$src/verify_hal.py" "$PWD/$audio" "$work/input.patch"
 git -C "$audio" apply -p5 "$work/input.patch"
 trap 'git -C "$audio" apply -R -p5 "$work/input.patch"' EXIT
-build/soong/soong_ui.bash --make-mode "$mod"
+build/soong/soong_ui.bash --make-mode -j6 "$mod"
 artifact="$ANDROID_PRODUCT_OUT/vendor/lib64/hw/$mod.so"
 test -s "$artifact"
 readelf -h "$artifact" | grep -E 'Machine:.*AArch64'
