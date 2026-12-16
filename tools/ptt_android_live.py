@@ -468,6 +468,12 @@ def strip_leading_chime_frames(frames):
     return items[index:] if dropped else items
 
 
+def dictation_end_event(voiced_frames):
+    # Even a single voiced frame can belong to a short command. Swift checks
+    # the new, stable text and editor focus before acting on an ending.
+    return "PTT_DIRECT_END_EMPTY" if voiced_frames == 0 else "PTT_DIRECT_END"
+
+
 def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_frames_limit, max_frames_limit):
     monitor = GroupFollowMonitor().start()
     bridge = None
@@ -680,14 +686,14 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                             break
 
                     # Brief quiet tail so Doubao flushes final syllables cleanly.
-                    if not stopping.is_set() and not ended_early and voiced_frames >= 12:
+                    if not stopping.is_set() and not ended_early and voiced_frames > 0:
                         tail_sec = 0.15 if draining_reason == "released" else 0.25
                         tail_until = time.monotonic() + tail_sec
                         while not stopping.is_set() and time.monotonic() < tail_until:
                             drain_raw_frames(stream, raw_pending, timeout=0.02)
                 finally:
                     if not stopping.is_set():
-                        print("PTT_DIRECT_END_EMPTY" if voiced_frames < 12 else "PTT_DIRECT_END", flush=True)
+                        print(dictation_end_event(voiced_frames), flush=True)
 
                 if not stopping.is_set():
                     if not wait_for_app_draining(stream, raw_pending, stopping, 18.0, bridge=bridge):
