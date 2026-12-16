@@ -3,6 +3,7 @@ import re
 import subprocess
 import sys
 import time
+import threading
 import xml.etree.ElementTree as ET
 
 
@@ -93,21 +94,32 @@ def transmit(rt, group, pcm, valid):
             data = bytes(11200)+pcm+bytes(4800)
             data += bytes(-len(data)%320)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
-            def packets():
-                start = time.monotonic()
-                for i in range(0,len(data),320):
-                    if not valid():
-                        return
-                    yield pb.AudioPacket(format=fmt,audio=data[i:i+320])
-                while valid() and time.monotonic()-start < len(data)/16000+.18:
-                    time.sleep(.02)
-            call = stub.injectAudio.future(packets(),timeout=len(data)/16000+2)
-            while not call.done():
-                if not valid():
-                    call.cancel()
-                    raise RuntimeError('stopped')
-                time.sleep(.03)
-            call.result()
+            stream_packets(stub.injectAudio, data,
+                           lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)
         if not isolated_music(adb('shell','dumpsys audio')):
             raise ValueError('audio route changed')
         hold(touch, recording, inject, valid)
+
+def stream_packets(inject, data, make_packet, valid):
+    """Only the caller polls validity. gRPC iterates packets on a separate thread."""
+    cancelled = threading.Event()
+
+    def packets():
+        start = time.monotonic()
+        for i in range(0,len(data),320):
+            if cancelled.is_set():
+                return
+            yield make_packet(data[i:i+320])
+        cancelled.wait(max(0, start + len(data)/16000 + .18 - time.monotonic()))
+
+    call = inject.future(packets(),timeout=len(data)/16000+2)
+    try:
+        while not call.done():
+            if not valid():
+                raise RuntimeError('stopped')
+            time.sleep(.03)
+        call.result()
+    finally:
+        cancelled.set()
+        if not call.done():
+            call.cancel()

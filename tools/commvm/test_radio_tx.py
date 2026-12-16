@@ -37,3 +37,20 @@ class RadioTests(unittest.TestCase):
         for unsafe in (data.replace(b': 0,', b': 1,'), data.replace(b'8000)', b'8000), speaker(2)'),
                        data.replace(b'remote_submix(8000)', b'speaker(2)'), b''):
             self.assertFalse(isolated_music(unsafe))
+
+    def test_stream_single_reader(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from radio_tx import stream_packets
+        import threading
+        from unittest.mock import Mock
+        owner = threading.get_ident()
+        packets, polls = [], []
+        def valid():
+            polls.append(threading.get_ident())
+            return True
+        with ThreadPoolExecutor(1) as pool:
+            inject = Mock()
+            inject.future.side_effect = lambda it,timeout: pool.submit(packets.extend,it)
+            stream_packets(inject, bytes(640), bytes, valid)
+        self.assertEqual(packets,[bytes(320)]*2)
+        self.assertEqual(set(polls),{owner})
