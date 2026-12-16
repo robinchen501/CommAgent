@@ -165,3 +165,15 @@ python3 -B resource_probe.py --samples 61 每秒读取一次 ps，默认要求�
 上例的 JSON 和结束符执行时需顶格。仅接受手工准备的标准化 JSONL，读到 EOF 后开始处理，不读取真实聊天。每批最多 256 KiB、16 条有效回复，每条清理后最多 180 字符。按 agent 和 turn_id 批内去重，按输入顺序处理。简单 Markdown 清理不提供隐私过滤。使用系统 Tingting 合成文件，afconvert 转为 8 kHz 单声道 PCM16LE，峰值限制为 14000，首尾分别加 200/250 ms 静音。Rust batch 只补末帧，逐字节校验后输出单个私有文件，不覆盖已有路径。不会自动删除用户指定的输出。
 
 python3 -B -m unittest test_reply_queue。实测两个来源、三条事件含一次重复，实际输出 179 和 152 帧，共 105920 字节。未测听感、实时流、晓晓、真实 Agent 适配、群路由或发射。接入前需保留来源和群映射，避免把不同目标的回复发送到同一群。
+
+### P5 离线群路由回放
+
+python3 -B routed_reply.py "$d/feed" bindings.json 新输出目录 < events.jsonl 。仅使用可信的模拟输入。绑定为二元数组列表，例如 [["Codex","A"],["Muse","B"]]，群名和 Agent 去除首尾空白并转小写后须一一对应。每行一个事件，例如
+
+    {"kind":"channel","group":"Codex"}
+    {"kind":"start","agent":"A","turn_id":"1","group":"Codex"}
+    {"kind":"reply","agent":"A","turn_id":"1","role":"assistant","phase":"final_answer","text":"测试完成。"}
+
+channel 只用于确认的群切换或失去群信息（group 为 null），不要用轮询心跳代替。每次事件清除未完成轮次，切回原群也不会复活旧请求。start 必须由可信入站适配器携带原始群与唯一轮次。仅同一批内去重。按回复到达时的状态回放历史，单条独立 PCM，routes.json 最后生成，含本机群映射，勿提交。离线实测两群输出 117 和 119 帧，跨群迟到的一条被丢弃。
+
+本工具不接收真实 Agent 或 ADB 事件。回放文件不用于直接发射。真实接入需在合成完成和发送前再次检查 Router.current，失去群信息或切换时中止，且不能仅凭同名群授权。运行 python3 -B -m unittest test_routed_reply test_reply_queue。

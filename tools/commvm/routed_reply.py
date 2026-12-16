@@ -1,0 +1,94 @@
+"""Offline route replay. Only trusted channel observations may advance the epoch."""
+import argparse
+import json
+from pathlib import Path
+import sys
+from reply_queue import replies, run
+
+
+def name(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('missing route identity')
+    return value.strip().lower()
+
+
+class Router:
+    def __init__(self, pairs):
+        self.routes = {}
+        for group, agent in pairs:
+            g, a = name(group), name(agent)
+            if g in self.routes or a in self.routes.values():
+                raise ValueError('ambiguous binding')
+            self.routes[g] = a
+        self.epoch = 0
+        self.group = None
+        self.pending = {}
+        self.used = set()
+
+    def observe(self, group):
+        self.epoch += 1
+        self.pending.clear()
+        self.group = None
+        if group is not None:
+            self.group = name(group)
+
+    def accept(self, event):
+        kind = event['kind']
+        if kind == 'channel':
+            self.observe(event['group'])
+            return
+        if kind not in ('start', 'reply'):
+            raise ValueError('unknown event')
+        agent = name(event['agent'])
+        turn = event['turn_id']
+        if not isinstance(turn, str) or not turn.strip():
+            raise ValueError('missing turn')
+        key = (agent, turn)
+        if kind == 'start':
+            if key in self.used:
+                return
+            self.used.add(key)
+            if self.routes.get(self.group) == agent and name(event['group']) == self.group:
+                self.pending[key] = (self.group, self.epoch)
+            return
+        if key not in self.pending or not list(replies([json.dumps(event)])):
+            return
+        return self.pending.pop(key), event
+
+    def current(self, token):
+        return self.group in self.routes and token == (self.group, self.epoch)
+
+
+def replay(router, events, feed, output):
+    # Prevalidate all events. Never mix distinct turns in a single PCM file.
+    jobs = []
+    for event in events:
+        job = router.accept(event)
+        if job:
+            jobs.append(job)
+        if len(jobs) > 16:
+            raise ValueError('batch limit')
+    if not jobs:
+        raise ValueError('no eligible replies')
+    output.mkdir(mode=0o700)
+    manifest = []
+    for i, ((group, epoch), event) in enumerate(jobs):
+        filename = f'{i:02}.pcm'
+        with (output/filename).open('xb') as sink:
+            run([json.dumps(event)], feed, sink)
+        manifest.append(dict(file=filename, group=group, epoch=epoch, agent=name(event['agent'])))
+    # Historical replay only. The manifest is never a live send authorization.
+    (output/'routes.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('feed', type=Path)
+    p.add_argument('bindings', type=Path)
+    p.add_argument('output', type=Path)
+    args = p.parse_args()
+    raw = sys.stdin.buffer.read(262145)
+    if len(raw) > 262144:
+        p.error('batch too large')
+    replay(Router(json.loads(args.bindings.read_text())),
+           map(json.loads, raw.decode().splitlines()), args.feed.resolve(), args.output)
