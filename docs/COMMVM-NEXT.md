@@ -11,3 +11,11 @@
 **下一步** 先核对实例、证书有效期、tx-profile 与探针。只调用 preflight，勿调用 transmit。对比首轮和后续轮次的录音流开关、fwd 注册释放、HAL 非零帧及回录波形。连续 10 次本地回录都有人声、句首完整且匹配参考后，再请 Robin 授权群测试。不要直接运行会切飞行模式的 quality_trial.py。
 
 不改 main、标签、正式 App，不推送。只本地提交验证过的源码与文档，排除运行文件、录音和隐私数据。
+
+## 2026-12-16 15:44 PST 更新
+
+先看 docs/HANDOFF-COMMVM-XIAOMI.md 的实机试听记录。已验证清晰人声，继续使用 −3 dB。原始周期杂音、试听时的沙沙声和本轮近静音分别跟踪。
+
+- 冷启动前 5588 有实验入站监听。回录峰值 7，AAudio xruns=0，Android 日志出现 pcm_readi I/O error 和 TinyalsaSource 补静音。manual.log 包含不同进程的记录，无法把 fwd 警告归到本次失败。
+- 经授权暂停实验监听并冷启动同一 CommVM，保留原镜像、-no-audio 和 mTLS。将 Android 媒体静音后，运行 .ptt-runtime/venv/bin/python -B tools/commvm/local_probe.py。10/10 通过，包络相关 0.966–0.993，归一化句首 0.962–1.041。随后同一实例保持媒体静音，用 ptt_android_live.scrcpy_raw_pcm_stream 持续排空 remote_submix，再跑 10/10 通过，相关 0.934–0.991，句首 0.981–1.041。20 次峰值均 18966。未按键、未发群。工具首次失败即退出。
+- 没有证据表明自检必然耗尽首轮或 scrcpy 单独触发静音。暂停监听和重启同时改变，未确定恢复原因。未覆盖实际入站音量、长时间运行、异常取消后再开流或小米录音。下一步保留原参数，先对照完整入站路由及取消后的下一轮，按进程和时间关联 HAL、模拟器及回录记录。群测试仍须另行授权。实验监听暂停，恢复时核对 remote_submix 音量及扬声器零音量。
