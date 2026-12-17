@@ -1732,9 +1732,6 @@ final class TestSession: ObservableObject {
             dotTurnUsed = false
             manualDotRunning = true
             manualDotStatus = "等待已确认来源群的本轮提问"
-            if savedDot && savedDotReplies && savedDotProactive {
-                startDotProactiveWatcher()
-            }
         } else if armReplies && typing != nil && handsFree {
             guard let savedReplyHash,
                   FileManager.default.fileExists(atPath: root.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path) else {
@@ -1805,6 +1802,9 @@ final class TestSession: ObservableObject {
             manualDotRunning = false
             clearManualDotReview()
             return
+        }
+        if savedDot && savedDotReplies && savedDotProactive {
+            startDotProactiveWatcher()
         }
 
         // Read on a single worker to preserve log order and split UTF-8 only at line boundaries.
