@@ -116,7 +116,10 @@ def preflight(profile, command, adb, send, valid, report=None):
         raise ValueError('unknown probe')
     if not valid():
         raise RuntimeError('busy')
-    with subprocess.Popen(command+['shell','-T',PROBE], stdout=subprocess.PIPE,
+    # stdin belongs to the App control pipe. adb shell -T still forwards
+    # input and can consume OK:<digest> while the early probe is running.
+    with subprocess.Popen(command+['shell','-T',PROBE], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         try:
             time.sleep(CAPTURE_WARMUP)
@@ -157,7 +160,8 @@ def transport(rt, valid):
     profile = lab/'tx-profile'
     command = [str(lab/'api35/sdk/platform-tools/adb'), '-P','5059','-s','emulator-5588']
     def adb(*args):
-        return subprocess.check_output(command+list(args), timeout=4, stderr=subprocess.DEVNULL)
+        return subprocess.check_output(command+list(args), timeout=4,
+                                       stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if adb('emu','avd','name').splitlines()[0] != b'CommVM':
         raise ValueError('wrong AVD')
     if not isolated_music(adb('shell','dumpsys audio')):

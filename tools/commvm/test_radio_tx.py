@@ -125,3 +125,19 @@ class RadioTests(unittest.TestCase):
             tx.transmit(rt,'A',bytes(1600),valid,prepared=expired)
             probe.assert_called_once()
             self.assertEqual(hold.call_count,2)
+
+    def test_early_probe_cannot_consume_app_ack(self):
+        import hashlib
+        import subprocess
+        from unittest.mock import MagicMock, patch
+        import radio_tx as tx
+        profile = MagicMock()
+        ref = bytes(1600)
+        (profile.resolve().parent/'test-minus3.pcm').read_bytes.return_value = ref
+        with patch.object(tx,'REFERENCE_SHA',hashlib.sha256(ref).hexdigest()), \
+                patch.object(tx.subprocess,'Popen') as launch, patch.object(tx.time,'sleep'):
+            proc = launch.return_value.__enter__.return_value
+            proc.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, 'probe unavailable'):
+                tx.preflight(profile, ['adb'], lambda *args:tx.PROBE_SHA, self.fail, lambda:True)
+            self.assertEqual(launch.call_args.kwargs['stdin'], subprocess.DEVNULL)
