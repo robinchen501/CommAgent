@@ -12,6 +12,13 @@ struct ManualDotTests {
         precondition(ManualDotTicket.offered(wire, awaiting: "1"+nonce, group: group, at: base) == nil)
         let ticket = ManualDotTicket.offered(wire, awaiting: nonce, group: group, at: base)!
         precondition(ticket.shortCode == "01234567" && ticket.group == group)
+        let nextNonce = "543210fedcba9876543210fedcba9876"
+        let nextWire = nextNonce + ":" + Data(group.utf8).base64EncodedString()
+        let next = ManualDotTicket.offered(nextWire, awaiting: nextNonce, group: group, at: base)!
+        let prior = ticket.approvalKey(for: "先前的答复")
+        precondition(prior != nil && prior != next.approvalKey(for: "先前的答复"))
+        precondition(prior != ticket.approvalKey(for: "编辑后"))
+        precondition(next.approvalKey(for: "") == nil)
         precondition(ticket.command("处理中", confirmed: false, at: base) == nil)
         precondition(ticket.command("过期回复", confirmed: true, at: base.addingTimeInterval(90)) == nil)
         precondition(ticket.command("长"+String(repeating: "字", count: 160), confirmed: true, at: base) == nil)

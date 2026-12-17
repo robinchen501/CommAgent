@@ -448,8 +448,9 @@ class Bridge:
             return False
 
         def send():
-            trace = self.tx_trace(valid)
+            trace = None
             try:
+                trace = self.tx_trace(valid)
                 verify_source()
                 if valid():
                     if trace:

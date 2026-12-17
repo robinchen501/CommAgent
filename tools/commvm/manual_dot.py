@@ -87,6 +87,7 @@ class ManualDotBridge(Bridge):
         # Expose a diagnostic for this exact press without changing any check
         # or retaining other members' identifiers in logs.
         valid.source_loss = lambda: self.monitor.reply_loss(token)
+        valid.floor = self.monitor.tx_floor(token, group)
         self.review = Review(group, secrets.token_hex(16), valid)
         # Nothing is synthesized or injected until the user confirms a specific reply.
         print('PTT_DOT_SOURCE:'+self.review.nonce, flush=True)
@@ -165,7 +166,7 @@ class ManualDotBridge(Bridge):
         self.worker.start()
 
     def tx_trace(self, valid):
-        return TxTrace(getattr(valid, 'source_loss', lambda: None))
+        return TxTrace(valid.source_loss, floor=valid.floor)
 
     def busy(self, group):
         if self.review and not self.review.valid():

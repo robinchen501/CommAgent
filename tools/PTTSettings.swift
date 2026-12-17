@@ -3302,6 +3302,12 @@ struct SettingsView: View {
         .onChange(of: session.activeChannelName) { name in
             if let name { groupChannel = GroupChannel(name: name) }
         }
+        // The new verified token usually arrives while the log tab is visible.
+        // Watch at the root, not in the conditionally-mounted Dot panel.
+        .onChange(of: session.manualDotTurn?.nonce) { nonce in
+            dotApproval = nil
+            if nonce != nil { dotReplyText = "" }
+        }
     }
 
     private var directStartHelp: String {
@@ -3803,9 +3809,7 @@ struct SettingsView: View {
     @State private var dotApproval: String?
 
     private func dotProof(_ turn: ManualDotTicket) -> String? {
-        guard let text = ManualDotText.selected(dotReplyText) else { return nil }
-        let hash = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
-        return turn.nonce + ":" + hash
+        turn.approvalKey(for: dotReplyText)
     }
 
     private var manualDotSettings: some View {
@@ -3860,10 +3864,6 @@ struct SettingsView: View {
             }
         }
         .onChange(of: dotReplyText) { _ in dotApproval = nil }
-        .onChange(of: session.manualDotTurn) { turn in
-            dotApproval = nil
-            if turn != nil { dotReplyText = "" }  // Do not make an old pasted reply eligible in a new turn.
-        }
     }
 
     private var replySettings: some View {

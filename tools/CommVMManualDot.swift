@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum ManualDotText {
@@ -41,6 +42,12 @@ struct ManualDotTicket: Equatable {
               let verifiedGroup = String(data: bytes, encoding: .utf8),
               verifiedGroup == group, ManualDotText.group(verifiedGroup) == group else { return nil }
         return Self(nonce: awaiting, group: verifiedGroup, until: at.addingTimeInterval(90))
+    }
+
+    func approvalKey(for draft: String) -> String? {
+        guard let value = ManualDotText.selected(draft) else { return nil }
+        let hash = SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        return nonce + ":" + hash
     }
 
     func command(_ draft: String, confirmed: Bool, at: Date = Date()) -> String? {

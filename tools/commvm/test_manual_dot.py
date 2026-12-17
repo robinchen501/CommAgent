@@ -225,6 +225,26 @@ class ManualDotTests(unittest.TestCase):
                 self.assertFalse(self.bridge.busy('A'))
                 self.tx.assert_called_once()
 
+    def test_new_verified_turn_discards_previous_prepared_transport(self):
+        self.probe.side_effect = ['prior prepared reply', 'current prepared reply']
+        old = self.begin(501)
+        self.ack(old)
+        self.send(old)
+        self.join_worker()
+        self.assertIsNotNone(self.bridge.ready)
+        fresh = self.begin(502)
+        self.ack(fresh)
+        self.assertIsNone(self.bridge.ready)
+        self.send(old)
+        self.assertFalse(self.bridge.busy('A'))
+        self.tx.assert_not_called()
+        self.send(fresh)
+        self.join_worker()
+        self.assertTrue(self.bridge.busy('A'))
+        self.join_worker()
+        self.tx.assert_called_once()
+        self.assertEqual(self.tx.call_args.kwargs['prepared'], 'current prepared reply')
+
     def test_group_guard_not_substring_or_protocol_line(self):
         for name in [None, '', ' A ', 'A\nB', 'A\x1b', '不'*65]:
             self.assertIsNone(group_name(name))

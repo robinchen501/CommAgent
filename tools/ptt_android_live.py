@@ -14,6 +14,7 @@ import time
 
 import numpy as np
 
+from commvm.own_floor import ExactFloor, FloorPermit, frame as floor_frame, member as floor_member, scope_and_clock
 from ptt_group_channel import read_lab_channel, switch_lab_group
 from ptt_telemic import CACHE, PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, app_reply, decode_clip, dictate, wait_for_app
 from ptt_to_codex import PTTChime, PTT_RELEASE_GUARD_FRAMES
@@ -99,6 +100,8 @@ class GroupFollowMonitor:
         self.reply_muted = None
         self._reply_press = None
         self._last_reply_loss = None
+        self._own_floor = None
+        self._vendor_member = None
         self._targets_mtime = None
         self._keywords = ("codex", "antigravity")
         self._proc = None
@@ -128,8 +131,21 @@ class GroupFollowMonitor:
         return any(keyword in lower for keyword in self._reload_keywords())
 
     def start(self):
+        command = [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL]
+        logcat = ["logcat", "-T", "1", "-s", "LogUtils-A:D", "LogUtils-A:I"]
+        if self._strict_manual:
+            def adb(*args):
+                return subprocess.check_output(command+list(args), timeout=3,
+                                               stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            source = scope_and_clock(adb)
+            if source is not None:
+                self._own_floor = ExactFloor(source[0])
+                # Native request/result and Java member echoes must be observed
+                # in one ordered stream with process and Android UID attribution.
+                logcat = ["logcat", "-b", "main", "-b", "events", "-v", "epoch", "-v", "uid", "-T", "1", "-s",
+                          "LogUtils-A:I", "PocSpeakManager:D", "session:D", "am_proc_start:I", "am_proc_died:I"]
         self._proc = subprocess.Popen(
-            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "logcat", "-T", "1", "-s", "LogUtils-A:D", "LogUtils-A:I"],
+            command+logcat,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
         )
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -142,11 +158,32 @@ class GroupFollowMonitor:
             for line in self._proc.stdout:
                 if self._stop.is_set():
                     break
+                header = floor_frame(line) if self._own_floor is not None else None
+                if header and header.tag in ("am_proc_start", "am_proc_died"):
+                    with self._lock:
+                        if self._own_floor.process_event(header):
+                            self._lose_floor("local_floor_unproven")
+                    continue
+                if header and header.tag in ("PocSpeakManager", "session"):
+                    with self._lock:
+                        if self._own_floor.native(header):
+                            self._lose_floor("local_floor_unproven")
+                    continue
                 match = SPEAK_STARTED_RE.search(line)
                 if match:
                     group_name, sid = match.group(1).strip(), match.group(2)
                     now = time.monotonic()
                     with self._lock:
+                        proof = self._own_floor
+                        observed = floor_member(header, group_name, sid)
+                        if proof is not None and proof.lease is not None:
+                            # This suppresses at most one positively granted self
+                            # echo. Missing, competing, replayed, or foreign events
+                            # still revoke the original source immediately.
+                            if (self.reply_muted == group_name and self._reply_press is proof.lease.original_press
+                                    and self._active_group == group_name and proof.exact_echo(header, observed)):
+                                continue
+                            self._lose_floor("same_group_new_press" if group_name == self._active_group else "group_changed")
                         if self.reply_muted == group_name:
                             if self._strict_manual and (group_name, sid) != self._last_press:
                                 if self._reply_press is not None:
@@ -155,6 +192,8 @@ class GroupFollowMonitor:
                             continue
                         if (group_name, sid) != self._last_press:
                             self._last_press = self._reply_press = (group_name, sid)
+                            self._vendor_member = (observed if proof is not None and header is not None
+                                                   and header.actor == proof.scope else None)
                             self._last_reply_loss = None
                             self._pending_press = (group_name, sid, now)
                         if self._is_known_target(group_name):
@@ -163,6 +202,12 @@ class GroupFollowMonitor:
                 stopped = SPEAK_STOPPED_RE.search(line)
                 if stopped:
                     with self._lock:
+                        proof = self._own_floor
+                        if proof is not None and proof.lease is not None and proof.lease.echoed:
+                            # Never keep injecting after the witnessed floor ended.
+                            # STOP_PLAYING for the preceding receive path is not a floor-end.
+                            if "_speakType=MEMBER_STOPED" in line:
+                                self._lose_floor("local_floor_unproven")
                         self._last_stop_at = time.monotonic()
                         self._last_stop_group = stopped.group(1).strip()
                     continue
@@ -210,12 +255,47 @@ class GroupFollowMonitor:
         except OSError:
             pass
 
+    def _lose_floor(self, reason):
+        # Caller holds _lock. The grant is never a replacement for the source token.
+        if self._own_floor is not None:
+            self._own_floor.fail()
+        if self._reply_press is not None:
+            self._last_reply_loss = (self._reply_press, reason)
+        self._reply_press = None
+
+    def tx_floor(self, token, group):
+        return FloorPermit(self, token, group)
+
+    def arm_own_floor(self, token, group, scope, clock):
+        with self._lock:
+            if (self._own_floor is None or self._vendor_member is None
+                    or self._reply_press is not token or self._active_group != group
+                    or self.reply_muted != group or self._vendor_member.group != group
+                    or self._stop.is_set() or self._thread is None or not self._thread.is_alive()
+                    or (self._pending_switch and self._pending_switch[0] != group)):
+                return None
+            return self._own_floor.begin(token, self._vendor_member, clock, scope)
+
+    def own_floor_ready(self, lease, scope=None):
+        with self._lock:
+            proof = self._own_floor
+            return (proof is not None and lease is not None and proof.ready(lease)
+                    and (scope is None or proof.scope == scope)
+                    and not self._stop.is_set() and self._thread is not None and self._thread.is_alive()
+                    and self._reply_press is lease.original_press and self._active_group == lease.target.group)
+
+    def close_own_floor(self, lease):
+        with self._lock:
+            if self._own_floor is not None:
+                self._own_floor.close(lease)
+
     def _invalidate_other_group(self, group):
         # Caller holds _lock. Returning to the old group must not revive a press.
         if self._reply_press and self._reply_press[0] != group:
             if self._strict_manual:
-                self._last_reply_loss = (self._reply_press, 'group_changed')
-            self._reply_press = None
+                self._lose_floor('group_changed')
+            else:
+                self._reply_press = None
 
     def reply_loss(self, token):
         """Explanatory metadata only; the original validity test is independent."""

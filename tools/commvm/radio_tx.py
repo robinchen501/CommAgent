@@ -37,6 +37,8 @@ _TX_REASONS = {
     (RuntimeError, 'previous capture not released'): '上一段录音未释放',
     (RuntimeError, 'probe unavailable'): '本地录音探针未就绪',
     (RuntimeError, 'probe failed'): '本地录音探针未通过',
+    (RuntimeError, 'local floor unavailable'): '未能绑定本机 SDK 话权来源',
+    (RuntimeError, 'local floor not confirmed'): '未确认本机获得当前流的独占话权',
     (ValueError, 'wrong AVD'): '不是隔离实验实例',
     (ValueError, 'media not muted'): '媒体未通过隔离核验',
     (ValueError, 'wrong activity'): '不在对讲页面',
@@ -48,6 +50,7 @@ _TX_REASONS = {
 _SOURCE_NOTES = {
     'same_group_new_press': '同群收到不同按键事件；不能确认是本机回显，已中止',
     'group_changed': '检测到切群，已中止',
+    'local_floor_unproven': '本机话权凭证不完整、冲突或已结束，已中止',
 }
 
 
@@ -61,6 +64,7 @@ def error_class(exc):
 @dataclass
 class TxTrace:
     source_loss: Callable[[], object]
+    floor: object = None
     stage: TxStage = TxStage.SOURCE
     press_requested: bool = False
     press_ack: bool = False
@@ -114,11 +118,16 @@ def button(xml, group, *, local_check=False):
 CAPTURE_WARMUP = .30
 
 
-def hold(touch, recording, inject, valid, timeout=2, *, trace=None):
+def hold(touch, recording, inject, valid, timeout=2, *, trace=None, arm_floor=None, verify_floor=None):
     if trace:
         trace.stage = TxStage.BEFORE_PRESS
     if not valid() or recording() or not valid():
         raise RuntimeError('busy or cancelled')
+    if arm_floor is not None:
+        if not arm_floor():
+            raise RuntimeError('local floor unavailable')
+        if not valid():
+            raise RuntimeError('stopped')
     try:
         if trace:
             trace.stage = TxStage.PRESS
@@ -140,6 +149,11 @@ def hold(touch, recording, inject, valid, timeout=2, *, trace=None):
                         raise RuntimeError('stopped')
                     time.sleep(.02)
                 if valid() and recording() and valid() and time.monotonic() < end:
+                    if verify_floor is not None:
+                        if not verify_floor():
+                            raise RuntimeError('local floor not confirmed')
+                        if not valid() or not recording() or not valid() or time.monotonic() >= end:
+                            raise RuntimeError('stopped')
                     if trace:
                         trace.stage = TxStage.INJECT
                         trace.audio_requested = True
@@ -376,13 +390,19 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
                 or b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus')):
             raise ValueError('target changed')
         before = cache_files(adb)
+        floor = trace.floor if trace else None
         try:
-            if trace:
+            if floor is not None:
+                hold(touch, recording, lambda: inject(pcm), valid, trace=trace,
+                     arm_floor=lambda: floor.arm(adb), verify_floor=lambda: floor.ready(adb))
+            elif trace:
                 hold(touch, recording, lambda: inject(pcm), valid, trace=trace)
             else:
                 hold(touch, recording, lambda: inject(pcm), valid)
         finally:
-            if valid():
+            if floor is not None:
+                floor.close()
+            if valid() and (floor is None or trace.audio_requested):
                 try:
                     raw = new_clip(adb, before)
                     result = check_clip(rt, pcm, raw)
