@@ -518,9 +518,9 @@ def check_clip(rt, pcm, raw):
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
-    # Keep ~1.5 s (24 KB) buffered in the emulator: large enough to survive VM jitter without
-    # starving TinyalsaSource, while still pacing long clips (>10s) to avoid ring-buffer overflow.
-    prefill_packets = 75
+    # Verified 18s continuous zero-xrun sweet spot for CommVMInputV1 (20ms ALSA buffer):
+    # 200ms prefill (10 packets) then 20ms real-time pacing; larger bursts trigger pcm_readi I/O error.
+    prefill_packets = 10
 
     def packets():
         start = time.monotonic()
