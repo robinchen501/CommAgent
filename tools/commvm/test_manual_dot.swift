@@ -38,6 +38,25 @@ struct ManualDotTests {
         for _ in 0..<2 {
             precondition(gate.observe(user: "提问", answer: String(repeating: "字", count: 161), complete: true) == nil)
         }
+        // Interim ack bubble must wait for the real second bubble, then cleanly fit maxChars.
+        let t0 = Date(timeIntervalSince1970: 1_798_000_100)
+        var multi = DotFinalGate("今天有什么热点新闻?")
+        let interim = "稍等，我看看今天有哪些值得关注的新闻。"
+        precondition(DotFinalGate.isInterim(interim))
+        precondition(!DotFinalGate.isInterim("等于二。"))
+        precondition(multi.observe(user: "今天有什么热点新闻?", answer: interim, complete: true, assistantCount: 1, maxChars: 100, now: t0) == nil)
+        precondition(multi.waitingAfterInterim)
+        precondition(multi.observe(user: "今天有什么热点新闻?", answer: interim, complete: true, assistantCount: 1, maxChars: 100, now: t0.addingTimeInterval(2)) == nil)
+        let news = "12 月 17 日热点速览：\n中美在 G20 期间会晤。中方通报称双方达成重要共识。\n充电宝乘机规则拟收紧。民航局拟要求符合新国标。\n隔夜美股和油价上涨。标普 500 涨 1.17%，纳斯达克涨 1.48%，布伦特原油期货涨 3.62%。"
+        precondition(multi.observe(user: "今天有什么热点新闻?", answer: news, complete: true, assistantCount: 2, maxChars: 100, now: t0.addingTimeInterval(5)) == nil)
+        let spoken = multi.observe(user: "今天有什么热点新闻?", answer: news, complete: true, assistantCount: 2, maxChars: 100, now: t0.addingTimeInterval(6))
+        precondition(spoken != nil && spoken!.unicodeScalars.count <= 100 && spoken!.hasSuffix("。"))
+        precondition(!multi.waitingAfterInterim)
+        // Interim timeout fallback after 30s if no second bubble ever arrives.
+        var fallback = DotFinalGate("查一下")
+        precondition(fallback.observe(user: "查一下", answer: "请稍等，我去查一下。", complete: true, assistantCount: 1, maxChars: 100, now: t0) == nil)
+        precondition(fallback.observe(user: "查一下", answer: "请稍等，我去查一下。", complete: true, assistantCount: 1, maxChars: 100, now: t0.addingTimeInterval(31)) == nil)
+        precondition(fallback.observe(user: "查一下", answer: "请稍等，我去查一下。", complete: true, assistantCount: 1, maxChars: 100, now: t0.addingTimeInterval(32)) == "请稍等，我去查一下。")
         let nonce = "0123456789abcdef0123456789abcdef"
         let group = "A、测试"
         let base = Date(timeIntervalSince1970: 1_798_000_002)

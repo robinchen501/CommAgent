@@ -18,6 +18,25 @@ enum ManualDotText {
         return text
     }
 
+    /// Cleanly fits a longer plain-text Dot reply within maxChars (capped at limit) at a sentence boundary.
+    static func voiceSummary(_ raw: String, maxChars: Int = limit) -> String? {
+        let cap = min(limit, max(20, maxChars))
+        let cleaned = String(raw.unicodeScalars.filter { $0.value == 0x0A || allowed($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let scalars = Array(cleaned.unicodeScalars)
+        if scalars.count <= cap { return cleaned }
+        let slice = String(String.UnicodeScalarView(scalars.prefix(cap)))
+        let breaks: Set<Character> = ["。", "！", "？", "；", "\n"]
+        if let idx = slice.lastIndex(where: { breaks.contains($0) }) {
+            let candidate = String(slice[...idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.unicodeScalars.count >= max(12, cap / 3) {
+                return candidate
+            }
+        }
+        return slice.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private static func allowed(_ ch: Unicode.Scalar) -> Bool {
         switch ch.properties.generalCategory {
         case .control, .format, .surrogate, .privateUse, .unassigned: return false
@@ -195,7 +214,8 @@ enum DotReplyMode: String, CaseIterable {
 }
 
 struct DotRenderBudget {
-    private var remaining = 10
+    private var remaining: Int
+    init(remaining: Int = 10) { self.remaining = remaining }
     mutating func retry(_ failure: DotSurface.Failure) -> Bool {
         guard failure == .rendering, remaining > 0 else { return false }
         remaining -= 1
@@ -206,13 +226,52 @@ struct DotRenderBudget {
 struct DotFinalGate {
     let question: String
     private var previous: String?
+    private var interimSeenAt: Date?
+    private(set) var waitingAfterInterim = false
     init(_ question: String) { self.question = question.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    static func isInterim(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.unicodeScalars.count <= 48,
+              !text.contains("\n"), !text.contains("："), !text.contains(":") else { return false }
+        let lower = text.lowercased()
+        let markers = [
+            "稍等", "稍候", "等一下", "我看看", "我来查", "我去查", "正在查", "帮你查",
+            "查一下", "搜一下", "看一下", "先看看", "正在搜索", "正在查询",
+            "let me check", "one moment", "checking", "searching", "hold on",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
     mutating func observe(user: String?, answer: String?, complete: Bool) -> String? {
-        guard complete, !question.isEmpty, user == question, let answer,
-              let text = ManualDotText.selected(answer) else {
+        observe(user: user, answer: answer, complete: complete, assistantCount: 1, maxChars: nil, now: Date())
+    }
+
+    mutating func observe(user: String?, answer: String?, complete: Bool,
+                          assistantCount: Int, maxChars: Int? = nil, now: Date = Date()) -> String? {
+        guard complete, !question.isEmpty, user == question, let answer else {
             previous = nil
             return nil
+        }
+        let text: String?
+        if let maxChars {
+            text = ManualDotText.voiceSummary(answer, maxChars: maxChars)
+        } else {
+            text = ManualDotText.selected(answer)
+        }
+        guard let text else {
+            previous = nil
+            return nil
+        }
+        if assistantCount <= 1, Self.isInterim(text) {
+            if interimSeenAt == nil { interimSeenAt = now }
+            if now.timeIntervalSince(interimSeenAt!) < 30.0 {
+                waitingAfterInterim = true
+                previous = nil
+                return nil
+            }
+        } else {
+            waitingAfterInterim = false
         }
         defer { previous = text }
         return previous == text ? text : nil
@@ -357,20 +416,33 @@ struct DotSurface {
     }
 
     static func dotPair(_ rows: [AXUIElement]) throws -> (String,String)? {
-        guard rows.count <= 2 else { throw Failure.ambiguous }
-        guard rows.count == 2 else { return nil }
+        guard let turn = try dotTurn(rows) else { return nil }
+        return (turn.0, turn.1)
+    }
+
+    static func dotTurn(_ rows: [AXUIElement]) throws -> (String, String, Int)? {
+        guard rows.count <= 5 else { throw Failure.ambiguous }
+        guard rows.count >= 2 else { return nil }
         let question = kids(try dotBody(rows[0], user: true))
-        let answer = kids(try dotBody(rows[1], user: false))
-        guard answer.count >= 2 else { return nil }
-        guard question.count == 1, answer.count == 2, has(question[0], "message-surface"),
-              has(answer[0], "message-surface"), has(answer[1], "message-inline-actions"),
-              kids(answer[1]).contains(where: {
+        var lastAnswer: [AXUIElement] = []
+        for idx in 1..<rows.count {
+            lastAnswer = kids(try dotBody(rows[idx], user: false))
+        }
+        guard lastAnswer.count >= 2 else { return nil }
+        guard question.count == 1, lastAnswer.count == 2, has(question[0], "message-surface"),
+              has(lastAnswer[0], "message-surface"), has(lastAnswer[1], "message-inline-actions"),
+              kids(lastAnswer[1]).contains(where: {
                   role($0) == "AXButton" && ["回复","Reply"].contains(str($0, "AXDescription"))
-              }), let q = plain(question[0]), let a = plain(answer[0]) else { throw Failure.ambiguous }
-        return (q.trimmingCharacters(in: .whitespacesAndNewlines), a)
+              }), let q = plain(question[0]), let a = plain(lastAnswer[0]) else { throw Failure.ambiguous }
+        return (q.trimmingCharacters(in: .whitespacesAndNewlines), a, rows.count - 1)
     }
 
     func readDot(_ editor: AXUIElement) throws -> (String,String)? {
+        guard let turn = try readDotWithCount(editor) else { return nil }
+        return (turn.0, turn.1)
+    }
+
+    func readDotWithCount(_ editor: AXUIElement) throws -> (String, String, Int)? {
         guard let (list, footer) = Self.dotList(editor), CFEqual(list, stream) else { throw Failure.moved }
         let all = Self.kids(list)
         guard let i = all.lastIndex(where: { CFEqual($0, anchor) }) else { throw Failure.anchorLost }
@@ -386,12 +458,16 @@ struct DotSurface {
                 continue
             }
             rows.append(node)
-            guard rows.count <= 2 else { throw Failure.extra }
-            guard Self.has(node, "self") == (rows.count == 1) else { throw Failure.ambiguous }
+            guard rows.count <= 5 else { throw Failure.extra }
+            if rows.count == 1 {
+                guard Self.has(node, "self") else { throw Failure.ambiguous }
+            } else {
+                guard !Self.has(node, "self") else { throw Failure.extra }
+            }
         }
         if rendering { throw Failure.rendering }
         do {
-            return try Self.dotPair(rows)
+            return try Self.dotTurn(rows)
         } catch Failure.ambiguous {
             // A streaming bubble can acquire its heading and actions in separate AX updates.
             throw Failure.rendering
@@ -422,17 +498,21 @@ struct DotSurface {
         return Self(stream: stream, anchor: anchor)
     }
     static func plain(_ node: AXUIElement, depth: Int = 0) -> String? {
-        guard depth < 6 else { return nil }
-        if role(node) == "AXStaticText" { return attr(node,"AXValue") as? String }
-        guard role(node) == "AXGroup" else { return nil }
+        guard depth < 12 else { return nil }
+        let kind = role(node)
+        if kind == "AXStaticText" { return attr(node, "AXValue") as? String }
+        // Skip bullet markers and trailing source-citation links so voice playback stays clean.
+        if kind == "AXListMarker" || kind == "AXLink" { return "" }
+        guard ["AXGroup", "AXList", "AXHeading", "AXListItem"].contains(kind) else { return nil }
         let parts = kids(node)
-        guard (1...24).contains(parts.count) else { return nil }
-        var text = ""
+        guard (1...64).contains(parts.count) else { return nil }
+        var pieces: [String] = []
         for part in parts {
-            guard let value = plain(part,depth: depth+1) else { return nil }
-            text += value
+            guard let value = plain(part, depth: depth + 1) else { return nil }
+            if !value.isEmpty { pieces.append(value) }
         }
-        return text
+        let sep = (kind == "AXList") ? "\n" : ""
+        return pieces.joined(separator: sep)
     }
     enum Failure: String, Error {
         case moved = "对话区域已变化"
@@ -446,7 +526,12 @@ struct DotSurface {
         case unsupported = "回复为空、超长或包含不支持的字符"
     }
     func read(_ editor: AXUIElement) throws -> (String,String)? {
-        if Self.has(stream, "message-list") { return try readDot(editor) }
+        guard let turn = try readWithCount(editor) else { return nil }
+        return (turn.0, turn.1)
+    }
+
+    func readWithCount(_ editor: AXUIElement) throws -> (String, String, Int)? {
+        if Self.has(stream, "message-list") { return try readDotWithCount(editor) }
         guard let current = Self.region(editor, checkIdle: false), CFEqual(current,stream) else { throw Failure.moved }
         let rows = Self.kids(stream)
         guard let base = rows.lastIndex(where: { CFEqual($0,anchor) }) else { throw Failure.moved }
@@ -469,6 +554,6 @@ struct DotSurface {
         guard (1...12).contains(body.count) else { throw Failure.ambiguous }
         let lines = body.compactMap { Self.plain($0) }
         guard lines.count == body.count else { throw Failure.ambiguous }
-        return (user.trimmingCharacters(in:.whitespacesAndNewlines), lines.joined(separator:"\n"))
+        return (user.trimmingCharacters(in:.whitespacesAndNewlines), lines.joined(separator:"\n"), 1)
     }
 }

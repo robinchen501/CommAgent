@@ -1269,6 +1269,7 @@ final class TestSession: ObservableObject {
     @Published var manualDotEnabled = false
     var savedDotGroup: String?
     var savedDotReplies = false
+    var savedDotLimit = ManualDotText.limit
     private var dotList: AXUIElement?
     private var effectiveDotMode: DotReplyMode { dotList == nil ? dotMode : (savedDotReplies ? .automatic : .manual) }
     private func matchesDotList(_ target: TypingTarget) -> Bool {
@@ -1295,18 +1296,21 @@ final class TestSession: ObservableObject {
         manualDotStatus = "正在等待本轮短回复，请保持原窗口和输入框聚焦"
         log("Dot 已核对来源群和轮次 · 等待回复")
         let mode = effectiveDotMode
+        let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
         dotReader = Task { @MainActor [weak self] in
             var gate = DotFinalGate(question)
-            var budget = DotRenderBudget()
+            var budget = DotRenderBudget(remaining: 25)
             var reportedWait = false
+            var reportedInterim = false
             while !Task.isCancelled, Date() < ticket.until {
                 try? await Task.sleep(for: .milliseconds(550))
                 guard !Task.isCancelled, let self, self.manualDotTurn == ticket,
                       self.manualDotRunning, !self.stopping, self.effectiveDotMode == mode else { return }
                 do {
                     guard target.isFocused, target.app.isActive else { throw DotSurface.Failure.focus }
-                    let row = try surface.read(target.field)
-                    if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil) {
+                    let row = try surface.readWithCount(target.field)
+                    if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil,
+                                               assistantCount: row?.2 ?? 1, maxChars: maxChars) {
                         guard target.isFocused, target.app.isActive, self.manualDotTurn == ticket,
                               Date() < ticket.until, !Task.isCancelled else { return }
                         if mode == .automatic {
@@ -1317,9 +1321,14 @@ final class TestSession: ObservableObject {
                         }
                         return
                     }
+                    if gate.waitingAfterInterim && !reportedInterim {
+                        reportedInterim = true
+                        self.manualDotStatus = "Dot 正在查询中 · 等待最终回复"
+                        self.log("Dot 收到过渡提示 · 继续等待最终回复")
+                    }
                     if let row {
                         guard row.0 == gate.question else { throw DotSurface.Failure.mismatch }
-                        guard ManualDotText.selected(row.1) != nil else { throw DotSurface.Failure.unsupported }
+                        guard ManualDotText.voiceSummary(row.1, maxChars: maxChars) != nil else { throw DotSurface.Failure.unsupported }
                     }
                 } catch {
                     let failure = error as? DotSurface.Failure ?? .ambiguous
@@ -3967,6 +3976,7 @@ struct SettingsView: View {
                 plan = saved
                 session.savedDotGroup = saved.dotGroup
                 session.savedDotReplies = saved.dotReplies
+                session.savedDotLimit = saved.limit
                 session.armReplies = saved.armed
                 session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             }
@@ -3988,6 +3998,7 @@ struct SettingsView: View {
             session.manualDotEnabled = false
             session.savedDotGroup = saved.dotGroup
             session.savedDotReplies = saved.dotReplies
+            session.savedDotLimit = saved.limit
             session.armReplies = saved.armed
             session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             plan = saved
