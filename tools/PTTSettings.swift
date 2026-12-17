@@ -1299,7 +1299,7 @@ final class TestSession: ObservableObject {
         let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
         dotReader = Task { @MainActor [weak self] in
             var gate = DotFinalGate(question)
-            var budget = DotRenderBudget(remaining: 50)
+            var budget = DotRenderBudget(remaining: 240)
             var reportedWait = false
             var reportedInterim = false
             var followUpUntil = ticket.until
