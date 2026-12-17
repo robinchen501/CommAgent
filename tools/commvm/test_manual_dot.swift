@@ -21,8 +21,9 @@ struct ManualDotTests {
                      == "DOT_SEND:\(nonce):final:\(expected)\n")
         precondition(ManualDotText.selected("仅试听也可以") != nil)
         testPinnedEditor()
+        testPublicPromptProjection()
         testPickerPhases()
-        print("PASS: manual reply, exact editor range, empty API variants, and separate lock/start")
+        print("PASS: manual reply, exact range, two-step picker, and strict prompt/attachment negatives")
     }
 
     private static func testPinnedEditor() {
@@ -79,6 +80,49 @@ struct ManualDotTests {
         // Swift strings compare canonically. The accessibility offsets must not.
         precondition(!Snapshot.sameText("é", "e\u{0301}"))
         precondition(Anchor(read("e\u{0301}")!, acceptedDraft: "é") == nil)
+    }
+
+    private static func testPublicPromptProjection() {
+        typealias Snapshot = ManualDotEditorSnapshot
+        typealias Projection = ManualDotPromptProjection
+        let observed = Projection.observed
+        let size = observed.utf16.count
+        let origin = Snapshot.Geometry(characters: size, caret: NSRange(location: 0, length: 0))
+        let selected = Snapshot.Geometry(characters: size, caret: NSRange(location: 0, length: 1))
+        let moved = Snapshot.Geometry(characters: size, caret: NSRange(location: 1, length: 0))
+        let emptyIndices = Array(repeating: 0, count: size)
+        func variant(_ value: String = Projection.observed, direct: String? = Projection.observed,
+                     attributed: String? = Projection.observed, indices: [Int]? = nil,
+                     full: Double? = 0, end: Double? = 0, attachmentClear: Bool = true,
+                     before: Snapshot.Geometry? = nil, after: Snapshot.Geometry? = nil,
+                     sameEditor: Bool = true) -> Snapshot? {
+            Projection.prove(ranged: value, direct: direct, attributed: attributed,
+                             indexLengths: indices ?? emptyIndices, wholeWidth: full, trailingWidth: end,
+                             attachmentsClear: attachmentClear, before: before ?? origin,
+                             after: after ?? origin, sameEditor: sameEditor)
+        }
+        let empty = variant()
+        precondition(empty?.projectedPrompt == true && empty?.equals("", caretAt: 0) == true)
+        // Actual typed characters of the identical spelling and newline must not
+        // pass even if the caret is at the start and another AX signal reports zero.
+        precondition(variant(indices: [1, 1, 1, 1, 0], full: 0) == nil)
+        precondition(variant(full: 20) == nil)
+        precondition(variant(end: 2) == nil)
+        precondition(variant(indices: []) == nil && variant(indices: [0, 0, 0, 0]) == nil)
+        precondition(variant(full: nil) == nil && variant(end: nil) == nil)
+        precondition(variant(full: .nan) == nil && variant(full: -1) == nil)
+        precondition(variant(direct: nil) == nil && variant(attributed: nil) == nil)
+        precondition(variant(direct: "发送消息") == nil)
+        precondition(variant(attributed: "另有正文") == nil)
+        for draft in ["发送消息", "发送消息\n\n", "发送消息\u{200B}", "\n\n", " \n", "\u{FFFC}", "输入消息\n"] {
+            let shape = Snapshot.Geometry(characters: draft.utf16.count, caret: origin.caret)
+            precondition(variant(draft, direct: draft, attributed: draft,
+                                 indices: Array(repeating: 0, count: draft.utf16.count),
+                                 before: shape, after: shape) == nil)
+        }
+        precondition(variant(attachmentClear: false) == nil)
+        precondition(variant(before: selected, after: selected) == nil)
+        precondition(variant(after: moved) == nil && variant(sameEditor: false) == nil)
     }
 
     private static func testPickerPhases() {

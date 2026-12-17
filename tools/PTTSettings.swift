@@ -179,7 +179,7 @@ struct TypingTarget {
     }
 
     enum DotPickFailure: Error {
-        case permission, desktop, window, composer, characters, nonempty, caret, selection, moved, unsettled
+        case permission, desktop, window, composer, characters, nonempty, caret, selection, moved, unsettled, attachments
 
         var message: String {
             switch self {
@@ -188,7 +188,8 @@ struct TypingTarget {
             case .window: return "没读到 Dot 的前台窗口。请先打开原对话。"
             case .composer: return "没选到 Dot 对话输入框。请点对话最下方的输入区域。"
             case .characters: return "系统没有提供该输入框的字数，无法确认空白。不会启动。"
-            case .nonempty: return "系统仍检测到输入框有内容。草稿已保留；请只处理你不要的旧内容。"
+            case .nonempty: return "系统报告输入框有文字，且没能证明它只是提示文字。已保留草稿，不会启动。"
+            case .attachments: return "没法确认没有附件。不会启动或提交，也不会移除任何附件。"
             case .caret: return "没有读到光标。请点输入框里面，让光标闪烁后再锁定。"
             case .selection: return "输入框没有空白光标，可能仍选中文字。请点空白输入区。"
             case .moved: return "刚才锁定的输入框不再聚焦。请回到原 Dot 输入框，再手动锁定。"
@@ -223,9 +224,16 @@ struct TypingTarget {
     func dotEmptyBlocker() -> DotPickFailure? {
         guard pinnedManualDotEditor, isFocused else { return .moved }
         guard let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int, count >= 0 else { return .characters }
-        guard count == 0 else { return .nonempty }
         guard let caret = selection else { return .caret }
-        guard caret.location == 0, caret.length == 0 else { return .selection }
+        guard caret.location == 0, caret.length == 0 else { return count == 0 ? .selection : .nonempty }
+        guard dotComposerAttachmentsClear() else { return .attachments }
+        if count != 0 {
+            // Don't read arbitrary drafts when choosing a target. Only the exact
+            // candidate size can even trigger a read; all AX projections must agree.
+            guard count == ManualDotPromptProjection.observed.utf16.count,
+                  readPinnedDotEditor()?.projectedPrompt == true else { return .nonempty }
+            return nil
+        }
         // The same focused element must still report the same empty metadata twice.
         // No text, clipboard, selection change, or zero-length AX request.
         let before = ManualDotEditorSnapshot.Geometry(characters: count,
@@ -666,6 +674,113 @@ struct TypingTarget {
         return .init(characters: count, caret: NSRange(location: caret.location, length: caret.length))
     }
 
+    /// Only the selected composer's bounded local controls, never the window or
+    /// message history. Unknown geometry, unexpected roles, or a suspected
+    /// attachment are checked as failures before lock and before Return.
+    func dotComposerAttachmentsClear(expectedDraft: String? = nil) -> Bool {
+        guard pinnedManualDotEditor, isFocused, let editFrame = Self.bounds(of: field),
+              let enclosing = Self.element(field, kAXParentAttribute),
+              let form = Self.bounds(of: enclosing), form.height <= max(160, editFrame.height + 116),
+              form.contains(CGPoint(x: editFrame.midX, y: editFrame.midY)),
+              let local = Self.value(enclosing, kAXChildrenAttribute) as? [AXUIElement],
+              local.contains(where: { CFEqual($0, field) }), local.count <= 16
+        else { return false }
+
+        if let expectedDraft {
+            let count = expectedDraft.utf16.count
+            guard (1...16_384).contains(count), !expectedDraft.unicodeScalars.contains(where: { $0.value == 0xFFFC }),
+                  Self.value(field, kAXNumberOfCharactersAttribute) as? Int == count else { return false }
+            var span = CFRange(location: 0, length: count)
+            guard let parameter = AXValueCreate(.cfRange, &span),
+                  let rich = dotParameter(kAXAttributedStringForRangeParameterizedAttribute, parameter) as? NSAttributedString,
+                  ManualDotEditorSnapshot.sameText(rich.string, expectedDraft),
+                  Self.dotRichHasNoAttachments(rich) else { return false }
+        }
+        var queue = local.map { ($0, 0) }
+        var i = 0
+        let attachmentRoles = [kAXImageRole, "AXAttachment", "AXTextAttachment", "AXFile", "AXImageMap"]
+        let deniedMarkers = ["attachment-chip", "remove-attachment", "remove attachment",
+                             "file-preview", "image-preview", "remove file", "remove image",
+                             "移除附件", "删除附件", "移除文件", "删除文件", "移除图片", "删除图片"]
+        while i < queue.count {
+            guard queue.count <= 32 else { return false }
+            let (node, depth) = queue[i]; i += 1
+            // A leaf may not advertise AXChildren. Group containers must be inspectable.
+            guard let role = Self.value(node, kAXRoleAttribute) as? String,
+                  !attachmentRoles.contains(role) else { return false }
+            let tags = [kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute]
+                .compactMap { Self.value(node, $0) as? String }.map { $0.lowercased() }
+            guard !tags.contains(where: { name in deniedMarkers.contains(where: { name.contains($0) }) })
+            else { return false }
+            if let children = Self.value(node, kAXChildrenAttribute) as? [AXUIElement], !children.isEmpty {
+                guard depth < 4 else { return false }
+                queue += children.map { ($0, depth + 1) }
+            } else if role == kAXGroupRole && Self.value(node, kAXChildrenAttribute) == nil {
+                return false
+            }
+        }
+        return isFocused
+    }
+
+    private func dotParameter(_ key: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+        var out: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(field, key as CFString, parameter, &out) == .success
+        else { return nil }
+        return out
+    }
+
+    private static func dotRichHasNoAttachments(_ rich: NSAttributedString) -> Bool {
+        let attachmentKey = NSAttributedString.Key(rawValue: kAXAttachmentTextAttribute.takeUnretainedValue() as String)
+        var hasAttachment = false
+        if rich.length > 0 {
+            rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length), options: []) { attrs, _, _ in
+                hasAttachment = hasAttachment || attrs[attachmentKey] != nil || attrs[.attachment] != nil
+            }
+        }
+        return !hasAttachment
+    }
+
+    /// Synchronous local proof for the one observed UI prompt. No trimming, no
+    /// generalizing to invisible characters or unknown placeholder strings.
+    private func dotPromptProjection(_ ranged: String, before: ManualDotEditorSnapshot.Geometry) -> ManualDotEditorSnapshot? {
+        let length = ManualDotPromptProjection.observed.utf16.count
+        guard before.characters == length, before.caret.location == 0, before.caret.length == 0,
+              ManualDotEditorSnapshot.sameText(ranged, ManualDotPromptProjection.observed)
+        else { return nil }
+        func param(offset: Int, length: Int) -> AXValue? {
+            var span = CFRange(location: offset, length: length)
+            return AXValueCreate(.cfRange, &span)
+        }
+        func width(_ span: AXValue) -> Double? {
+            guard let out = dotParameter(kAXBoundsForRangeParameterizedAttribute, span),
+                  CFGetTypeID(out) == AXValueGetTypeID() else { return nil }
+            var rect = CGRect.zero
+            guard AXValueGetValue(out as! AXValue, .cgRect, &rect) else { return nil }
+            return Double(rect.width)
+        }
+        guard let full = param(offset: 0, length: length), let last = param(offset: length - 1, length: 1),
+              let rich = dotParameter(kAXAttributedStringForRangeParameterizedAttribute, full) as? NSAttributedString
+        else { return nil }
+        guard Self.dotRichHasNoAttachments(rich) else { return nil }
+        var indexed: [Int] = []
+        for i in 0..<length {
+            guard let out = dotParameter(kAXRangeForIndexParameterizedAttribute, NSNumber(value: i)),
+                  CFGetTypeID(out) == AXValueGetTypeID() else { return nil }
+            var result = CFRange()
+            guard AXValueGetValue(out as! AXValue, .cfRange, &result), result.location >= 0
+            else { return nil }
+            indexed.append(result.length)
+        }
+        let allWidth = width(full)
+        let trailingWidth = width(last)
+        let direct = Self.value(field, kAXValueAttribute) as? String
+        guard let after = dotEditorGeometry(), isFocused else { return nil }
+        return ManualDotPromptProjection.prove(ranged: ranged, direct: direct, attributed: rich.string,
+                                               indexLengths: indexed, wholeWidth: allWidth, trailingWidth: trailingWidth,
+                                               attachmentsClear: dotComposerAttachmentsClear(),
+                                               before: before, after: after, sameEditor: isFocused)
+    }
+
     func readPinnedDotEditor() -> ManualDotEditorSnapshot? {
         guard pinnedManualDotEditor, isFocused else { return nil }
         guard let before = dotEditorGeometry(), before.isBounded else { return nil }
@@ -683,6 +798,7 @@ struct TypingTarget {
             ) == .success else { return nil }
             current = result as? String
         }
+        if let current, let prompt = dotPromptProjection(current, before: before) { return prompt }
         guard let after = dotEditorGeometry() else { return nil }
         return ManualDotEditorSnapshot.proven(current, before: before, after: after, sameEditor: isFocused)
     }
@@ -2431,6 +2547,10 @@ final class TestSession: ObservableObject {
             status = "已识别结束词，但原 Dot 输入框或来源群未确认 · 草稿保留，未按回车"
             return
         }
+        if manualDotRunning, !target.dotComposerAttachmentsClear(expectedDraft: original) {
+            status = TypingTarget.DotPickFailure.attachments.message
+            return
+        }
         savedDraft = bodyExists ? expected : nil
         guard await removeEnding(range, from: original, target: target) else {
             guard !Task.isCancelled, !stopping else { return }
@@ -2470,8 +2590,9 @@ final class TestSession: ObservableObject {
                 if proof.armed { codexNonce = nonce }
             }
             if manualDotRunning, dotSource == nil || captureDotNonce != dotSource
-                || target.readPinnedDotEditor()?.equals(expected, caretAt: expected.utf16.count) != true {
-                status = "Dot 来源、文字或光标发生变化 · 未按回车"
+                || !target.dotComposerAttachmentsClear(expectedDraft: expected)
+                || target.readPinnedDotEditor()?.equals(expected, caretAt: range.location) != true {
+                status = "Dot 来源、附件、文字或光标未通过末次复核 · 未按回车"
                 return
             }
             let sentAt = Date()

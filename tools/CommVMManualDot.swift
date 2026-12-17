@@ -64,6 +64,7 @@ struct ManualDotEditorSnapshot {
 
     let text: String
     let caret: NSRange
+    var projectedPrompt = false
 
     static func proven(_ value: String?, before: Geometry, after: Geometry, sameEditor: Bool) -> Self? {
         guard sameEditor, before == after, before.isBounded else { return nil }
@@ -153,4 +154,26 @@ struct ManualDotPickerGate {
     }
 
     mutating func finish() { stage = .finished }
+}
+
+/// Only the measured non-editable prompt projection in the localized native Dot
+/// editor. Matching the words is never enough; unavailable evidence stays false.
+struct ManualDotPromptProjection {
+    static let observed = "发送消息\n"
+
+    static func prove(ranged: String, direct: String?, attributed: String?,
+                      indexLengths: [Int], wholeWidth: Double?, trailingWidth: Double?,
+                      attachmentsClear: Bool, before: ManualDotEditorSnapshot.Geometry,
+                      after: ManualDotEditorSnapshot.Geometry, sameEditor: Bool) -> ManualDotEditorSnapshot? {
+        let geometry = ManualDotEditorSnapshot.Geometry(characters: observed.utf16.count,
+                                                         caret: NSRange(location: 0, length: 0))
+        guard attachmentsClear, sameEditor, before == geometry, after == geometry,
+              let direct, let attributed,
+              ManualDotEditorSnapshot.sameText(ranged, observed),
+              ManualDotEditorSnapshot.sameText(direct, observed),
+              ManualDotEditorSnapshot.sameText(attributed, observed),
+              indexLengths.count == geometry.characters, indexLengths.allSatisfy({ $0 == 0 }),
+              wholeWidth == 0, trailingWidth == 0 else { return nil }
+        return .init(text: "", caret: geometry.caret, projectedPrompt: true)
+    }
 }
