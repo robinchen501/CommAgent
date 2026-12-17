@@ -518,12 +518,19 @@ def check_clip(rt, pcm, raw):
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
+    # Keep ~300 ms buffered in the emulator without bursting long clips (>10s) and overflowing its ring buffer.
+    prefill_packets = 15
 
     def packets():
         start = time.monotonic()
-        for i in range(0,len(data),320):
+        for idx, i in enumerate(range(0, len(data), 320)):
             if cancelled.is_set():
                 return
+            if idx >= prefill_packets:
+                due = start + (idx - prefill_packets) * 0.02
+                wait = due - time.monotonic()
+                if wait > 0 and cancelled.wait(wait):
+                    return
             yield make_packet(data[i:i+320])
         cancelled.wait(max(0, start + len(data)/16000 + .18 - time.monotonic()))
 
