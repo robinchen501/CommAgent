@@ -18,7 +18,7 @@ from .reply_queue import ALL_VOICES, render
 
 REVIEW_SECONDS = 90
 MAX_PLAIN_TEXT = 1000
-PTT_CHUNK_CHARS = 110
+PTT_CHUNK_CHARS = 45
 
 
 def group_name(value):
@@ -37,17 +37,20 @@ def plain_text(value):
 
 
 def split_for_ptt(text, chunk_chars=PTT_CHUNK_CHARS):
-    """Split long replies into sentence-aligned chunks safe for Xiaomi's 60s single-PTT cap."""
+    """Split long replies into short sentence/clause chunks (~5-8s) to keep CommVMInputV1 xrun-free."""
     text = text.strip()
     if len(text) <= chunk_chars:
         return [text]
     chunks = []
     rest = text
-    breaks = '。！？；\n'
+    strong_breaks = '。！？；\n'
+    soft_breaks = '，、,'
     while len(rest) > chunk_chars:
         window = rest[:chunk_chars]
-        cut = max((window.rfind(ch) for ch in breaks), default=-1)
-        if cut >= max(12, chunk_chars // 3):
+        cut = max((window.rfind(ch) for ch in strong_breaks), default=-1)
+        if cut < max(10, chunk_chars // 3):
+            cut = max((window.rfind(ch) for ch in soft_breaks), default=-1)
+        if cut >= max(10, chunk_chars // 3):
             piece = rest[:cut + 1].strip()
             rest = rest[cut + 1:].strip()
         else:
@@ -250,7 +253,7 @@ class ManualDotBridge(Bridge):
                 stage = '开麦前：复核本轮来源'
                 check_source()
 
-                def synth_rest():
+                def synth_rest(reuse_prepared=None):
                     for extra in rest_chunks:
                         if not valid():
                             return
@@ -261,11 +264,17 @@ class ManualDotBridge(Bridge):
                             return
                         with self.lock:
                             if valid():
-                                self.pending_chunks.append((valid, check_source, pcm, turn.group))
+                                self.pending_chunks.append((valid, check_source, pcm, turn.group, reuse_prepared))
 
                 # If this is a follow-up bubble and a previous bubble is still transmitting or queued,
                 # append directly to pending_chunks so it plays seamlessly right after.
                 if kind == 'followup':
+                    reuse = None
+                    if turn.probe is not None and turn.probe.done() and not turn.probe.cancelled():
+                        try:
+                            reuse = turn.probe.result(timeout=0)
+                        except Exception:
+                            reuse = None
                     with self.lock:
                         still_playing = (
                             self.ready is not None
@@ -274,9 +283,9 @@ class ManualDotBridge(Bridge):
                             or (self.chunk_worker is not None and self.chunk_worker.is_alive())
                         )
                         if valid() and still_playing:
-                            self.pending_chunks.append((valid, check_source, first_pcm, turn.group))
+                            self.pending_chunks.append((valid, check_source, first_pcm, turn.group, reuse))
                             if rest_chunks:
-                                threading.Thread(target=synth_rest, daemon=True).start()
+                                threading.Thread(target=synth_rest, args=(reuse,), daemon=True).start()
                             return
                 # Same preflight and exclusive local capture as existing replies.
                 # Never hold PTT or silence incoming events while just preparing.
@@ -299,12 +308,12 @@ class ManualDotBridge(Bridge):
                 with self.lock:
                     if valid():
                         if kind == 'followup' and (self.ready is not None or self.pending_chunks or self.until == float('inf')):
-                            self.pending_chunks.append((valid, check_source, first_pcm, turn.group))
+                            self.pending_chunks.append((valid, check_source, first_pcm, turn.group, prepared))
                         else:
                             self.pending_chunks = []
                             self.ready = valid, check_source, first_pcm, prepared
                         if rest_chunks:
-                            threading.Thread(target=synth_rest, daemon=True).start()
+                            threading.Thread(target=synth_rest, args=(prepared,), daemon=True).start()
             except Exception as exc:
                 print(f'Dot 回传已跳过 · {stage} · 未请求按键 · {error_detail(exc)} · 不重发', flush=True)
 
@@ -325,7 +334,7 @@ class ManualDotBridge(Bridge):
             next_item = self.pending_chunks.pop(0) if self.pending_chunks else None
         if not next_item:
             return False
-        valid, check_source, pcm, target_group = next_item
+        valid, check_source, pcm, target_group, reuse_prepared = next_item
         if group != target_group or not valid():
             with self.lock:
                 self.pending_chunks = []
@@ -334,7 +343,7 @@ class ManualDotBridge(Bridge):
         def prep_next():
             try:
                 check_source()
-                prepared = prepare_turn(self.rt, target_group, valid)
+                prepared = reuse_prepared if reuse_prepared is not None else prepare_turn(self.rt, target_group, valid)
                 check_source()
                 with self.lock:
                     if valid():
@@ -342,7 +351,7 @@ class ManualDotBridge(Bridge):
             except Exception as exc:
                 with self.lock:
                     self.pending_chunks = []
-                print(f'Dot 后续分段回传已跳过 · {error_class(exc)} · 不重发', flush=True)
+                print(f'Dot 后续分段回传已跳过 · {error_detail(exc)} · 不重发', flush=True)
 
         self.chunk_worker = threading.Thread(target=prep_next, daemon=True)
         self.chunk_worker.start()
