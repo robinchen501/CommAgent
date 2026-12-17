@@ -1275,6 +1275,7 @@ final class TestSession: ObservableObject {
     private var dotList: AXUIElement?
     private var dotProactiveWatcher: Task<Void, Never>?
     private var lastProactiveDotRow: AXUIElement?
+    private var inlineDotReader: Task<Void, Never>?
     private var effectiveDotMode: DotReplyMode { dotList == nil ? dotMode : (savedDotReplies ? .automatic : .manual) }
     private func matchesDotList(_ target: TypingTarget) -> Bool {
         guard let dotList else { return true }
@@ -1370,6 +1371,50 @@ final class TestSession: ObservableObject {
         dotProactiveWatcher?.cancel()
         dotProactiveWatcher = nil
         lastProactiveDotRow = nil
+    }
+
+    private func watchInlineDotReply(nonce: String, surface: DotSurface, question: String, target: TypingTarget) {
+        inlineDotReader?.cancel()
+        let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
+        let deadline = Date().addingTimeInterval(90)
+        inlineDotReader = Task { @MainActor [weak self] in
+            var gate = DotFinalGate(question)
+            var budget = DotRenderBudget(remaining: 240)
+            var reportedInterim = false
+            var followUpUntil = deadline
+            while !Task.isCancelled, Date() < min(deadline, followUpUntil) {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.running, !self.stopping, !self.manualDotRunning else { return }
+                do {
+                    let row = try surface.readWithCount(target.field)
+                    let wasEmitted = gate.emittedAny
+                    if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil,
+                                               assistantCount: row?.2 ?? 1, maxChars: maxChars) {
+                        guard !Task.isCancelled, self.running, !self.stopping else { return }
+                        if let directInput = self.directInput {
+                            let b64 = Data(text.utf8).base64EncodedString()
+                            try? directInput.write(contentsOf: Data("CODEX_DOT_REPLY:\(nonce):\(b64)\n".utf8))
+                        }
+                        followUpUntil = min(deadline, Date().addingTimeInterval(wasEmitted ? 35 : 45))
+                        continue
+                    }
+                    if gate.waitingAfterInterim && !reportedInterim {
+                        reportedInterim = true
+                        self.log("Dot 收到过渡提示 · 继续等待最终回复")
+                    }
+                    if let row {
+                        guard row.0 == gate.question else { return }
+                    }
+                } catch {
+                    let failure = error as? DotSurface.Failure ?? .ambiguous
+                    if budget.retry(failure) {
+                        if !gate.emittedAny { gate = DotFinalGate(question) }
+                        continue
+                    }
+                    return
+                }
+            }
+        }
     }
 
     private func startDotProactiveWatcher() {
@@ -1544,12 +1589,6 @@ final class TestSession: ObservableObject {
             selectingTypingTarget = false
             switch result {
             case .ready(let target):
-                if app.id == TypingApp.codex.id && DotSurface.dotList(target.field) != nil {
-                    status = "普通 Codex 模式 · 请先选择普通聊天，或在双向语音中勾选 Dot 模式"
-                    log(status)
-                    release(.direct)
-                    return
-                }
                 if target.clipboardCompat {
                     self.log("\(app.label) 未暴露标准输入框，已启用兼容模式（请确保光标停留在聊天输入框内）")
                 }
@@ -1692,6 +1731,8 @@ final class TestSession: ObservableObject {
         env.removeValue(forKey: "COMMVM_DOT_PLAN")
         env.removeValue(forKey: "COMMVM_DOT_INBOUND")
         stopDotProactiveWatcher()
+        inlineDotReader?.cancel()
+        inlineDotReader = nil
         dotList = nil
         manualDotRunning = false
         activeDotGroup = ""
@@ -1800,6 +1841,8 @@ final class TestSession: ObservableObject {
             running = false
             if manualDotRunning { manualDotEnabled = false }
             stopDotProactiveWatcher()
+            inlineDotReader?.cancel()
+            inlineDotReader = nil
             manualDotRunning = false
             clearManualDotReview()
             return
@@ -1851,6 +1894,8 @@ final class TestSession: ObservableObject {
                 self.handsFreeRetryText = nil
                 if self.manualDotRunning { self.manualDotEnabled = false }
                 self.stopDotProactiveWatcher()
+                self.inlineDotReader?.cancel()
+                self.inlineDotReader = nil
                 self.manualDotRunning = false
                 self.manualDotConfirmedDraft = ""
                 self.clearManualDotReview()
@@ -2302,8 +2347,7 @@ final class TestSession: ObservableObject {
                 self.replyToCapture(false)
                 return
             }
-            guard target.isFocused, self.matchesDotList(target),
-                  self.manualDotRunning || target.targetApp?.id != TypingApp.codex.id || DotSurface.dotList(target.field) == nil else {
+            guard target.isFocused, self.matchesDotList(target) else {
                 self.skipNativeDictation(self.manualDotRunning
                     ? "原 Dot 输入框不再聚焦 · 跳过；请回到所选输入框，不会自动重绑"
                     : "未能恢复或重新定位原窗口的输入框 · 本段已跳过")
@@ -2871,16 +2915,31 @@ final class TestSession: ObservableObject {
                 log("检测到语音回复口令「\(phrase)」· 本轮将语音回传")
             }
             var codexNonce: String?
+            var inlineDotContext: (nonce: String, surface: DotSurface)?
+            let isInlineCodexDot = !manualDotRunning
+                && target.targetApp?.id == TypingApp.codex.id
+                && target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier
+                && DotSurface.dotList(target.field) != nil
             if !manualDotRunning, armReplies, shouldReplyThisTurn, let nonce = captureCodexReply,
                target.targetApp?.id == TypingApp.codex.id,
                target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier {
-                let proof = await verifyCurrentCodexChat(nonce, draft: expected, target: target)
-                guard !proof.moved, !Task.isCancelled, !stopping, target.isFocused,
-                      editorTextMatches(target.liveText, expected: expected, target: target) else {
-                    status = "聊天或草稿已变化 · 未按回车"
-                    return
+                if isInlineCodexDot {
+                    do {
+                        let surface = try DotSurface.capture(target.field)
+                        inlineDotContext = (nonce, surface)
+                    } catch {
+                        let reason = (error as? DotSurface.CaptureFailure)?.rawValue ?? "定位失败"
+                        log("Codex Dot 动态提取不可用 · " + reason)
+                    }
+                } else {
+                    let proof = await verifyCurrentCodexChat(nonce, draft: expected, target: target)
+                    guard !proof.moved, !Task.isCancelled, !stopping, target.isFocused,
+                          editorTextMatches(target.liveText, expected: expected, target: target) else {
+                        status = "聊天或草稿已变化 · 未按回车"
+                        return
+                    }
+                    if proof.armed { codexNonce = nonce }
                 }
-                if proof.armed { codexNonce = nonce }
             }
             if manualDotRunning, !matchesDotList(target) || dotSource == nil || captureDotNonce != dotSource
                 || !target.dotComposerAttachmentsClear(expectedDraft: expected)
@@ -2914,7 +2973,10 @@ final class TestSession: ObservableObject {
                 }
             } else if pressed && armReplies && !manualDotRunning && shouldReplyThisTurn {
                 let message = expected.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let codexNonce {
+                if let inlineDot = inlineDotContext {
+                    replyDigest = "codex-dot:" + inlineDot.nonce
+                    watchInlineDotReply(nonce: inlineDot.nonce, surface: inlineDot.surface, question: message, target: target)
+                } else if let codexNonce {
                     replyDigest = CodexReplyWire.answerTag(nonce: codexNonce, at: sentAt, message: message)
                 } else if target.targetApp?.id == TypingApp.antigravity.id,
                           target.app.bundleIdentifier == TypingApp.antigravity.bundleIdentifier {

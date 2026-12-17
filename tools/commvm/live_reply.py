@@ -1,4 +1,5 @@
 """Opt-in group replies. Bind a fresh press, client, chat and final answer; never persist text."""
+import base64
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 import hashlib
@@ -334,6 +335,7 @@ class Bridge:
         self.plan, self.fingerprint = plan, fingerprint
         self.routes = routes(plan)
         self.group = self.pending = self.ready = self.worker = None
+        self.inline_dot = None
         self.generation = 0
         self.until = 0
         self.lock = threading.Lock()
@@ -346,7 +348,7 @@ class Bridge:
                 if route.client == 'codex':
                     if route.chat:
                         codex_source(route.chat)
-                else:
+                elif route.chat:
                     transcript(*route).stat()
             except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
                 print(f'{route.client} 回传跳过 · 请检查绑定聊天', flush=True)
@@ -365,7 +367,9 @@ class Bridge:
             self.generation += 1
             if self.pending:
                 self.pending.probe.cancel()
-            self.group = self.pending = self.ready = None
+            if self.inline_dot:
+                self.inline_dot[3].cancel()
+            self.group = self.pending = self.ready = self.inline_dot = None
 
     def begin(self, group, press):
         self.cancel()
@@ -434,6 +438,12 @@ class Bridge:
         if not ticket:
             return
         route, epoch, valid, probe, nonce, source, marked = ticket
+        if (route.client == 'codex' and nonce and acknowledgment == f'codex-dot:{nonce}'
+                and valid()):
+            self.deadline = time.monotonic() + 120
+            self.inline_dot = (nonce, epoch, valid, probe, self.group, set())
+            print('回传等待 · 已识别 Codex Dot 窗口，等待回复', flush=True)
+            return
         parts = acknowledgment.split(':')
         client, fingerprint = parts[0], parts[-1]
         sent_at = None
@@ -501,6 +511,48 @@ class Bridge:
 
         # Cancelled workers can finish cleanup without suppressing the next group's reply.
         self.worker = threading.Thread(target=wait, daemon=True)
+        self.worker.start()
+
+    def inline_dot_reply(self, message, group):
+        """Handle a Dot-window reply extracted while running in normal Codex dual-channel mode."""
+        if not message or not message.startswith('CODEX_DOT_REPLY:'):
+            return
+        parts = message.split(':', 2)
+        state = self.inline_dot
+        if not state or len(parts) != 3:
+            return
+        nonce, epoch, valid, probe, target_group, sent_texts = state
+        if parts[1] != nonce or group != target_group or not valid():
+            return
+        try:
+            if len(parts[2]) > 8192:
+                raise ValueError('too long')
+            text = base64.b64decode(parts[2], validate=True).decode('utf-8').strip()
+            if not text or len(text) > self.plan['limit'] or text in sent_texts:
+                return
+        except (ValueError, UnicodeError):
+            return
+        sent_texts.add(text)
+
+        def work():
+            try:
+                self.check_plan()
+                if not valid():
+                    return
+                raw = render(text, self.plan['voice'], self.plan['rate'])
+                if self.plan.get('soften') is True:
+                    raw = soften_pauses(raw)
+                pcm = prepare_pcm(raw)
+                prepared = probe.result(timeout=15)
+                if not valid():
+                    return
+                with self.lock:
+                    if epoch == self.generation and valid():
+                        self.ready = valid, self.check_plan, pcm, prepared
+            except Exception as exc:
+                print('回传已跳过 · ' + type(exc).__name__, flush=True)
+
+        self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
 
     def tx_trace(self, valid):
