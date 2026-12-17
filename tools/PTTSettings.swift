@@ -4401,11 +4401,9 @@ struct SettingsView: View {
                                     set: { newVal in
                                         plan[item.id].enabled = newVal
                                         if newVal && !(item.id == TypingApp.codex.id && plan[item.id].dotMode == true) {
+                                            plan[item.id].followActive = true
                                             if plan[item.id].voiceTriggerOnly == nil {
                                                 plan[item.id].voiceTriggerOnly = true
-                                            }
-                                            if item.id == TypingApp.antigravity.id && plan[item.id].followActive == nil && plan[item.id].chat.isEmpty {
-                                                plan[item.id].followActive = true
                                             }
                                         }
                                     }))
@@ -4420,29 +4418,9 @@ struct SettingsView: View {
                                     set: { plan[item.id].dotProactive = $0 ? true : nil }))
                             }
                             Text(plan.enabled && plan[item.id].enabled
-                                 ? "启动时打开 Dot，连续回传回复到上方群（按上方字数上限，最高 1000 字）。取消勾选可恢复普通 Codex 设置。"
+                                 ? "启动时打开 Dot，全双工连续语音回复；取消勾选可切回普通 Codex 动态双通道。"
                                  : "启动时打开 Dot，只提交听写。开启总开关和 Codex 回传后可双向对讲。")
                                 .font(.caption).foregroundStyle(.secondary)
-                        } else if item.id == TypingApp.codex.id {
-                            Picker("Codex 回传来源", selection: Binding(
-                                get: { plan[item.id].followActive == true },
-                                set: { plan[item.id].followActive = $0 })) {
-                                Text("固定绑定（旧方式）").tag(false)
-                                Text("跟随当前 Codex 聊天").tag(true)
-                            }
-                            Text("按回车前用 Codex 默认 ⌘⌥L 核对聊天，并恢复普通文字剪贴板。若剪贴板含文件、富文本，或没有本地聊天链接，本次不回传。")
-                                .font(.caption).foregroundStyle(.secondary)
-                        } else if item.id == TypingApp.antigravity.id && plan[item.id].enabled {
-                            Picker("Antigravity 回传来源", selection: Binding(
-                                get: { plan[item.id].followActive == true },
-                                set: { plan[item.id].followActive = $0 })) {
-                                Text("跟随当前 Antigravity 聊天（免填 UUID）").tag(true)
-                                Text("固定绑定（填聊天 UUID）").tag(false)
-                            }
-                            if plan[item.id].followActive == true {
-                                Text("自动按本次发送内容的摘要匹配当前 Antigravity 对话，无需手动填写 UUID。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
                         }
                         if ReplyPlan.supported.contains(item.id)
                             && plan.enabled && plan[item.id].enabled
@@ -4453,16 +4431,10 @@ struct SettingsView: View {
                                 Text("按语音口令触发（推荐 · Vibe Coding）").tag(true)
                                 Text("每轮自动语音回复").tag(false)
                             }
-                            if plan[item.id].voiceTriggerOnly == true {
-                                Text("平时保持单向听写；仅在话里说出触发词（如「请给我语音回复一下当前进度」）时，本轮才语音播报回复。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        if ReplyPlan.supported.contains(item.id)
-                            && plan[item.id].followActive != true
-                            && (item.id != TypingApp.codex.id || plan[item.id].dotMode != true) {
-                            TextField("\(item.label) 聊天 UUID", text: Binding(get: { plan[item.id].chat },
-                                set: { plan[item.id].chat = $0 }))
+                            Text(plan[item.id].voiceTriggerOnly == true
+                                 ? "自动跟随当前聊天，平时保持单向听写；仅在话里说出触发词（见「语音快捷指令」）时语音播报本轮回复。"
+                                 : "自动跟随当前聊天，每轮最终回复都会自动语音播报。")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
