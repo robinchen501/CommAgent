@@ -138,6 +138,68 @@ def tail(path, cursor, valid, startup_deadline=lambda: float("inf")):
             yield json.loads(line)
 
 
+def recent_codex_sources(limit=8):
+    home = Path.home()/'.codex'
+    sessions = (home/'sessions').resolve()
+    result = {}
+    try:
+        with sqlite3.connect((home/'state_5.sqlite').as_uri()+'?mode=ro', uri=True, timeout=.1) as db:
+            rows = db.execute(
+                'select id, rollout_path from threads where archived=0 order by updated_at desc limit ?',
+                (limit,),
+            ).fetchall()
+    except sqlite3.Error:
+        return result
+    for thread, raw_path in rows:
+        try:
+            path = Path(raw_path).resolve()
+            if path.is_relative_to(sessions) and path.name.endswith('-'+thread+'.jsonl') and path.is_file():
+                result[path] = Cursor.at_end(path)
+        except OSError:
+            continue
+    return result
+
+
+def follow_codex_auto(cursors, valid, expected, deadline, *, submitted_at=None, accepted=None):
+    """Locate whichever local Codex rollout receives the exact submitted user_message."""
+    tracked = dict(cursors)
+    while valid() and time.monotonic() < deadline:
+        for p, _ in recent_codex_sources(limit=4).items():
+            if p not in tracked:
+                tracked[p] = Cursor(0, 0)
+        for path, cur in list(tracked.items()):
+            try:
+                with path.open('rb') as f:
+                    st = os.fstat(f.fileno())
+                    if st.st_size <= cur.offset:
+                        continue
+                    f.seek(cur.offset)
+                    while True:
+                        row_offset = f.tell()
+                        raw = f.readline(2**21)
+                        if not raw or not raw.endswith(b'\n'):
+                            break
+                        tracked[path] = Cursor(st.st_ino, f.tell())
+                        try:
+                            row = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if row.get('type') != 'event_msg':
+                            continue
+                        payload = row.get('payload') or {}
+                        if payload.get('type') == 'user_message':
+                            msg = payload.get('message')
+                            if isinstance(msg, str) and digest(msg) == expected and (submitted_at is None or fresh(row, submitted_at)):
+                                return follow(
+                                    tail(path, Cursor(st.st_ino, row_offset), valid, lambda: float('inf')),
+                                    expected, submitted_at=submitted_at, accepted=accepted,
+                                )
+            except OSError:
+                continue
+        time.sleep(.2)
+    return None
+
+
 def rollout(thread):
     home = Path.home()/'.codex'
     with sqlite3.connect((home/'state_5.sqlite').as_uri()+'?mode=ro', uri=True, timeout=.1) as db:
@@ -336,6 +398,7 @@ class Bridge:
         self.routes = routes(plan)
         self.group = self.pending = self.ready = self.worker = None
         self.inline_dot = None
+        self.codex_auto_cursors = None
         self.generation = 0
         self.until = 0
         self.lock = threading.Lock()
@@ -369,7 +432,7 @@ class Bridge:
                 self.pending.probe.cancel()
             if self.inline_dot:
                 self.inline_dot[3].cancel()
-            self.group = self.pending = self.ready = self.inline_dot = None
+            self.group = self.pending = self.ready = self.inline_dot = self.codex_auto_cursors = None
 
     def begin(self, group, press):
         self.cancel()
@@ -388,6 +451,8 @@ class Bridge:
                 else:
                     path = transcript(*route)
                     source = Source(path, Cursor.at_end(path))
+            elif route.chat is None:
+                self.codex_auto_cursors = recent_codex_sources()
             epoch, sid = self.generation, press[1]
             self.group = group
             started = time.monotonic()
@@ -447,19 +512,25 @@ class Bridge:
         parts = acknowledgment.split(':')
         client, fingerprint = parts[0], parts[-1]
         sent_at = None
-        if client == 'codex' and len(parts) == 4 and parts[1] == nonce and re.fullmatch('[0-9]{13}', parts[2]):
+        codex_auto = False
+        if client == 'codex-auto' and route.client == 'codex' and len(parts) == 4 and parts[1] == nonce and re.fullmatch('[0-9]{13}', parts[2]):
+            client = 'codex'
+            sent_at = int(parts[2]) / 1000
+            codex_auto = True
+        elif client == 'codex' and len(parts) == 4 and parts[1] == nonce and re.fullmatch('[0-9]{13}', parts[2]):
             sent_at = int(parts[2]) / 1000
         now = time.time()
         verified = (len(parts) == 2 if route.client != 'codex' else
+                    (sent_at is not None and now - sent_at < 3) if codex_auto else
                     sent_at is not None and marked is not None
                     and marked - .001 <= sent_at <= now + .001
                     and now - sent_at < 2 and sent_at - marked < 3)
-        if (not source or client != route.client or not re.fullmatch('[a-f0-9]{64}', fingerprint)
+        if ((not source and not codex_auto) or client != route.client or not re.fullmatch('[a-f0-9]{64}', fingerprint)
                 or not verified or not valid()):
             probe.cancel()
             self.cancel()
             return
-        path, cursor = source
+        path, cursor = (None, self.codex_auto_cursors or {}) if codex_auto else source
         print(f'回传等待 · {client} 已锁定本轮聊天', flush=True)
         submitted = time.monotonic()
         self.deadline = submitted + 180
@@ -473,8 +544,12 @@ class Bridge:
             try:
                 snapshot = None
                 if client == 'codex':
-                    answer = follow(tail(path, cursor, valid, lambda: confirmation_deadline),
-                                    fingerprint, submitted_at=sent_at, accepted=confirmed)
+                    if codex_auto:
+                        answer = follow_codex_auto(cursor, valid, fingerprint, confirmation_deadline,
+                                                   submitted_at=sent_at, accepted=confirmed)
+                    else:
+                        answer = follow(tail(path, cursor, valid, lambda: confirmation_deadline),
+                                        fingerprint, submitted_at=sent_at, accepted=confirmed)
                 else:
                     if path is None:
                         answer, snapshot = follow_antigravity_auto(cursor, valid, fingerprint, confirmation_deadline) or (None, None)

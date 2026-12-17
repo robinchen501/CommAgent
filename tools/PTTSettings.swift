@@ -2919,6 +2919,7 @@ final class TestSession: ObservableObject {
                 log("检测到语音回复口令「\(phrase)」· 本轮将语音回传")
             }
             var codexNonce: String?
+            var codexAutoNonce: String?
             var inlineDotContext: (nonce: String, surface: DotSurface)?
             let isInlineCodexDot = !manualDotRunning
                 && target.targetApp?.id == TypingApp.codex.id
@@ -2942,7 +2943,12 @@ final class TestSession: ObservableObject {
                         status = "聊天或草稿已变化 · 未按回车"
                         return
                     }
-                    if proof.armed { codexNonce = nonce }
+                    if proof.armed {
+                        codexNonce = nonce
+                    } else {
+                        codexAutoNonce = nonce
+                        log("自动按消息摘要匹配当前 Codex 聊天（免剪贴板）")
+                    }
                 }
             }
             if manualDotRunning, !matchesDotList(target) || dotSource == nil || captureDotNonce != dotSource
@@ -2982,6 +2988,10 @@ final class TestSession: ObservableObject {
                     watchInlineDotReply(nonce: inlineDot.nonce, surface: inlineDot.surface, question: message, target: target)
                 } else if let codexNonce {
                     replyDigest = CodexReplyWire.answerTag(nonce: codexNonce, at: sentAt, message: message)
+                } else if let codexAutoNonce {
+                    let ms = Int64((sentAt.timeIntervalSince1970 * 1000).rounded())
+                    let hash = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+                    replyDigest = "codex-auto:\(codexAutoNonce):\(ms):\(hash)"
                 } else if target.targetApp?.id == TypingApp.antigravity.id,
                           target.app.bundleIdentifier == TypingApp.antigravity.bundleIdentifier {
                     let hash = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
