@@ -94,9 +94,9 @@ class GroupFollowMonitor:
         self._completed_sids = deque(maxlen=256)
         self._last_switch_at = 0.0
         self._active_group = None
-        self._last_press_sid = None
+        self._last_press = None
         self.reply_muted = None
-        self._reply_sid = None
+        self._reply_press = None
         self._targets_mtime = None
         self._keywords = ("codex", "antigravity")
         self._proc = None
@@ -147,9 +147,8 @@ class GroupFollowMonitor:
                     with self._lock:
                         if self.reply_muted == group_name:
                             continue
-                        if sid != self._last_press_sid:
-                            self._last_press_sid = sid
-                            self._reply_sid = sid
+                        if (group_name, sid) != self._last_press:
+                            self._last_press = self._reply_press = (group_name, sid)
                             self._pending_press = (group_name, sid, now)
                         if self._is_known_target(group_name):
                             self._pending_switch = (group_name, sid, now)
@@ -169,8 +168,7 @@ class GroupFollowMonitor:
                 if curr:
                     with self._lock:
                         channel = curr.group(1).strip()
-                        if self._active_group != channel:
-                            self._reply_sid = None
+                        self._invalidate_other_group(channel)
                         self._current_group_event = (channel, time.monotonic())
                     continue
                 member = MEMBER_LIST_RE.search(line)
@@ -193,6 +191,8 @@ class GroupFollowMonitor:
                             # so it never overwrites a rapid double-click to a third group (e.g. codex -> Antigravity -> muse).
                             if self._active_group and group_name.lower() == self._active_group.lower():
                                 continue
+                            # Invalidate immediately, even if the UI coalesces B -> A.
+                            self._invalidate_other_group(group_name)
                             # Do not overwrite a pending speak-triggered switch that carries a clip sid.
                             if not self._pending_switch or self._pending_switch[0].lower() != group_name.lower():
                                 self._pending_switch = (group_name, None, now)
@@ -200,15 +200,23 @@ class GroupFollowMonitor:
         except OSError:
             pass
 
+    def _invalidate_other_group(self, group):
+        # Caller holds _lock. Returning to the old group must not revive a press.
+        if self._reply_press and self._reply_press[0] != group:
+            self._reply_press = None
+
     def reply_current(self, group, sid):
+        """Return this press's identity, not just equality of potentially reused SIDs."""
         with self._lock:
-            return (self._active_group == group and self._reply_sid == sid
+            if (self._active_group == group and self._reply_press == (group, sid)
                     and not self._stop.is_set() and self._thread.is_alive()
-                    and (not self._pending_switch or self._pending_switch[0] == group))
+                    and (not self._pending_switch or self._pending_switch[0] == group)):
+                return self._reply_press
 
     def set_active_group(self, group_name):
         with self._lock:
             self._active_group = group_name.strip() if group_name else None
+            self._invalidate_other_group(self._active_group)
 
     def pop_switch_request(self, current_group):
         now = time.monotonic()
@@ -233,7 +241,7 @@ class GroupFollowMonitor:
     def mark_switch_succeeded(self):
         with self._lock:
             self._last_switch_at = time.monotonic()
-            self._pending_press = None
+            # pop_switch_request already consumed its own sid. Keep any newer press.
 
     def wait_current_group(self, target_group, since_ts, timeout=1.2):
         wanted = target_group.strip().lower()
@@ -241,7 +249,7 @@ class GroupFollowMonitor:
         while time.monotonic() < deadline:
             with self._lock:
                 evt = self._current_group_event
-            if evt and evt[1] >= since_ts and wanted in evt[0].lower():
+            if evt and evt[1] >= since_ts and wanted == evt[0].strip().lower():
                 return True
             time.sleep(0.03)
         return False
@@ -492,12 +500,12 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     subprocess.run(["/usr/bin/openssl","x509","-checkend","60","-noout","-in",str(cert)],
                                    check=True,timeout=2,capture_output=True)
                     from commvm.radio_tx import controller, CAPTURE_WARMUP
-                    from commvm.live_reply import rollout
-                    rollout(bridge.chat).stat()
+                    bridge.check_sources()
                     with controller(RUNTIME):
                         print(f"CommVM 已绑定 · 双向 TLS 已连接 · 录音等待 {CAPTURE_WARMUP*1000:.0f} 毫秒",flush=True)
                 except Exception as exc:
                     print(f"CommVM 聊天或连接检查失败 · {type(exc).__name__} · 仅保留入站",flush=True)
+                    bridge.close()
                     bridge = None
         current_group = read_lab_channel().get("name")
         monitor.set_active_group(current_group)
@@ -557,7 +565,9 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                                         pcm = decode_clip(raw_amr)
                                         if pcm and not stopping.is_set():
                                             print("正在补播切群首条语音", flush=True)
-                                            dictate(pcm, time.monotonic(), stopping)
+                                            if bridge:
+                                                bridge.begin(current_group, (target_group, first_sid, switch_started_at))
+                                            dictate(pcm, time.monotonic(), stopping, bridge=bridge)
                                 except (OSError, ValueError, subprocess.SubprocessError):
                                     print("切群首条语音补播失败 · 后续语音将实时上屏", flush=True)
                         monitor.mark_switch_succeeded()
@@ -597,7 +607,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     continue
 
                 if bridge:
-                    bridge.begin(current_group, press_event)
+                    bridge.begin(current_group, press_event if triggered_by_event else None)
                 first_audio_at = time.monotonic()
                 print(triggered_reason, flush=True)
                 print("PTT_HANDSFREE_BEGIN", flush=True)

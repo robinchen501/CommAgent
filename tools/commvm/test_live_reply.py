@@ -33,7 +33,7 @@ class LiveTests(unittest.TestCase):
         self.path = self.rt/'chat.jsonl'
         self.path.write_text('old\n')
         self.plan = dict(enabled=True,live=True,persistentReplies=True,voice='Tingting',limit=100,rate=180,
-                         groups={'codex':'A'},chat='a'*36)
+                         groups={'codex':'A'},chat='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')
         self.stop = threading.Event()
         self.monitor = Mock()
         self.bridge = Bridge(self.rt,self.stop,self.monitor,self.plan)
@@ -71,7 +71,7 @@ class LiveTests(unittest.TestCase):
             rendered.set()
             return b'\x10\x27'*1600
         with patch('commvm.live_reply.render',side_effect=render):
-            self.bridge.submitted(digest('测试'))
+            self.bridge.submitted('codex:'+digest('测试'))
             self.assertTrue(rendered.wait(1))
             self.assertFalse(self.bridge.busy('A'))
             release.set()
@@ -89,7 +89,7 @@ class LiveTests(unittest.TestCase):
         with self.path.open('a') as f:
             for row in events():
                 print(json.dumps(row),file=f)
-        self.bridge.submitted(digest('其他'))
+        self.bridge.submitted('codex:'+digest('其他'))
         self.bridge.worker.join(1)
         self.assertFalse(self.bridge.busy('A'))
 
@@ -111,7 +111,7 @@ class LiveTests(unittest.TestCase):
             for row in events():
                 print(json.dumps(row),file=f)
         with patch('commvm.live_reply.render',return_value=b'\x10\x27'*1600):
-            self.bridge.submitted(digest('测试'))
+            self.bridge.submitted('codex:'+digest('测试'))
             self.bridge.worker.join(2)
         self.assertEqual(self.bridge.ready is not None, ready)
 
@@ -177,5 +177,5 @@ class LiveTests(unittest.TestCase):
 
     def test_missing_press(self):
         self.bridge.begin('A',None)
-        self.bridge.submitted(digest('测试'))
+        self.bridge.submitted('codex:'+digest('测试'))
         self.assertIsNone(self.bridge.worker)

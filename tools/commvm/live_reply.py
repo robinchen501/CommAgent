@@ -1,12 +1,15 @@
-"""One opt-in Codex response per verified PTT submission, no transcript persistence."""
+"""Opt-in group replies. Bind a fresh press, client, chat and final answer; never persist text."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
+from typing import NamedTuple
+from uuid import UUID
 
 from .radio_tx import transmit, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
@@ -54,7 +57,35 @@ def follow(rows, expected):
                 final = item['text']
 
 
-def tail(path, mark, valid):
+class Cursor(NamedTuple):
+    position: int
+    device: int
+    inode: int
+    anchor: bytes
+
+    @classmethod
+    def at_end(cls, path):
+        with path.open('rb') as f:
+            st = os.fstat(f.fileno())
+            f.seek(max(0, st.st_size - 128))
+            last = f.read(128)
+            if f.tell() != st.st_size or (last and not last.endswith(b'\n')):
+                raise ValueError('chat update in progress')
+            return cls(st.st_size, st.st_dev, st.st_ino, last)
+
+    def verify(self, path):
+        with path.open('rb') as f:
+            st = os.fstat(f.fileno())
+            if (st.st_dev, st.st_ino) != (self.device, self.inode) or st.st_size < self.position:
+                raise ValueError('chat replaced')
+            f.seek(self.position - len(self.anchor))
+            if f.read(len(self.anchor)) != self.anchor:
+                raise ValueError('chat rewritten')
+
+
+def tail(path, cursor, valid):
+    mark = cursor.position
+    cursor.verify(path)
     with path.open('rb') as f:
         f.seek(mark)
         warn_at = time.monotonic()+8
@@ -79,111 +110,239 @@ def rollout(thread):
         path, = db.execute('select rollout_path from threads where id=? and archived=0',
                            (thread,)).fetchone()
     path = Path(path).resolve()
-    if not path.is_relative_to((home/'sessions').resolve()) or not path.name.endswith(thread+'.jsonl'):
+    if not path.is_relative_to((home/'sessions').resolve()) or not path.name.endswith('-'+thread+'.jsonl'):
         raise ValueError('unverified chat')
     return path
 
 
+def transcript(client, chat):
+    if client == 'codex':
+        return rollout(chat)
+    if client == 'antigravity':
+        path = (Path.home()/'.gemini'/'antigravity'/'brain'/chat/
+                '.system_generated'/'logs'/'transcript.jsonl')
+        if path.resolve() == path and path.is_file():
+            return path
+    raise ValueError('unverified chat')
+
+
+def follow_antigravity(path, cursor, valid, expected):
+    """Only an explicit request followed by one completed, tool-free model answer.
+
+    Do not guess the final answer to a tool run or accept a pending/rewritten step.
+    The local transcript has no Codex-style task_complete, so require its terminal
+    row to remain the unchanged end of this exact transcript before handoff.
+    """
+    rows = tail(path, cursor, valid)
+    try:
+        user = next(rows, None)
+        if (not user or user.get('type') != 'USER_INPUT' or user.get('source') != 'USER_EXPLICIT'
+                or user.get('status') != 'DONE' or type(user.get('step_index')) is not int):
+            return
+        match = re.fullmatch(r'<USER_REQUEST>(.*?)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>)?\s*',
+                             user.get('content', ''), re.DOTALL)
+        if not match or digest(match[1]) != expected:
+            return
+        final = next(rows, None)
+        if (not final or final.get('source') != 'MODEL' or final.get('type') != 'PLANNER_RESPONSE'
+                or final.get('status') != 'DONE' or type(final.get('step_index')) is not int
+                or final['step_index'] != user['step_index'] + 1 or final.get('tool_calls')
+                or final.get('is_final', True) is not True or final.get('phase', 'final_answer') != 'final_answer'
+                or not isinstance(final.get('content'), str) or not final['content'].strip()):
+            return
+        # A transcript update with another step is ambiguous even if it arrived in one write.
+        snapshot = Cursor.at_end(path)
+        with path.open('rb') as f:
+            f.seek(cursor.position)
+            if ([json.loads(f.readline(2**22)) for _ in range(2)] != [user, final]
+                    or f.tell() != snapshot.position):
+                return
+        for _ in range(4):
+            if not valid():
+                return
+            time.sleep(.2)
+        if valid() and snapshot == Cursor.at_end(path):
+            return final['content'], snapshot
+    finally:
+        rows.close()
+
+
+class Route(NamedTuple):
+    client: str
+    chat: str
+
+
+def routes(plan):
+    groups = plan['groups']
+    clients = plan.get('clients', {'codex': {'enabled': True, 'chat': plan.get('chat')}})
+    names = [v.strip().casefold() for v in groups.values() if v.strip()]
+    result = {}
+    for client in ('codex', 'antigravity'):
+        config = clients.get(client)
+        group = groups.get(client, '').strip()
+        if (not group or names.count(group.casefold()) != 1 or not isinstance(config, dict)
+                or config.get('enabled') is not True):
+            continue
+        chat = config.get('chat')
+        if not isinstance(chat, str) or not re.fullmatch('[0-9a-fA-F-]{36}', chat):
+            continue
+        try:
+            normalized = str(UUID(chat))
+        except ValueError:
+            continue
+        if normalized == chat.lower():
+            result[group] = Route(client, normalized)
+    return result
+
+
 class Bridge:
-    def __init__(self, rt, stop, monitor, plan):
+    def __init__(self, rt, stop, monitor, plan, fingerprint=None):
         self.rt, self.stop, self.monitor = rt, stop, monitor
-        self.plan = plan
-        self.group = plan['groups']['codex']
-        self.chat = plan['chat']
-        self.pending = self.ready = self.worker = None
+        self.plan, self.fingerprint = plan, fingerprint
+        self.routes = routes(plan)
+        self.group = self.pending = self.ready = self.worker = None
         self.generation = 0
         self.until = 0
+        self.lock = threading.Lock()
         # A single microphone must never have overlapping local checks.
         self.probes = ThreadPoolExecutor(max_workers=1, thread_name_prefix='commvm-probe')
 
+    def check_sources(self):
+        for group, route in list(self.routes.items()):
+            try:
+                transcript(*route).stat()
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                print(f'{route.client} 回传跳过 · 请检查绑定聊天', flush=True)
+                del self.routes[group]
+        if not self.routes:
+            raise ValueError('no verified chat')
+
+    def check_plan(self):
+        if self.fingerprint:
+            data = (self.rt/'reply-plan.json').read_bytes()
+            if hashlib.sha256(data).hexdigest() != self.fingerprint:
+                raise ValueError('binding changed')
+
     def cancel(self):
-        self.generation += 1
-        if self.pending:
-            self.pending[-1].cancel()
-        self.pending = self.ready = None
+        with self.lock:
+            self.generation += 1
+            if self.pending:
+                self.pending[-1].cancel()
+            self.group = self.pending = self.ready = None
 
     def begin(self, group, press):
         self.cancel()
-        if group != self.group or not press or press[0] != group:
+        route = self.routes.get(group)
+        if not route or not press or press[0] != group or not press[1] or press[1] == '0':
+            return
+        token = self.monitor.reply_current(group, press[1])
+        if not token:
             return
         try:
-            path = rollout(self.chat)
-            mark = path.stat().st_size
+            self.check_plan()
+            path = transcript(*route)
+            cursor = Cursor.at_end(path)
             epoch, sid = self.generation, press[1]
+            self.group = group
             started = time.monotonic()
             self.deadline = float('inf')
+
             def valid():
-                return time.monotonic() < self.deadline and self.valid(epoch, sid)
+                return (not self.stop.is_set() and epoch == self.generation
+                        and time.monotonic() < self.deadline and self.monitor.reply_current(group, sid) is token)
+
             def check():
                 if not valid():
                     raise RuntimeError('cancelled')
-                result = prepare_turn(self.rt, self.group, valid)
+                result = prepare_turn(self.rt, group, valid)
                 print(f'回传自检通过 · 按键后 {time.monotonic()-started:.2f} 秒', flush=True)
                 return result
-            self.pending = path, mark, epoch, valid, self.probes.submit(check)
+
+            self.pending = route, path, cursor, epoch, valid, self.probes.submit(check)
         except Exception:
-            print('回传跳过 · 无法定位指定聊天', flush=True)
+            print('回传跳过 · 无法定位指定聊天或设置已更改', flush=True)
 
-    def valid(self, epoch, sid):
-        return (not self.stop.is_set() and epoch == self.generation
-                and self.monitor.reply_current(self.group, sid))
-
-    def submitted(self, fingerprint):
+    def submitted(self, acknowledgment):
         ticket, self.pending = self.pending, None
-        if not ticket or not re.fullmatch('[a-f0-9]{64}',fingerprint):
+        if not ticket:
             return
-        if self.worker and self.worker.is_alive():
+        route, path, cursor, epoch, valid, probe = ticket
+        client, _, fingerprint = acknowledgment.partition(':')
+        if client != route.client or not re.fullmatch('[a-f0-9]{64}', fingerprint) or not valid():
+            probe.cancel()
+            self.cancel()
             return
-        path, mark, epoch, valid, probe = ticket
-        print('回传等待 · 绑定聊天尾号 '+self.chat[-6:], flush=True)
+        print(f'回传等待 · {client} 聊天尾号 {route.chat[-6:]}', flush=True)
         submitted = time.monotonic()
         self.deadline = submitted + 180
+
         def wait():
             try:
-                answer = follow(tail(path,mark,valid),fingerprint)
+                snapshot = None
+                if client == 'codex':
+                    answer = follow(tail(path, cursor, valid), fingerprint)
+                else:
+                    answer, snapshot = follow_antigravity(path, cursor, valid, fingerprint) or (None, None)
                 if not answer or not valid():
                     print('回传跳过 · 对话未匹配或已取消', flush=True)
                     return
-                event = dict(agent='codex',turn_id=str(epoch),role='assistant',
-                             phase='final_answer',text=answer)
+                event = dict(agent=client, turn_id=str(epoch), role='assistant',
+                             phase='final_answer', text=answer)
                 text, = replies([json.dumps(event)])
-                if len(text)>self.plan['limit']:
+                if len(text) > self.plan['limit']:
                     raise ValueError('too long')
-                raw = render(text,self.plan['voice'],self.plan['rate'])
+                raw = render(text, self.plan['voice'], self.plan['rate'])
                 if self.plan.get('soften') is True:
                     raw = soften_pauses(raw)
                 pcm = prepare_pcm(raw)
                 rendered = time.monotonic()
                 prepared = probe.result(timeout=15)
-                if valid():
-                    now = time.monotonic()
-                    print(f'回传准备完成 · 提交到合成 {rendered-submitted:.2f} 秒 · 额外等待自检 {now-rendered:.2f} 秒', flush=True)
-                    self.ready = valid, pcm, prepared
+
+                def verify_source():
+                    self.check_plan()
+                    cursor.verify(path)
+                    if snapshot and Cursor.at_end(path) != snapshot:
+                        raise ValueError('ambiguous reply')
+
+                with self.lock:
+                    if valid():
+                        self.ready = valid, verify_source, pcm, prepared
+                        now = time.monotonic()
+                        print(f'回传准备完成 · 提交到合成 {rendered-submitted:.2f} 秒 · 额外等待自检 {now-rendered:.2f} 秒', flush=True)
             except Exception as exc:
-                print('回传已跳过 · '+type(exc).__name__,flush=True)
-        self.worker = threading.Thread(target=wait,daemon=True)
+                print('回传已跳过 · '+type(exc).__name__, flush=True)
+
+        # Cancelled workers can finish cleanup without suppressing the next group's reply.
+        self.worker = threading.Thread(target=wait, daemon=True)
         self.worker.start()
 
     def busy(self, group):
-        if self.worker and self.worker.is_alive() and self.ready is None and time.monotonic()<self.until:
+        if self.group and group != self.group:
+            self.cancel()
+        if time.monotonic() < self.until:
             return True
-        if self.ready:
-            valid, pcm, prepared = self.ready
-            self.ready = None
-            if group != self.group or not valid():
-                return False
-            def send():
-                try:
-                    transmit(self.rt,group,pcm,valid,prepared=prepared)
-                except Exception as exc:
-                    print('回传中止 · 不重发 · '+type(exc).__name__,flush=True)
-                finally:
-                    self.until = time.monotonic()+.8
-            self.until = float('inf')
-            self.worker = threading.Thread(target=send,daemon=True)
-            self.worker.start()
-            return True
-        return time.monotonic()<self.until
+        with self.lock:
+            ready, self.ready = self.ready, None
+        if not ready:
+            return False
+        valid, verify_source, pcm, prepared = ready
+        if group != self.group or not valid():
+            return False
+
+        def send():
+            try:
+                verify_source()
+                if valid():
+                    transmit(self.rt, group, pcm, valid, prepared=prepared)
+            except Exception as exc:
+                print('回传中止 · 不重发 · '+type(exc).__name__, flush=True)
+            finally:
+                self.until = time.monotonic()+.8
+
+        self.until = float('inf')
+        self.worker = threading.Thread(target=send, daemon=True)
+        self.worker.start()
+        return True
 
     def close(self):
         self.cancel()
@@ -198,11 +357,10 @@ def load_bridge(rt, stop, monitor, fingerprint):
         if hashlib.sha256(data).hexdigest() != fingerprint:
             raise ValueError('binding changed')
         p = json.loads(data)
-        if (p.get('persistentReplies') is True and p.get('live') is True and p['enabled'] is True and
-                re.fullmatch('[a-f0-9-]{36}',p['chat']) and p['groups']['codex'].strip()
-                and p['voice'] in ('Tingting','Eddy (中文（中国大陆）)')
+        if (p.get('persistentReplies') is True and p.get('live') is True and p['enabled'] is True
+                and routes(p) and p['voice'] in ('Tingting','Eddy (中文（中国大陆）)')
                 and 120 <= p['rate'] <= 240 and 20 <= p['limit'] <= 180):
-            return Bridge(rt,stop,monitor,p)
+            return Bridge(rt, stop, monitor, p, fingerprint)
     except Exception:
         pass
-    print('回传未启用 · 请检查聊天和群绑定',flush=True)
+    print('回传未启用 · 请检查聊天和群绑定', flush=True)

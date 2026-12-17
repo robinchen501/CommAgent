@@ -1951,9 +1951,12 @@ final class TestSession: ObservableObject {
         guard !Task.isCancelled, !stopping, target.isFocused, verifiedAfterRemoval else { return }
         if bodyExists {
             let pressed = target.press(36)
-            if pressed && armReplies && target.targetApp?.isCodex == true {
+            if pressed && armReplies, let source = target.targetApp,
+               TypingApp.defaults.contains(where: {
+                   $0.id == source.id && $0.bundleIdentifier == target.app.bundleIdentifier
+               }) {
                 let message = expected.trimmingCharacters(in: .whitespacesAndNewlines)
-                replyDigest = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+                replyDigest = source.id + ":" + SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
             }
             status = pressed ? "已清除结束词并按回车" : "未能按回车"
             if pressed {
@@ -3056,35 +3059,20 @@ struct SettingsView: View {
         .disabled(session.running)
     }
 
-    private struct ReplyPlan: Codable, Equatable {
-        var enabled = false
-        var voice = "Tingting"
-        var rate = 180
-        var limit = 100
-        var live: Bool?
-        var persistentReplies: Bool?
-        var chat: String?
-        var soften: Bool?
-        var groups: [String: String] = [:]
-    }
     @State private var plan = ReplyPlan()
     @State private var planStatus = ""
     @State private var loadedPlan = false
     @State private var savedPlan = ReplyPlan()
-    private var repliesChanged: Bool {
-        plan != savedPlan || session.armReplies != (savedPlan.enabled && savedPlan.live == true && savedPlan.persistentReplies == true)
-            || (session.armReplies && savedPlan.chat != formalTarget)
-    }
+    private var repliesChanged: Bool { plan != savedPlan }
     private func loadPlan() {
         guard !loadedPlan else { return }
         do {
             if FileManager.default.fileExists(atPath: Self.planURL.path) {
                 let data = try Data(contentsOf: Self.planURL)
-                let saved = try JSONDecoder().decode(ReplyPlan.self, from: data)
+                let saved = try ReplyPlan.load(data)
                 savedPlan = saved
                 plan = saved
-                // Older live flags were temporary, never promote them to standing consent.
-                session.armReplies = saved.enabled && saved.live == true && saved.persistentReplies == true
+                session.armReplies = saved.armed
                 session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             }
             loadedPlan = true
@@ -3093,27 +3081,16 @@ struct SettingsView: View {
     private static var planURL: URL {
         projectRoot.appendingPathComponent(".ptt-runtime/reply-plan.json")
     }
-    private var invalidRoute: Bool {
-        let names = targets.compactMap { plan.groups[$0.id] }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
-        return Set(names).count != names.count || (plan.enabled && names.isEmpty)
-    }
+    private var validatedPlan: ReplyPlan { plan.forSaving(targets: Set(targets.map(\.id))) }
     private func savePlan() {
         do {
-            var saved = plan
-            saved.live = session.armReplies && plan.enabled
-            saved.persistentReplies = true
-            saved.chat = formalTarget
-            saved.groups = [:]
-            for item in targets {
-                let group = (plan.groups[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !group.isEmpty { saved.groups[item.id] = group }
-            }
+            let saved = validatedPlan
+            guard loadedPlan, !session.running, saved.error == nil else { return }
             let url = Self.planURL
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(saved)
             try data.write(to: url, options: .atomic)
+            session.armReplies = saved.armed
             session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             plan = saved
             savedPlan = saved
@@ -3124,18 +3101,13 @@ struct SettingsView: View {
         VStack(spacing: 14) {
             card("自动回复", icon: "arrow.left.arrow.right") {
                 HStack {
-                    Toggle("生成语音回复", isOn: Binding(
-                        get: { plan.enabled },
-                        set: { plan.enabled = $0; if !$0 { session.armReplies = false } })).toggleStyle(.switch)
+                    Toggle("语音回传总开关", isOn: $plan.enabled).toggleStyle(.switch)
                     Spacer()
                     Label("−3 dB", systemImage: "waveform").foregroundStyle(.secondary)
                 }
-                Toggle("自动回传到绑定群（记住选择）", isOn: $session.armReplies)
-                    .disabled(!plan.enabled || session.running)
-                if session.armReplies {
-                    TextField("接收 PTT 提问的 Codex 聊天 UUID", text: $targetChat)
-                    Text("保存后每次点「启动」都可连续回传。仅发送绑定聊天中由对讲提交的 Codex 最终回复。")
-                        .font(.caption).foregroundStyle(.secondary)
+                Text("总开关和对应客户端都开启后才会回传。只读指定聊天中本次提问的最终回复，等待期间切群即取消。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if plan.enabled {
                     Toggle("轻柔降低停顿底噪（实验）", isOn: Binding(
                         get: { plan.soften ?? false }, set: { plan.soften = $0 }))
                 }
@@ -3153,18 +3125,30 @@ struct SettingsView: View {
                 Stepper("回复上限  \(plan.limit) 字", value: $plan.limit, in: 20...180, step: 10)
                 Text("超过上限时停止本批生成，避免截断回复。").font(.caption).foregroundStyle(.secondary)
             }
-            card("回话群绑定", icon: "person.2") {
-                Text("填写完整群名，每个群只能绑定一个客户端。留空不回复。")
+            card("按来源群回传", icon: "person.2") {
+                Text("群名须与对讲机完全一致。聊天 UUID 在各客户端单独保存，留空时关闭回传。")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(targets) { item in
-                    HStack {
-                        Text(item.label).frame(width: 120, alignment: .leading)
-                        TextField("完整群名", text: Binding(get: { plan.groups[item.id] ?? "" },
-                            set: { plan.groups[item.id] = $0 }))
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(item.label).frame(width: 110, alignment: .leading)
+                            TextField("完整群名", text: Binding(get: { plan.groups[item.id] ?? "" },
+                                set: { plan.groups[item.id] = $0 }))
+                            if ReplyPlan.supported.contains(item.id) {
+                                Toggle("回传", isOn: Binding(get: { plan[item.id].enabled },
+                                    set: { plan[item.id].enabled = $0 }))
+                            } else {
+                                Text("仅听写").foregroundStyle(.secondary)
+                            }
+                        }
+                        if ReplyPlan.supported.contains(item.id) {
+                            TextField("\(item.label) 聊天 UUID", text: Binding(get: { plan[item.id].chat },
+                                set: { plan[item.id].chat = $0 }))
+                        }
                     }
                 }
-                if invalidRoute {
-                    Text("请检查群名是否重复，启用时至少填写一个群。").foregroundStyle(.orange)
+                if let reason = validatedPlan.error {
+                    Text(reason).foregroundStyle(.orange)
                 }
                 HStack {
                     Button("管理客户端…") { showTargetManager = true }
@@ -3172,9 +3156,7 @@ struct SettingsView: View {
                     Spacer()
                     Text(repliesChanged && planStatus != "保存失败，请检查目录权限" ? "请保存更改" : planStatus).font(.caption)
                     Button("保存设置") { savePlan() }.buttonStyle(.borderedProminent)
-                        .disabled(invalidRoute || !loadedPlan || session.running ||
-                            (session.armReplies && (!plan.enabled || formalTarget == nil ||
-                            (plan.groups["codex"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)))
+                        .disabled(validatedPlan.error != nil || !loadedPlan || session.running)
                 }
             }
         }

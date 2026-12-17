@@ -76,10 +76,10 @@ REFERENCE_SHA = '5ad312029a30f0a52192ee8af68009338fa7ddcd377bd53e0be2b3a71ffbdf9
 def verify_capture(reference, capture, report=None):
     if len(capture) != 8100 + 96000:
         raise ValueError('incomplete probe')
-    return compare_audio(reference, capture[8100:], report)
+    return compare_audio(reference, capture[8100:], report, verify_tail=True)
 
 
-def compare_audio(reference, audio, report=None):
+def compare_audio(reference, audio, report=None, *, verify_tail=False):
     import numpy as np
     if len(audio) < len(reference):
         raise ValueError('short clip')
@@ -98,15 +98,42 @@ def compare_audio(reference, audio, report=None):
     scores = np.sum(centered*r, axis=1) / np.maximum(1, np.linalg.norm(centered,axis=1)*np.linalg.norm(r))
     i = int(scores.argmax())
     aligned = windows[i]
-    head = int(np.flatnonzero(ref > 300)[0])
+    active = np.flatnonzero(ref > 300)
+    head, end = int(active[0]), int(active[-1]) + 1
     gain = np.linalg.norm(aligned)/np.linalg.norm(ref)
     head_ratio = np.linalg.norm(aligned[head:head+10]) / max(1, gain*np.linalg.norm(ref[head:head+10]))
+    tail = slice(max(0, end-10), end)
+    tail_ratio = np.linalg.norm(aligned[tail]) / max(1, gain*np.linalg.norm(ref[tail]))
     if report is not None:
-        report.update(correlation=float(scores[i]), head_ratio=float(head_ratio), gain=float(gain))
+        report.update(correlation=float(scores[i]), head_ratio=float(head_ratio),
+                      tail_ratio=float(tail_ratio), gain=float(gain))
     if (not np.isfinite(scores[i]) or scores[i] < .85 or gain < .1 or
-            head_ratio < .7):
+            head_ratio < .7 or (verify_tail and tail_ratio < .7)):
         raise ValueError('weak or mismatched probe')
     return float(scores[i])
+
+
+def capture_released(dump):
+    # The emulator retains historical 8 kHz inputs. Only live input threads
+    # count; the 48 kHz scrcpy output monitor must be allowed to keep running.
+    live = dump.split(b'Historical Thread Log', 1)[0]
+    if not re.search(rb'(?m)^Output thread ', live):
+        return False
+    for block in re.split(rb'(?m)^Input thread ', live)[1:]:
+        rate = re.search(rb'(?m)^\s+Sample rate: (\d+) Hz', block)
+        if not rate or rate[1] == b'8000':
+            return False
+    return True
+
+
+def wait_capture_release(adb, valid):
+    deadline = time.monotonic() + 2
+    while valid() and time.monotonic() < deadline:
+        dump = adb('shell', "dumpsys media.audio_flinger | grep -E '^(Output thread |Input thread |  Sample rate: |Historical Thread Log)'")
+        if capture_released(dump):
+            return
+        time.sleep(.15)
+    raise RuntimeError('previous capture not released')
 
 
 def preflight(profile, command, adb, send, valid, report=None):
@@ -114,10 +141,11 @@ def preflight(profile, command, adb, send, valid, report=None):
     if (hashlib.sha256(reference).hexdigest() != REFERENCE_SHA or
             adb('shell','sha256sum',PROBE).split()[0] != PROBE_SHA):
         raise ValueError('unknown probe')
+    wait_capture_release(adb, valid)
     if not valid():
         raise RuntimeError('busy')
     # stdin belongs to the App control pipe. adb shell -T still forwards
-    # input and can consume OK:<digest> while the early probe is running.
+    # input and can consume OK:<client>:<digest> while the early probe is running.
     with subprocess.Popen(command+['shell','-T',PROBE], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
@@ -125,7 +153,7 @@ def preflight(profile, command, adb, send, valid, report=None):
             time.sleep(CAPTURE_WARMUP)
             if proc.poll() is not None or not valid():
                 raise RuntimeError('probe unavailable')
-            send(reference)
+            send(reference, local_capture=True)
             raw, err = proc.communicate(timeout=3)
             if proc.returncode or b'xruns=0' not in err.splitlines() or not valid():
                 raise RuntimeError('probe failed')
@@ -153,6 +181,15 @@ def controller(rt):
         yield stub, pb
 
 
+def padded_audio(pcm, *, local_capture=False):
+    # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
+    # reference. Reserve margin for capture warmup, state checks and gRPC drain.
+    # Keep the live radio lead-in and tail exactly as before.
+    before, after = (6400, 3200) if local_capture else (11200, 4800)
+    data = bytes(before)+pcm+bytes(after)
+    return data + bytes(-len(data)%320)
+
+
 @contextmanager
 def transport(rt, valid):
     lab = rt/'voice-lab'
@@ -167,9 +204,8 @@ def transport(rt, valid):
     if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
     with controller(rt) as (stub, pb):
-        def inject(pcm):
-            data = bytes(11200)+pcm+bytes(4800)
-            data += bytes(-len(data)%320)
+        def inject(pcm, *, local_capture=False):
+            data = padded_audio(pcm, local_capture=local_capture)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
             stream_packets(stub.injectAudio, data,
                            lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)

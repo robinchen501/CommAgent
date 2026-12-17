@@ -180,7 +180,11 @@ channel 只用于确认的群切换或失去群信息（group 为 null），不�
 
 ### 双向语音设置
 
-实验版侧栏「双向语音」默认关闭。保存到 App 同级 .ptt-runtime/reply-plan.json，使用客户端 id 映射完整群名，独立于入站关键词。将此文件作为 routed_reply.py 的第二个位置参数替代 bindings.json，离线批处理会读取开关、音色、语速、长度与绑定。旧数组参数仍供手工测试，不受 App 开关控制。未连接真实聊天或发射。macOS 需已安装对应中文声音。配置和输出仅留本机。
+实验版侧栏「双向语音」默认关闭。保存到 App 同级 .ptt-runtime/reply-plan.json，使用客户端 id 映射完整群名，独立于入站关键词。将此文件作为 routed_reply.py 的第二个位置参数替代 bindings.json，离线批处理会读取开关、音色、语速、长度与绑定。旧数组参数仍供手工测试，不受 App 开关控制。该离线工具未连接真实聊天或发射，不能用于验证实时回传。macOS 需已安装对应中文声音。配置和输出仅留本机。
+
+实验 App 另走 `PTTSettings.swift → ptt_android_live.py / ptt_telemic.py → live_reply.py`。客户端身份和正文摘要与实际按键、完整群名、指定聊天本轮输入及终态回复逐一核对。单独的开关与 UUID 存在 `clients.<id>.enabled` 和 `clients.<id>.chat`，回传总开关、已保存的持续授权和个别开关都须开启。旧单绑定只迁移 Codex；Antigravity 默认关闭，仅支持明确的单步无工具回复，无法验证时仅听写。不能把手工编辑 JSON 当成群测试授权。
+
+项目根目录运行 `.ptt-runtime/venv/bin/python -B -m unittest discover -s tools/commvm -p 'test_*.py'` 做不发群回归。Swift 旧配置和重启测试：用 `xcrun swiftc -parse-as-library tools/CommVMReplyPlan.swift tools/commvm/test_reply_plan.swift -o "$TMPDIR/commvm-plan-test"` 编译并执行临时测试程序。如果本机多套 SDK 不匹配，按 `tools/build_ptt_settings.sh` 指定 SDK 和模块缓存。实机步骤和本地回录指标见 `docs/COMMVM-NEXT.md`，未授权前不得向群发射。
 
 ### 首次候选镜像试验
 

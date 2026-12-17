@@ -1,0 +1,49 @@
+// Compile together with ../CommVMReplyPlan.swift. No App, production files or radio.
+import Foundation
+
+@main
+struct PlanTests {
+    static func main() throws {
+        let id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        let secondID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        let targets: Set<String> = ["codex", "antigravity", "other"]
+        let fixture: [String: Any] = ["enabled": true, "live": true, "persistentReplies": true,
+            "rate": 180, "limit": 100, "voice": "Tingting", "soften": true,
+            "groups": ["codex": "A", "other": "C"], "chat": id]
+        func load(_ obj: [String: Any]) throws -> ReplyPlan {
+            try ReplyPlan.load(JSONSerialization.data(withJSONObject: obj))
+        }
+        func reopen(_ plan: ReplyPlan) throws -> ReplyPlan {
+            try ReplyPlan.load(JSONEncoder().encode(plan.forSaving(targets: targets)))
+        }
+        var plan = try load(fixture)
+        precondition(plan.armed && plan["codex"].chat == id && plan["codex"].enabled)
+        precondition(!plan["antigravity"].enabled && plan["antigravity"].chat.isEmpty)
+        for flag in ["persistentReplies", "enabled", "live"] {
+            var disabled = fixture
+            disabled[flag] = false
+            let p = try reopen(load(disabled))
+            precondition(!p.armed && !p["codex"].enabled && p["codex"].chat == id)
+        }
+        var oneShot = fixture
+        oneShot["persistentReplies"] = nil
+        let legacy = try reopen(load(oneShot))
+        precondition(!legacy.armed && !legacy["codex"].enabled)
+        plan["antigravity"].enabled = true
+        plan.groups["antigravity"] = "B"
+        precondition(plan.error != nil && !plan.armed)
+        plan["antigravity"].chat = secondID.uppercased()
+        plan["codex"].enabled = false
+        let saved = try reopen(plan)
+        precondition(saved.armed && saved["antigravity"].enabled && saved["antigravity"].chat == secondID)
+        precondition(!saved["codex"].enabled && saved["codex"].chat == id && saved.soften == true)
+        let twice = try reopen(saved)
+        precondition(saved == twice)
+        plan.enabled = false
+        let off = try reopen(plan)
+        precondition(!off.armed && off["antigravity"].enabled && !off["codex"].enabled)
+        plan.groups["antigravity"] = " a "
+        precondition(plan.error != nil)
+        print("PASS: old settings, one-shot opt-out, separate bindings, master switch, restart, duplicate group")
+    }
+}
