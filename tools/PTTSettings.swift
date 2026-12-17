@@ -1193,8 +1193,6 @@ final class TestSession: ObservableObject {
                 self.transcriptInput = nil
                 self.process = nil
                 self.running = false
-                self.armReplies = false
-                self.savedReplyHash = nil
                 self.inputMode = nil
             }
         }
@@ -2485,7 +2483,7 @@ struct SettingsView: View {
                                 Button("手动选择输入框") {
                                     session.selectTypingTarget { target in startSession(typing: target) }
                                 }
-                                .disabled(session.inputMode != nil || engine != .doubaoAuto)
+                                .disabled(session.inputMode != nil || engine != .doubaoAuto || repliesChanged)
                             }
                             .padding(.horizontal, 22)
                             .padding(.top, 12)
@@ -2547,6 +2545,8 @@ struct SettingsView: View {
                             .disabled(session.inputMode != nil)
                     }
                     Divider().frame(height: 18).padding(.horizontal, 4)
+                    Text(repliesChanged ? "请保存双向语音设置" : session.armReplies ? "自动回传已开启" : "自动回传已关闭")
+                        .font(.caption).foregroundStyle(.secondary)
                     Button("启动") {
                         page = .log
                         let root = Self.projectRoot
@@ -2560,7 +2560,7 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(session.running || session.inputMode != nil || engine != .doubaoAuto)
+                    .disabled(session.running || session.inputMode != nil || engine != .doubaoAuto || repliesChanged)
                     .help(directStartHelp)
                     Button("软件辅助输入") {
                         if session.reserve(.assisted) { showFormalSetup = true }
@@ -2573,6 +2573,7 @@ struct SettingsView: View {
             }
         }
         .frame(minWidth: 720, minHeight: 470)
+        .onAppear { loadPlan() }
         .task(id: page) { if page == .connection { await refreshChannel() } }
         .sheet(isPresented: $showFormalSetup, onDismiss: { session.release(.assisted) }) {
             formalSetup
@@ -3061,6 +3062,7 @@ struct SettingsView: View {
         var rate = 180
         var limit = 100
         var live: Bool?
+        var persistentReplies: Bool?
         var chat: String?
         var soften: Bool?
         var groups: [String: String] = [:]
@@ -3068,6 +3070,26 @@ struct SettingsView: View {
     @State private var plan = ReplyPlan()
     @State private var planStatus = ""
     @State private var loadedPlan = false
+    @State private var savedPlan = ReplyPlan()
+    private var repliesChanged: Bool {
+        plan != savedPlan || session.armReplies != (savedPlan.enabled && savedPlan.live == true && savedPlan.persistentReplies == true)
+            || (session.armReplies && savedPlan.chat != formalTarget)
+    }
+    private func loadPlan() {
+        guard !loadedPlan else { return }
+        do {
+            if FileManager.default.fileExists(atPath: Self.planURL.path) {
+                let data = try Data(contentsOf: Self.planURL)
+                let saved = try JSONDecoder().decode(ReplyPlan.self, from: data)
+                savedPlan = saved
+                plan = saved
+                // Older live flags were temporary, never promote them to standing consent.
+                session.armReplies = saved.enabled && saved.live == true && saved.persistentReplies == true
+                session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
+            }
+            loadedPlan = true
+        } catch { planStatus = "无法读取原设置，已禁止覆盖" }
+    }
     private static var planURL: URL {
         projectRoot.appendingPathComponent(".ptt-runtime/reply-plan.json")
     }
@@ -3080,7 +3102,8 @@ struct SettingsView: View {
     private func savePlan() {
         do {
             var saved = plan
-            saved.live = session.armReplies
+            saved.live = session.armReplies && plan.enabled
+            saved.persistentReplies = true
             saved.chat = formalTarget
             saved.groups = [:]
             for item in targets {
@@ -3092,6 +3115,8 @@ struct SettingsView: View {
             let data = try JSONEncoder().encode(saved)
             try data.write(to: url, options: .atomic)
             session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
+            plan = saved
+            savedPlan = saved
             planStatus = "已保存到本机"
         } catch { planStatus = "保存失败，请检查目录权限" }
     }
@@ -3099,15 +3124,17 @@ struct SettingsView: View {
         VStack(spacing: 14) {
             card("自动回复", icon: "arrow.left.arrow.right") {
                 HStack {
-                    Toggle("生成语音回复", isOn: $plan.enabled).toggleStyle(.switch)
+                    Toggle("生成语音回复", isOn: Binding(
+                        get: { plan.enabled },
+                        set: { plan.enabled = $0; if !$0 { session.armReplies = false } })).toggleStyle(.switch)
                     Spacer()
                     Label("−3 dB", systemImage: "waveform").foregroundStyle(.secondary)
                 }
-                Toggle("允许向绑定群自动发射（本次启动）", isOn: $session.armReplies)
+                Toggle("自动回传到绑定群（记住选择）", isOn: $session.armReplies)
                     .disabled(!plan.enabled || session.running)
                 if session.armReplies {
                     TextField("接收 PTT 提问的 Codex 聊天 UUID", text: $targetChat)
-                    Text("保存后点「启动」。仅回传本次对讲提交的 Codex 最终回复。仅使用 CommVM 5588 收发。")
+                    Text("保存后每次点「启动」都可连续回传。仅发送绑定聊天中由对讲提交的 Codex 最终回复。")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("轻柔降低停顿底噪（实验）", isOn: Binding(
                         get: { plan.soften ?? false }, set: { plan.soften = $0 }))
@@ -3143,7 +3170,7 @@ struct SettingsView: View {
                     Button("管理客户端…") { showTargetManager = true }
                         .disabled(session.running || session.selectingTypingTarget)
                     Spacer()
-                    Text(planStatus).font(.caption)
+                    Text(repliesChanged && planStatus != "保存失败，请检查目录权限" ? "请保存更改" : planStatus).font(.caption)
                     Button("保存设置") { savePlan() }.buttonStyle(.borderedProminent)
                         .disabled(invalidRoute || !loadedPlan || session.running ||
                             (session.armReplies && (!plan.enabled || formalTarget == nil ||
@@ -3152,22 +3179,6 @@ struct SettingsView: View {
             }
         }
         .disabled(session.running)
-        .onChange(of: session.armReplies) { _ in session.savedReplyHash = nil; planStatus = "" }
-        .onChange(of: plan) { _ in
-            session.savedReplyHash = nil
-            planStatus = ""
-            if !plan.enabled { session.armReplies = false }
-        }
-        .onChange(of: targetChat) { _ in session.savedReplyHash = nil; planStatus = "" }
-        .onAppear {
-            guard !loadedPlan else { return }
-            do {
-                if FileManager.default.fileExists(atPath: Self.planURL.path) {
-                    plan = try JSONDecoder().decode(ReplyPlan.self, from: Data(contentsOf: Self.planURL))
-                }
-                loadedPlan = true
-            } catch { planStatus = "无法读取原设置，已禁止覆盖" }
-        }
     }
 
     private var shortcuts: some View {

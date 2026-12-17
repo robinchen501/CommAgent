@@ -32,7 +32,7 @@ class LiveTests(unittest.TestCase):
         self.rt = Path(d.name)
         self.path = self.rt/'chat.jsonl'
         self.path.write_text('old\n')
-        self.plan = dict(enabled=True,live=True,voice='Tingting',limit=100,rate=180,
+        self.plan = dict(enabled=True,live=True,persistentReplies=True,voice='Tingting',limit=100,rate=180,
                          groups={'codex':'A'},chat='a'*36)
         self.stop = threading.Event()
         self.monitor = Mock()
@@ -146,14 +146,29 @@ class LiveTests(unittest.TestCase):
             self.assertFalse(send.call_args.args[-1]())
             send.assert_called_once()
 
-    def test_single_attempt_even_after_timeout(self):
+    def test_legacy_markers_do_not_block_later_turns(self):
         (self.rt/'reply-once').touch()
-        with patch('commvm.live_reply.transmit',side_effect=TimeoutError) as send:
-            for i in range(2):
-                self.prepare(ready=i == 0)
+        (self.rt/'reply-once.used').touch()
+        with patch('commvm.live_reply.transmit',side_effect=[TimeoutError, None, None]) as send:
+            for count in range(1,4):
+                self.prepare()
                 self.bridge.busy('A')
                 self.bridge.worker.join(2)
-            send.assert_called_once()
+                self.assertEqual(send.call_count,count)
+                self.bridge.until = 0
+                self.bridge.busy('A')
+                self.assertEqual(send.call_count,count)
+
+    def test_old_or_disabled_settings_cannot_arm(self):
+        for key in ('persistentReplies','enabled','live'):
+            plan = self.plan.copy()
+            if key == 'persistentReplies':
+                del plan[key]
+            else:
+                plan[key] = False
+            data = json.dumps(plan).encode()
+            (self.rt/'reply-plan.json').write_bytes(data)
+            self.assertIsNone(load_bridge(self.rt,self.stop,self.monitor,hashlib.sha256(data).hexdigest()))
 
     def test_stop_after_render(self):
         self.prepare()
