@@ -12,7 +12,7 @@ from typing import Callable
 import unicodedata
 
 from .live_reply import Bridge
-from .radio_tx import TxTrace, error_class, prepare_turn
+from .radio_tx import TxTrace, error_detail, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
 from .reply_queue import ALL_VOICES, render
 
@@ -242,7 +242,7 @@ class ManualDotBridge(Bridge):
                         self.pending_chunks = [(valid, check_source, p, turn.group) for p in pcms[1:]]
                         self.ready = valid, check_source, pcms[0], prepared
             except Exception as exc:
-                print(f'Dot 回传已跳过 · {stage} · 未请求按键 · {error_class(exc)} · 不重发', flush=True)
+                print(f'Dot 回传已跳过 · {stage} · 未请求按键 · {error_detail(exc)} · 不重发', flush=True)
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()

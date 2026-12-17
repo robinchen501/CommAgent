@@ -46,6 +46,12 @@ _TX_REASONS = {
     (ValueError, 'target changed'): '来源群、前台或按键位置变化',
     (ValueError, 'unexpected channel'): '当前群不是原来源群',
     (ValueError, 'PTT disabled'): '对讲键不可用',
+    (ValueError, 'silent probe'): '本地录音探针静音',
+    (ValueError, 'weak or mismatched probe'): '本地录音探针偏弱或不匹配',
+    (ValueError, 'incomplete probe'): '本地录音探针不完整',
+    (ValueError, 'unknown probe'): '本地录音探针校验失败',
+    (ValueError, 'unexpected viewport'): '模拟器分辨率异常',
+    (ValueError, 'short clip'): '本地录音时长不足',
 }
 _SOURCE_NOTES = {
     'same_group_new_press': '同群收到不同按键事件；不能确认是本机回显，已中止',
@@ -59,6 +65,16 @@ def error_class(exc):
     return name if name in {'RuntimeError', 'ValueError', 'TimeoutError', 'TimeoutExpired',
                             'FutureTimeoutError', 'CalledProcessError', 'OSError',
                             'ConnectionError', 'FileNotFoundError', '_MultiThreadedRendezvous'} else '其他异常'
+
+
+def error_detail(exc):
+    if type(exc) in (RuntimeError, ValueError) and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        reason = _TX_REASONS.get((type(exc), exc.args[0]))
+        if reason:
+            return f'{error_class(exc)}({reason})'
+        if 'not enough values to unpack' in exc.args[0] or 'too many values to unpack' in exc.args[0]:
+            return f'{error_class(exc)}(对讲界面控件暂不可见)'
+    return error_class(exc)
 
 
 @dataclass
@@ -338,7 +354,22 @@ def transport(rt, valid):
 def prepare_turn(rt, group, valid):
     """Check local capture during reception. The send button may still be disabled."""
     with transport(rt, valid) as (profile, command, adb, inject, idle, _, _):
-        xy = button(adb('exec-out','uiautomator','dump','/dev/tty'), group, local_check=True)
+        xy = None
+        for attempt in range(3):
+            if not valid():
+                raise RuntimeError('cancelled')
+            try:
+                xy = button(adb('exec-out','uiautomator','dump','/dev/tty'), group, local_check=True)
+                break
+            except (ET.ParseError, ValueError) as exc:
+                # Incoming-speech UI animation can briefly make uiautomator dump incomplete.
+                if (attempt < 2 and type(exc) is ET.ParseError) or (
+                        attempt < 2 and isinstance(exc, ValueError)
+                        and exc.args and isinstance(exc.args[0], str)
+                        and 'unpack' in exc.args[0]):
+                    time.sleep(0.4)
+                    continue
+                raise
         if not valid():
             raise RuntimeError('cancelled')
         preflight(profile, command, adb, inject, idle)
