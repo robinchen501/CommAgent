@@ -261,10 +261,104 @@ struct DotSurface {
         guard role(node) == "AXHeading", let child = kids(node).first else { return "" }
         return str(child,"AXValue")
     }
-    static func capture(_ editor: AXUIElement) -> Self? {
-        guard let stream = region(editor),
-              let anchor = kids(stream).last(where: { role($0) == "AXHeading" }),
-              ["ChatGPT 说：","ChatGPT said:"].contains(heading(anchor)) else { return nil }
+    static func has(_ node: AXUIElement, _ name: String) -> Bool {
+        (attr(node, "AXDOMClassList") as? [String])?.contains(name) == true
+    }
+
+    // Native Dot puts the transcript and the composer in sibling subtrees.
+    static func dotList(_ editor: AXUIElement) -> (AXUIElement, AXUIElement)? {
+        var child = editor
+        for _ in 0..<14 {
+            guard let p = attr(child, "AXParent"), CFGetTypeID(p) == AXUIElementGetTypeID() else { return nil }
+            let parent = p as! AXUIElement
+            if str(parent, "AXSubrole") == "AXLandmarkMain" {
+                let sections = kids(parent)
+                guard sections.count == 2, CFEqual(child, sections[1]),
+                      has(child, "conversation-footer"), has(sections[0], "messaging-root") else { return nil }
+                var list = sections[0]
+                for name in ["thread-pane", "conversation-viewport", "messages-scroll", "message-list"] {
+                    let next = kids(list).filter { has($0, name) }
+                    guard next.count == 1 else { return nil }
+                    list = next[0]
+                }
+                return (list, child)
+            }
+            child = parent
+        }
+        return nil
+    }
+
+    static func isRow(_ node: AXUIElement) -> Bool {
+        str(node, "AXSubrole") == "AXDocumentArticle" && has(node, "message-row")
+    }
+
+    static func dotBody(_ node: AXUIElement, user: Bool) throws -> AXUIElement {
+        let wrap = kids(node)
+        guard isRow(node), has(node, "self") == user, wrap.count == 1,
+              has(wrap[0], "message-bubble-wrap") else { throw Failure.ambiguous }
+        let pair = kids(wrap[0])
+        guard pair.count == 2, has(pair[1], "message-content-stack"),
+              (user ? ["你","You"] : ["dot"]).contains(heading(pair[0])) else { throw Failure.ambiguous }
+        var body = pair[1]
+        for name in ["message-content", "message-body"] {
+            let children = kids(body)
+            guard children.count == 1, has(children[0], name) else { throw Failure.ambiguous }
+            body = children[0]
+        }
+        return body
+    }
+
+    static func dotPair(_ rows: [AXUIElement]) throws -> (String,String)? {
+        guard rows.count <= 2 else { throw Failure.ambiguous }
+        guard rows.count == 2 else { return nil }
+        let question = kids(try dotBody(rows[0], user: true))
+        let answer = kids(try dotBody(rows[1], user: false))
+        guard answer.count >= 2 else { return nil }
+        guard question.count == 1, answer.count == 2, has(question[0], "message-surface"),
+              has(answer[0], "message-surface"), has(answer[1], "message-inline-actions"),
+              kids(answer[1]).contains(where: {
+                  role($0) == "AXButton" && ["回复","Reply"].contains(str($0, "AXDescription"))
+              }), let q = plain(question[0]), let a = plain(answer[0]) else { throw Failure.ambiguous }
+        return (q.trimmingCharacters(in: .whitespacesAndNewlines), a)
+    }
+
+    func readDot(_ editor: AXUIElement) throws -> (String,String)? {
+        guard let (list, footer) = Self.dotList(editor), CFEqual(list, stream) else { throw Failure.moved }
+        let all = Self.kids(list)
+        guard let i = all.lastIndex(where: { CFEqual($0, anchor) }) else { throw Failure.moved }
+        if Self.busy(footer) { return nil }
+        var rows = [AXUIElement]()
+        for node in all[(i+1)...] {
+            let kind = Self.str(node, "AXSubrole")
+            if kind == "AXTimeGroup" { continue }
+            if kind == "AXApplicationStatus" && Self.kids(node).isEmpty { continue }
+            guard Self.isRow(node) else { throw Failure.ambiguous }
+            rows.append(node)
+        }
+        return try Self.dotPair(rows)
+    }
+
+    enum CaptureFailure: String, Error {
+        case layout = "无法从输入框定位消息列表"
+        case pending = "输入区仍在生成或状态不明确"
+        case missing = "未找到上一轮标题，请使用已有回复的聊天"
+        case role = "无法确认上一轮助手身份"
+    }
+    static func capture(_ editor: AXUIElement) throws -> Self {
+        if let (list, footer) = dotList(editor) {
+            guard !busy(footer) else { throw CaptureFailure.pending }
+            guard let row = kids(list).last(where: isRow) else { throw CaptureFailure.missing }
+            guard !has(row, "self") else { throw CaptureFailure.role }
+            return Self(stream: list, anchor: row)
+        }
+        guard let stream = region(editor, checkIdle: false) else { throw CaptureFailure.layout }
+        guard let current = region(editor), CFEqual(current, stream) else { throw CaptureFailure.pending }
+        guard let anchor = kids(stream).last(where: { role($0) == "AXHeading" }) else {
+            throw CaptureFailure.missing
+        }
+        guard ["ChatGPT 说：","ChatGPT said:"].contains(heading(anchor)) else {
+            throw CaptureFailure.role
+        }
         return Self(stream: stream, anchor: anchor)
     }
     static func plain(_ node: AXUIElement, depth: Int = 0) -> String? {
@@ -282,6 +376,7 @@ struct DotSurface {
     }
     enum Failure: Error { case moved, ambiguous }
     func read(_ editor: AXUIElement) throws -> (String,String)? {
+        if Self.has(stream, "message-list") { return try readDot(editor) }
         guard let current = Self.region(editor, checkIdle: false), CFEqual(current,stream) else { throw Failure.moved }
         let rows = Self.kids(stream)
         guard let base = rows.lastIndex(where: { CFEqual($0,anchor) }) else { throw Failure.moved }

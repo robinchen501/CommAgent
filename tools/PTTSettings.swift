@@ -1255,11 +1255,15 @@ final class TestSession: ObservableObject {
     private func watchDotReply(_ ticket: ManualDotTicket) {
         guard dotMode != .manual, let (nonce, surface, question) = dotBaseline,
               nonce == ticket.nonce, let target = typingTarget else {
-            if dotMode != .manual { manualDotStatus = "未识别对话区域，请手动粘贴" }
+            if dotMode != .manual {
+                manualDotStatus = "未能核对提交前的对话，请手动粘贴"
+                log("Dot 未启动自动提取 · 本轮无有效对话定位")
+            }
             return
         }
         dotBaseline = nil
         manualDotStatus = "正在等待本轮短回复，请保持原窗口和输入框聚焦"
+        log("Dot 已核对来源群和轮次 · 等待回复")
         let mode = dotMode
         dotReader = Task { @MainActor [weak self] in
             var gate = DotFinalGate(question)
@@ -2655,11 +2659,17 @@ final class TestSession: ObservableObject {
                 status = "Dot 来源、附件、文字或光标未通过末次复核 · 未按回车"
                 return
             }
-            if manualDotRunning, dotMode != .manual, let nonce = dotSource,
-               let surface = DotSurface.capture(target.field) {
+            if manualDotRunning, dotMode != .manual, let nonce = dotSource {
+                dotBaseline = nil
+                do {
+                    let surface = try DotSurface.capture(target.field)
+                    dotBaseline = (nonce, surface, expected)
+                } catch {
+                    let reason = (error as? DotSurface.CaptureFailure)?.rawValue ?? "定位失败"
+                    log("Dot 自动提取不可用 · " + reason)
+                }
                 guard target.isFocused, captureDotNonce == nonce,
                       target.readPinnedDotEditor()?.equals(expected, caretAt: range.location) == true else { return }
-                dotBaseline = (nonce, surface, expected)
             }
             let sentAt = Date()
             let pressed = target.press(36)

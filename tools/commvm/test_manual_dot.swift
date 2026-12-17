@@ -1,8 +1,26 @@
 import Foundation
+import ApplicationServices
 
 @main
 struct ManualDotTests {
-    static func main() {
+    @MainActor static func main() {
+        let unrelated = AXUIElementCreateSystemWide()
+        do {
+            let empty = try DotSurface.dotPair([])
+            let pending = try DotSurface.dotPair([unrelated])
+            precondition(empty == nil && pending == nil)
+        } catch { preconditionFailure("An incomplete pair must wait") }
+        for rows in [[unrelated, unrelated], [unrelated, unrelated, unrelated]] {
+            do {
+                _ = try DotSurface.dotPair(rows)
+                preconditionFailure("Ambiguous Dot rows must be rejected")
+            } catch DotSurface.Failure.ambiguous {
+            } catch { preconditionFailure("Unexpected reader error") }
+        }
+        var dot = DotFinalGate("1+1=？")
+        precondition(dot.observe(user: "1+1=?", answer: "等于二。", complete: true) == nil)
+        precondition(dot.observe(user: "1+1=？", answer: "等于二。", complete: true) == nil)
+        precondition(dot.observe(user: "1+1=？", answer: "等于二。", complete: true) == "等于二。")
         var gate = DotFinalGate(" 提问 ")
         precondition(gate.observe(user: "提问", answer: "一", complete: true) == nil)
         precondition(gate.observe(user: "提问", answer: "二", complete: true) == nil)
