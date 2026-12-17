@@ -700,7 +700,7 @@ struct TypingTarget {
     /// message history. Unknown geometry, unexpected roles, or a suspected
     /// attachment are checked as failures before lock and before Return.
     func dotComposerAttachmentsClear(expectedDraft: String? = nil) -> Bool {
-        guard pinnedManualDotEditor, isFocused, let editFrame = Self.bounds(of: field),
+        guard isDotEditor, isFocused, let editFrame = Self.bounds(of: field),
               let enclosing = Self.element(field, kAXParentAttribute),
               let form = Self.bounds(of: enclosing), form.height <= max(160, editFrame.height + 116),
               form.contains(CGPoint(x: editFrame.midX, y: editFrame.midY)),
