@@ -1,0 +1,189 @@
+"""Use the real group monitor and App pipe. Only mock synthesis, probes and TX."""
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ptt_android_live as live
+from commvm.manual_dot import ManualDotBridge, encoded, group_name
+
+
+class ManualDotTests(unittest.TestCase):
+    def setUp(self):
+        self.stop = threading.Event()
+        self.monitor = live.GroupFollowMonitor(strict_manual=True)
+        self.monitor._thread = Mock(is_alive=Mock(return_value=True))
+        self.monitor._is_known_target = lambda name: name == 'A'
+        self.bridge = ManualDotBridge(Path('/no-device-test'), self.stop, self.monitor, 'A')
+        self.log = self.replace('builtins.print')
+        self.render = self.replace('commvm.manual_dot.render', return_value=b'\x10\x27'*1600)
+        self.probe = self.replace('commvm.manual_dot.prepare_turn', return_value='checked')
+        self.tx = self.replace('commvm.live_reply.transmit')
+        self.addCleanup(self.bridge.close)
+
+    def replace(self, name, **kwargs):
+        p = patch(name, **kwargs)
+        fake = p.start()
+        self.addCleanup(p.stop)
+        return fake
+
+    def logcat(self, *lines):
+        self.monitor._proc = Mock(stdout=lines)
+        self.monitor._run()
+
+    @staticmethod
+    def speak(group, sid):
+        return f"onSpeakEvent :SpeakEvent{{_groupName='{group}', sid={sid}, _speakType=MEMBER_STARTED"
+
+    def begin(self, sid=101, group='A'):
+        self.monitor.set_active_group(group)
+        self.logcat(self.speak(group, sid))
+        self.monitor.pop_switch_request(group)
+        self.bridge.begin(group, self.monitor.pop_same_group_press(group))
+        return self.bridge.review.nonce if self.bridge.review else ''
+
+    def app_line(self, wire, *, capture=False, group='A'):
+        read, write = os.pipe()
+        with os.fdopen(read) as pipe, patch.object(sys, 'stdin', pipe):
+            with os.fdopen(write, 'w') as out:
+                out.write(wire+'\n')
+            if capture:
+                with patch.object(live, 'drain_raw_frames', return_value=[]):
+                    return live.wait_for_app_draining(None, None, self.stop, 1., bridge=self.bridge)
+            self.bridge.command(live.app_message(0), group)
+
+    def ack(self, nonce):
+        self.assertTrue(self.app_line('OK:dot-manual:'+nonce, capture=True))
+
+    def send(self, nonce, text='本轮答复，测试收到。', *, phase='final', group='A'):
+        self.app_line(f'DOT_SEND:{nonce}:{phase}:{encoded(text)}', group=group)
+
+    def join_worker(self):
+        work = self.bridge.worker
+        if work:
+            work.join(2)
+            self.assertFalse(work.is_alive())
+
+    def test_only_explicit_send_uses_same_tx_after_prepare(self):
+        nonce = self.begin()
+        self.ack(nonce)
+        self.assertTrue(self.bridge.review.submitted)
+        self.assertFalse(self.bridge.busy('A'))
+        self.probe.assert_not_called()
+        self.tx.assert_not_called()
+        self.render.assert_not_called()
+
+        self.send(nonce, '最终答复，不省略这一句。')
+        self.join_worker()
+        self.render.assert_called_once_with('最终答复，不省略这一句。', 'Tingting', 180)
+        self.probe.assert_called_once()
+        self.assertTrue(self.bridge.busy('A'))
+        self.join_worker()
+        self.tx.assert_called_once()
+        self.assertEqual(self.tx.call_args.args[1], 'A')
+        self.assertEqual(self.tx.call_args.kwargs['prepared'], 'checked')
+        self.assertIs(self.tx.call_args.args[3], self.probe.call_args.args[2])
+        self.assertNotIn('不省略这一句', str(self.log.call_args_list))
+
+        self.bridge.until = 0
+        self.send(nonce)
+        self.assertFalse(self.bridge.busy('A'))
+        self.tx.assert_called_once()
+
+    def test_no_press_no_submit_wrong_group_or_automatic_fallback(self):
+        self.bridge.begin('A', None)
+        self.ack('0'*32)
+        self.send('0'*32)
+        self.assertIsNone(self.bridge.worker)
+        self.assertEqual(self.begin(group='B'), '')
+        nonce = self.begin(sid=102)
+        self.send(nonce)  # Received group speech but PTT text wasn't acknowledged.
+        self.assertIsNone(self.bridge.worker)
+        nonce2 = self.begin(sid=103)
+        self.app_line('OK:codex:'+('a'*64), capture=True)
+        self.send(nonce2)
+        self.assertIsNone(self.bridge.worker)
+        nonce3 = self.begin(sid=104)
+        self.ack(nonce3)
+        self.send(nonce3, group='B')
+        self.assertIsNone(self.bridge.worker)
+        self.tx.assert_not_called()
+
+    def test_unconfirmed_progress_and_invalid_text_never_acknowledges_tx(self):
+        for n, (phase, words) in enumerate([('progress','进度：处理中'), ('final', '   '),
+                                            ('final','新一条\u0000'), ('final','长'*161)]):
+            nonce = self.begin(301+n)
+            self.ack(nonce)
+            self.send(nonce, words, phase=phase)
+            self.assertFalse(self.bridge.busy('A'))
+            self.assertIsNone(self.bridge.review)
+            self.assertIsNone(self.bridge.worker)
+        self.tx.assert_not_called()
+        self.render.assert_not_called()
+
+    def test_cancelled_duplicate_or_expired_never_replays(self):
+        nonce = self.begin()
+        self.ack(nonce)
+        self.app_line('DOT_CANCEL:'+nonce)
+        self.send(nonce)
+        self.assertIsNone(self.bridge.review)
+        nonce2 = self.begin(401)
+        self.ack(nonce2)
+        self.bridge.deadline = time.monotonic()-.1
+        self.assertFalse(self.bridge.busy('A'))
+        self.send(nonce2)
+        self.ack(nonce2)
+        self.assertIsNone(self.bridge.review)
+        self.tx.assert_not_called()
+
+    def test_actual_or_coalesced_radio_switch_then_back_cancels(self):
+        for i, event in enumerate(("GroupHelper onGroupEvent: GroupEvent{group=Group{name='B'}, type=CURRENT",
+                                   "GroupHelper onMemberListEvent: MemberList>Group{name='B', member_ingroup=1")):
+            nonce = self.begin(201+i)
+            self.ack(nonce)
+            self.logcat(event, "GroupHelper onGroupEvent: GroupEvent{group=Group{name='A'}, type=CURRENT")
+            self.send(nonce)
+            self.assertFalse(self.bridge.busy('A'))
+            self.assertIsNone(self.bridge.review)
+        self.tx.assert_not_called()
+
+    def test_newer_question_and_untrusted_capture_replace_pending(self):
+        nonce1 = self.begin(601)
+        self.ack(nonce1)
+        nonce2 = self.begin(602)
+        self.ack(nonce2)
+        self.send(nonce1)
+        self.assertEqual(self.bridge.review.nonce, nonce2)
+        self.bridge.begin('A', None)  # An untrusted level-only capture cannot preserve the old ticket.
+        self.send(nonce2)
+        self.tx.assert_not_called()
+
+    def test_group_change_between_preview_and_final_transport(self):
+        nonce = self.begin()
+        self.ack(nonce)
+        self.send(nonce)
+        self.join_worker()
+        self.assertIsNotNone(self.bridge.ready)
+        self.logcat(self.speak('B', 109), self.speak('A', 101))
+        self.assertFalse(self.bridge.busy('A'))
+        self.tx.assert_not_called()
+
+    def test_preflight_failure_and_future_late_repeat_do_not_transmit(self):
+        self.probe.side_effect = ValueError('silent')
+        nonce = self.begin()
+        self.ack(nonce)
+        self.send(nonce)
+        self.join_worker()
+        self.send(nonce)
+        self.assertFalse(self.bridge.busy('A'))
+        self.probe.assert_called_once()
+        self.tx.assert_not_called()
+
+    def test_group_guard_not_substring_or_protocol_line(self):
+        for name in [None, '', ' A ', 'A\nB', 'A\x1b', '不'*65]:
+            self.assertIsNone(group_name(name))
+        self.assertEqual(group_name('两个 组'), '两个 组')

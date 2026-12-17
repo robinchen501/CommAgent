@@ -1,0 +1,163 @@
+"""Single explicitly approved, user-selected Dot reply. No chat or clipboard access."""
+import base64
+from dataclasses import dataclass
+import re
+import secrets
+import threading
+import time
+from typing import Callable
+import unicodedata
+
+from .live_reply import Bridge
+from .radio_tx import prepare_turn
+from .reply_gain import prepare_pcm
+from .reply_queue import render
+
+REVIEW_SECONDS = 90
+MAX_PLAIN_TEXT = 160
+
+
+def group_name(value):
+    """A single exact display name, never a keyword or wildcard."""
+    if (not isinstance(value, str) or not value.strip() or value != value.strip()
+            or len(value.encode('utf-8')) > 192
+            or any(unicodedata.category(c)[0] == 'C' or c.isspace() and c != ' ' for c in value)):
+        return None
+    return value
+
+
+def plain_text(value):
+    """No generated edits: the preview and TTS must use the same selected words."""
+    return (value if value == value.strip() and 1 <= len(value) <= MAX_PLAIN_TEXT
+            and all(c == '\n' or unicodedata.category(c)[0] != 'C' for c in value) else None)
+
+
+def encoded(value):
+    return base64.b64encode(value.encode('utf-8')).decode('ascii')
+
+
+@dataclass
+class Review:
+    group: str
+    nonce: str
+    valid: Callable[[], bool]
+    submitted: bool = False
+
+
+class ManualDotBridge(Bridge):
+    """Never call native-chat sources. Final content is asserted by the operator."""
+
+    def __init__(self, rt, stop, monitor, group):
+        if not group_name(group):
+            raise ValueError('missing unique Dot test group')
+        super().__init__(rt, stop, monitor, dict(groups={}))
+        self.allowed_group = group
+        self.review = None
+        self.announced = False
+
+    def check_sources(self):
+        # Submitted input is verified by the supervised App pipe. No log tails.
+        pass
+
+    def cancel(self):
+        if self.review is not None and self.announced:
+            print('PTT_DOT_RESET:'+self.review.nonce, flush=True)
+        self.review = None
+        self.announced = False
+        super().cancel()
+
+    def begin(self, group, press):
+        self.cancel()
+        if (group != self.allowed_group or not press or press[0] != group
+                or not press[1] or press[1] == '0' or time.monotonic() < self.until):
+            return
+        sid = press[1]
+        token = self.monitor.reply_current(group, sid)
+        if not token:
+            return
+        self.group = group
+        epoch = self.generation
+        self.deadline = time.monotonic() + 120
+
+        def valid():
+            return (not self.stop.is_set() and self.generation == epoch
+                    and time.monotonic() < self.deadline
+                    and self.monitor.reply_current(group, sid) is token)
+
+        self.review = Review(group, secrets.token_hex(16), valid)
+        # Nothing is synthesized or injected until the user confirms a specific reply.
+        print('PTT_DOT_SOURCE:'+self.review.nonce, flush=True)
+
+    def prepare(self, request):
+        # No Codex/Antigravity prepare or chat fallback in this session.
+        return
+
+    def submitted(self, acknowledgment):
+        turn = self.review
+        if (not turn or turn.submitted or not turn.valid()
+                or acknowledgment != 'dot-manual:'+turn.nonce):
+            self.cancel()
+            return
+        turn.submitted = True
+        self.deadline = time.monotonic() + REVIEW_SECONDS
+        self.announced = True
+        print(f'PTT_DOT_TURN:{turn.nonce}:{encoded(turn.group)}', flush=True)
+
+    def command(self, message, group):
+        """Called only from the live listener's idle App control path."""
+        if not message:
+            return
+        if message.startswith('DOT_CANCEL:'):
+            if self.review and message == 'DOT_CANCEL:'+self.review.nonce:
+                self.cancel()
+            return
+        if not message.startswith('DOT_SEND:'):
+            return
+        turn = self.review
+        parts = message.split(':', 3)
+        if not turn or len(parts) != 4 or parts[1] != turn.nonce:
+            return
+        # Consume at most once before synthesis; no retry after any result.
+        self.review = None
+        self.announced = False
+        if not turn.submitted or parts[2] != 'final' or group != turn.group or not turn.valid():
+            self.cancel()
+            return
+        try:
+            if len(parts[3]) > 1024:
+                raise ValueError('too long')
+            text = plain_text(base64.b64decode(parts[3], validate=True).decode('utf-8'))
+            if text is None:
+                raise ValueError('invalid selected text')
+        except (ValueError, UnicodeError):
+            print('Dot 回传已跳过 · 文本无效，不重发', flush=True)
+            self.cancel()
+            return
+
+        valid = turn.valid
+
+        def check_source():
+            if not valid() or turn.group != self.allowed_group:
+                raise ValueError('Dot 来源群或本轮已经变化')
+
+        def work():
+            try:
+                check_source()
+                pcm = prepare_pcm(render(text, 'Tingting', 180))
+                check_source()
+                # Same preflight and exclusive local capture as existing replies.
+                # Never hold PTT or silence incoming events while just preparing.
+                prepared = prepare_turn(self.rt, turn.group, valid)
+                with self.lock:
+                    if valid():
+                        self.ready = valid, check_source, pcm, prepared
+            except Exception as exc:
+                print('Dot 回传已跳过 · '+type(exc).__name__+' · 不重发', flush=True)
+
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def busy(self, group):
+        if self.review and not self.review.valid():
+            self.cancel()
+        return super().busy(group)

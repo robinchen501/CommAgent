@@ -62,7 +62,7 @@ if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk" ]; then
 fi
 # shellcheck disable=SC2086
 xcrun swiftc $sdk_flags -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -parse-as-library -module-cache-path "$build/cache" \
-    tools/CommVMReplyPlan.swift tools/CommVMCodexReply.swift tools/PTTSettings.swift -o "$build/Contents/MacOS/PTTSettings"
+    tools/CommVMReplyPlan.swift tools/CommVMCodexReply.swift tools/CommVMManualDot.swift tools/PTTSettings.swift -o "$build/Contents/MacOS/PTTSettings"
 mkdir -p "$build/Contents/Helpers"
 # shellcheck disable=SC2086
 xcrun swiftc $sdk_flags -target "$(uname -m)-apple-macosx13.0" -swift-version 5 -module-cache-path "$build/cache" \

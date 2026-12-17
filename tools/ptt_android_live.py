@@ -84,8 +84,9 @@ CURRENT_GROUP_RE = re.compile(
 class GroupFollowMonitor:
     """Watch Android 35 Xiaomi Intercom logcat for cross-group channel/speak events and cached first clips."""
 
-    def __init__(self):
+    def __init__(self, *, strict_manual=False):
         self._lock = threading.Lock()
+        self._strict_manual = strict_manual
         self._pending_switch = None  # (group_name, sid, monotonic_ts)
         self._pending_press = None  # (group_name, sid, monotonic_ts)
         self._last_stop_at = 0.0
@@ -146,6 +147,8 @@ class GroupFollowMonitor:
                     now = time.monotonic()
                     with self._lock:
                         if self.reply_muted == group_name:
+                            if self._strict_manual and (group_name, sid) != self._last_press:
+                                self._reply_press = None
                             continue
                         if (group_name, sid) != self._last_press:
                             self._last_press = self._reply_press = (group_name, sid)
@@ -184,6 +187,9 @@ class GroupFollowMonitor:
                             ):
                                 self._pending_switch = None
                         continue
+                    if self._strict_manual and ingroup >= 1:
+                        with self._lock:
+                            self._invalidate_other_group(group_name)
                     if ingroup >= 1 and self._is_known_target(group_name):
                         now = time.monotonic()
                         with self._lock:
@@ -484,25 +490,32 @@ def dictation_end_event(voiced_frames):
 
 
 def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_frames_limit, max_frames_limit):
-    monitor = GroupFollowMonitor().start()
+    dot_group = os.environ.get("COMMVM_MANUAL_DOT")
+    monitor = GroupFollowMonitor(strict_manual=bool(dot_group)).start()
     bridge = None
     try:
-        if os.environ.get("COMMVM_ARMED"):
+        auto_binding = os.environ.get("COMMVM_ARMED")
+        if dot_group:
+            from commvm.manual_dot import ManualDotBridge, group_name
+            # Do not fall back to any automatic route when manual mode was selected.
+            if group_name(dot_group) and not auto_binding:
+                bridge = ManualDotBridge(RUNTIME, stopping, monitor, dot_group)
+        elif auto_binding:
             from commvm.live_reply import load_bridge
-            bridge = load_bridge(RUNTIME, stopping, monitor, os.environ["COMMVM_ARMED"])
-            if bridge:
-                try:
-                    cert = RUNTIME / "voice-lab/tx-profile/cert"
-                    subprocess.run(["/usr/bin/openssl","x509","-checkend","60","-noout","-in",str(cert)],
-                                   check=True,timeout=2,capture_output=True)
-                    from commvm.radio_tx import controller, CAPTURE_WARMUP
-                    bridge.check_sources()
-                    with controller(RUNTIME):
-                        print(f"CommVM 已绑定 · 双向 TLS 已连接 · 录音等待 {CAPTURE_WARMUP*1000:.0f} 毫秒",flush=True)
-                except Exception as exc:
-                    print(f"CommVM 聊天或连接检查失败 · {type(exc).__name__} · 仅保留入站",flush=True)
-                    bridge.close()
-                    bridge = None
+            bridge = load_bridge(RUNTIME, stopping, monitor, auto_binding)
+        if bridge:
+            try:
+                cert = RUNTIME / "voice-lab/tx-profile/cert"
+                subprocess.run(["/usr/bin/openssl","x509","-checkend","60","-noout","-in",str(cert)],
+                               check=True,timeout=2,capture_output=True)
+                from commvm.radio_tx import controller, CAPTURE_WARMUP
+                bridge.check_sources()
+                with controller(RUNTIME):
+                    print(f"CommVM 已绑定 · 双向 TLS 已连接 · 录音等待 {CAPTURE_WARMUP*1000:.0f} 毫秒",flush=True)
+            except Exception as exc:
+                print(f"CommVM 聊天或连接检查失败 · {type(exc).__name__} · 仅保留入站",flush=True)
+                bridge.close()
+                bridge = None
         current_group = read_lab_channel().get("name")
         monitor.set_active_group(current_group)
         with scrcpy_raw_pcm_stream() as (stream, raw_pending), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -516,8 +529,9 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             print("READY · Android 35 实时取音（emulator-5588 → Telemic），等待群语音", flush=True)
 
             while not stopping.is_set():
-                if app_message(0) == "END":
-                    pass
+                message = app_message(0)
+                if bridge and dot_group:
+                    bridge.command(message, current_group)
                 if bridge:
                     if bridge.busy(current_group):
                         monitor.reply_muted = current_group
