@@ -1,5 +1,27 @@
 # CommVM 短交接 · 2026-12-16
 
+## 2026-12-17 交接给下一位 agent · Codex 行 Dot 模式开关
+
+当前分支是 `codex/commvm-v044`，工作区是 `/Users/robin/.codex/worktrees/commvm/duijiangji`。不要操作 `main`、正式 App、Ola 工作区或正式模拟器 5566，不推送。当前 HEAD 为 `0ee2fcb`，标签 `commvm-dot-fast-clear-20261217` 对应 Robin 已确认实体对讲机收到清晰、完整语音的版本。更早的自动回传验收标签是 `commvm-dot-auto-received-20261217`，提交 `3cdb91d`。
+
+当前有 8 个源码/测试文件未提交，必须保留，普通 `git diff` 能看到：`tools/CommVMManualDot.swift`、`tools/CommVMReplyPlan.swift`、`tools/PTTSettings.swift`、`tools/commvm/live_reply.py`、`tools/commvm/manual_dot.py`、`tools/commvm/test_manual_dot.py`、`tools/commvm/test_reply_plan.swift`、`tools/ptt_android_live.py`。这些修改仍在开发中，没有提交、没有合并、没有实机验证。
+
+用户最终需求是「Codex 这一行有一个 Dot 模式开关。勾上就进入 Dot 模式，取消就回到普通双向语音。Codex 行的回传开关独立控制单向和双向」。目标 UI 已在候选 App 中出现于「双向语音 → 按来源群回传 → Codex」，两个复选框分别为「Dot 模式」和「回传」。勾选 Dot 后，回传关闭应为单向听写，回传开启应为连续双向语音。取消 Dot 后恢复原来的普通 Codex 流程和 UUID/跟随当前聊天设置。手动 Dot 测试页仍应保留为隔离测试入口。
+
+未提交实现的方向如下。`ReplyPlan.Client.dotMode` 和 `ReplyPlan.dotGroup` 表达 Codex 行的 Dot 选择。`PTTSettings` 试图在启动时自动打开 Codex 左侧 Dot 页面、定位 Dot 输入框，并按 `savedDotReplies` 设置 `COMMVM_DOT_INBOUND` 或 `COMMVM_DOT_PLAN`。`manual_dot.py` 增加了计划指纹、Dot 模式的来源校验、音色/语速/上限读取和单向模式禁止合成。`live_reply.routes` 跳过 `dotMode` 的 Codex，避免普通回传桥重复消费同一群。`DotSurface.sidebarButton` 与 `DotSurface.composer` 只读取辅助功能角色和导航结构，不读草稿或消息正文。候选 build 脚本曾成功签名，但最后这批源码变更需重新编译和验证。
+
+关键风险和待修复项如下。
+
+- 最后一次候选构建目录是 `.ptt-runtime/dot-switch.8HfFbPk7`。它只代表构建成功，不能代表最后一轮源码变更已经包含在 App 中。
+- `TypingTarget.openDot()`、`DotSurface.sidebarButton` 和 `DotSurface.composer` 是新增调用，必须先用 Swift 编译器验证完整 `PTTSettings.swift`，再确认辅助功能树中能从左侧导航找到 Dot 并定位输入区。
+- `ReplyPlan.dotGroup` 目前只在 `dotMode == true` 且总开关、Codex 回传开关都有效时返回群名。单向 Dot 也要能启动，所以启动路径不能要求 `dotReplies` 或 `armReplies`。
+- Dot 单向模式不能发送 `DOT_TURN` 或合成回复。当前 `manualDotRunning`、`dotList`、`captureDotNonce` 的分支需要逐条检查，避免把普通 Codex 的 nonce 误当成 Dot 凭证。
+- 普通 Codex 模式必须继续使用原有 `COMMVM_ARMED`/`live_reply` 流程。Dot 模式下必须只启动 `manual_dot`，不能同时加载普通 Codex bridge。
+- 最后一次真实实机成功日志是 `00:13:40.576` 按键、`00:13:46.025` 提交、`00:13:50.266` 合成和自检完成、`00:13:52.946` 开始注入、`00:13:57.089` 本地录音匹配，相关系数 `0.873`。Robin 确认声音清晰完整。旧版按键到校验完成曾为 31 秒，优化版已降至约 16.5 秒，模拟并行自检平均准备完成约 9.90 秒。
+- 5588 通过 ADB 端口 5059，gRPC/mTLS 端口 8568。当前 `voice-lab/tx-profile` 指向 `voice-lab/dot5588`，旧路径保留为 `tx-profile.previous`。新证书到期时间为 2026-12-23 23:38:22 PST。不能绕过 TLS。
+
+接手后建议按这个顺序做。先读 `AGENTS.md`、`HANDOFF-PTT-CODEX-MAC.md` 和本文件，查看 `git status --short --branch`，保留上面 8 个未提交文件。先用 Swift 编译候选 App 并运行签名校验，再运行 109 项 Python CommVM、2 项 Android 短指令和 3 套 Swift 测试。然后用辅助功能只读验证普通 Codex、Dot 单向、Dot 双向三个 UI 状态及保存/重启恢复。最后在 5588 上完成连续 10 次本地回录，得到用户新的单次授权后再做一轮实体 PTT。失败不补发，记录停止阶段。稳定后再由用户决定是否提交或合并。
+
 ## 2026-12-17 Dot 自动回传实机成功与延时优化
 
 3cdb91d 已标记 commvm-dot-auto-received-20261217。Robin 确认对讲机听到，00:04:43.887 按键，48.165 松手，50.035 提交，00:05:14.888 缓存校验完成，相关 0.927。31.001 秒为按键至校验完成，未测实体首音。
