@@ -243,11 +243,26 @@ class ManualDotBridge(Bridge):
                     print(f'Dot 收到第 {turn.followup_count + 1} 条后续回复 · 正在合成', flush=True)
                 stage = '开麦前：本机合成'
                 chunks = split_for_ptt(text)
-                pcms = [synth(c) for c in chunks]
-                if len(pcms) > 1:
-                    print(f'Dot 长回复已分为 {len(pcms)} 段连续播报（共 {len(text)} 字）', flush=True)
+                first_pcm = synth(chunks[0])
+                rest_chunks = chunks[1:]
+                if rest_chunks:
+                    print(f'Dot 长回复已分为 {len(chunks)} 段边合成边播报（共 {len(text)} 字）', flush=True)
                 stage = '开麦前：复核本轮来源'
                 check_source()
+
+                def synth_rest():
+                    for extra in rest_chunks:
+                        if not valid():
+                            return
+                        try:
+                            check_source()
+                            pcm = synth(extra)
+                        except Exception:
+                            return
+                        with self.lock:
+                            if valid():
+                                self.pending_chunks.append((valid, check_source, pcm, turn.group))
+
                 # If this is a follow-up bubble and a previous bubble is still transmitting or queued,
                 # append directly to pending_chunks so it plays seamlessly right after.
                 if kind == 'followup':
@@ -259,7 +274,9 @@ class ManualDotBridge(Bridge):
                             or (self.chunk_worker is not None and self.chunk_worker.is_alive())
                         )
                         if valid() and still_playing:
-                            self.pending_chunks.extend((valid, check_source, p, turn.group) for p in pcms)
+                            self.pending_chunks.append((valid, check_source, first_pcm, turn.group))
+                            if rest_chunks:
+                                threading.Thread(target=synth_rest, daemon=True).start()
                             return
                 # Same preflight and exclusive local capture as existing replies.
                 # Never hold PTT or silence incoming events while just preparing.
@@ -282,10 +299,12 @@ class ManualDotBridge(Bridge):
                 with self.lock:
                     if valid():
                         if kind == 'followup' and (self.ready is not None or self.pending_chunks or self.until == float('inf')):
-                            self.pending_chunks.extend((valid, check_source, p, turn.group) for p in pcms)
+                            self.pending_chunks.append((valid, check_source, first_pcm, turn.group))
                         else:
-                            self.pending_chunks = [(valid, check_source, p, turn.group) for p in pcms[1:]]
-                            self.ready = valid, check_source, pcms[0], prepared
+                            self.pending_chunks = []
+                            self.ready = valid, check_source, first_pcm, prepared
+                        if rest_chunks:
+                            threading.Thread(target=synth_rest, daemon=True).start()
             except Exception as exc:
                 print(f'Dot 回传已跳过 · {stage} · 未请求按键 · {error_detail(exc)} · 不重发', flush=True)
 

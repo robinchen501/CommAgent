@@ -396,10 +396,6 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
                 prepared = None
         if trace:
             trace.stage = TxStage.TARGET
-        if prepared is None:
-            x,y = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
-        if b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus'):
-            raise ValueError('wrong activity')
         def touch(pressure):
             stub.sendTouch(pb.TouchEvent(touches=[pb.Touch(x=x,y=y,identifier=0,
                            pressure=pressure)]),timeout=2)
@@ -407,18 +403,21 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
             state = adb('shell','cmd appops get com.ifengyu.intercom RECORD_AUDIO')
             return any(b'RECORD_AUDIO: allow' in line and b'running' in line
                        for line in state.splitlines())
-        if not isolated_music(adb('shell','dumpsys audio')):
-            raise ValueError('audio route changed')
-        try:
-            if prepared is None:
+        if prepared is None:
+            x,y = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
+            if b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus'):
+                raise ValueError('wrong activity')
+            if not isolated_music(adb('shell','dumpsys audio')):
+                raise ValueError('audio route changed')
+            try:
                 if trace:
                     trace.stage = TxStage.PROBE
                 preflight(profile, command, adb, inject, idle)
-        except Exception as exc:
-            reason = {'silent probe': '录音静音', 'weak or mismatched probe': '录音偏弱或不匹配',
-                      'unknown probe': '探针校验失败', 'incomplete probe': '录音不完整'}
-            print('回传自检未通过 · 未按对讲键 · '+reason.get(str(exc), type(exc).__name__), flush=True)
-            raise
+            except Exception as exc:
+                reason = {'silent probe': '录音静音', 'weak or mismatched probe': '录音偏弱或不匹配',
+                          'unknown probe': '探针校验失败', 'incomplete probe': '录音不完整'}
+                print('回传自检未通过 · 未按对讲键 · '+reason.get(str(exc), type(exc).__name__), flush=True)
+                raise
         if trace:
             trace.stage = TxStage.BASELINE
         if (button(adb('exec-out','uiautomator','dump','/dev/tty'), group) != (x,y)

@@ -1299,12 +1299,12 @@ final class TestSession: ObservableObject {
         let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
         dotReader = Task { @MainActor [weak self] in
             var gate = DotFinalGate(question)
-            var budget = DotRenderBudget(remaining: 25)
+            var budget = DotRenderBudget(remaining: 50)
             var reportedWait = false
             var reportedInterim = false
             var followUpUntil = ticket.until
             while !Task.isCancelled, Date() < min(ticket.until, followUpUntil) {
-                try? await Task.sleep(for: .milliseconds(550))
+                try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, self.manualDotTurn == ticket,
                       self.manualDotRunning, !self.stopping, self.effectiveDotMode == mode else { return }
                 do {
