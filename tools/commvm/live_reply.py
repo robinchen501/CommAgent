@@ -160,26 +160,33 @@ def recent_codex_sources(limit=8):
     return result
 
 
+def _cursor_at(f, st, pos):
+    anchor_len = min(128, pos)
+    f.seek(pos - anchor_len)
+    anchor = f.read(anchor_len)
+    return Cursor(pos, st.st_dev, st.st_ino, anchor)
+
+
 def follow_codex_auto(cursors, valid, expected, deadline, *, submitted_at=None, accepted=None):
     """Locate whichever local Codex rollout receives the exact submitted user_message."""
-    tracked = dict(cursors)
+    tracked = {p: c.position for p, c in cursors.items()}
     while valid() and time.monotonic() < deadline:
-        for p, _ in recent_codex_sources(limit=4).items():
+        for p in recent_codex_sources(limit=4):
             if p not in tracked:
-                tracked[p] = Cursor(0, 0)
-        for path, cur in list(tracked.items()):
+                tracked[p] = 0
+        for path, pos in list(tracked.items()):
             try:
                 with path.open('rb') as f:
                     st = os.fstat(f.fileno())
-                    if st.st_size <= cur.offset:
+                    if st.st_size <= pos:
                         continue
-                    f.seek(cur.offset)
+                    f.seek(pos)
                     while True:
                         row_offset = f.tell()
                         raw = f.readline(2**21)
                         if not raw or not raw.endswith(b'\n'):
                             break
-                        tracked[path] = Cursor(st.st_ino, f.tell())
+                        tracked[path] = f.tell()
                         try:
                             row = json.loads(raw)
                         except json.JSONDecodeError:
@@ -190,8 +197,9 @@ def follow_codex_auto(cursors, valid, expected, deadline, *, submitted_at=None, 
                         if payload.get('type') == 'user_message':
                             msg = payload.get('message')
                             if isinstance(msg, str) and digest(msg) == expected and (submitted_at is None or fresh(row, submitted_at)):
+                                start_cur = _cursor_at(f, st, row_offset)
                                 return follow(
-                                    tail(path, Cursor(st.st_ino, row_offset), valid, lambda: float('inf')),
+                                    tail(path, start_cur, valid, lambda: float('inf')),
                                     expected, submitted_at=submitted_at, accepted=accepted,
                                 )
             except OSError:
@@ -247,29 +255,29 @@ def recent_antigravity_sources(limit=8):
 def follow_antigravity_auto(cursors, valid, expected, deadline):
     """Locate whichever local Antigravity transcript receives the exact submitted USER_INPUT."""
     root = Path.home()/'.gemini'/'antigravity'/'brain'
-    tracked = dict(cursors)
+    tracked = {p: c.position for p, c in cursors.items()}
     while valid() and time.monotonic() < deadline:
         if root.is_dir():
             for p in root.glob('*/.system_generated/logs/transcript.jsonl'):
                 if p not in tracked:
                     try:
                         if p.resolve() == p and p.is_file() and time.time() - p.stat().st_mtime < 30:
-                            tracked[p] = Cursor(0, 0)
+                            tracked[p] = 0
                     except OSError:
                         pass
-        for path, cur in list(tracked.items()):
+        for path, pos in list(tracked.items()):
             try:
                 with path.open('rb') as f:
                     st = os.fstat(f.fileno())
-                    if st.st_size <= cur.offset:
+                    if st.st_size <= pos:
                         continue
-                    f.seek(cur.offset)
+                    f.seek(pos)
                     while True:
                         row_offset = f.tell()
                         raw = f.readline(2**21)
                         if not raw or not raw.endswith(b'\n'):
                             break
-                        tracked[path] = Cursor(st.st_ino, f.tell())
+                        tracked[path] = f.tell()
                         try:
                             row = json.loads(raw)
                         except json.JSONDecodeError:
@@ -280,7 +288,8 @@ def follow_antigravity_auto(cursors, valid, expected, deadline):
                                 r'<USER_REQUEST>(.*?)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>)?\s*',
                                 row.get('content', ''), re.DOTALL)
                             if match and digest(match[1]) == expected:
-                                return follow_antigravity(path, Cursor(st.st_ino, row_offset), valid, expected)
+                                start_cur = _cursor_at(f, st, row_offset)
+                                return follow_antigravity(path, start_cur, valid, expected)
             except OSError:
                 continue
         time.sleep(.2)
