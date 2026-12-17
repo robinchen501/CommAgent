@@ -20,6 +20,55 @@ struct ManualDotTests {
         precondition(ticket.command("这是完整的回复。\n第二句话也保留。", confirmed: true, at: base)
                      == "DOT_SEND:\(nonce):final:\(expected)\n")
         precondition(ManualDotText.selected("仅试听也可以") != nil)
-        print("PASS: confirmed whole reply, same group, live ticket, no auto clipboard")
+        testPinnedEditor()
+        print("PASS: manual reply ticket and exact focused editor/UTF-16 range proof")
+    }
+
+    private static func testPinnedEditor() {
+        typealias Snapshot = ManualDotEditorSnapshot
+        typealias Geometry = Snapshot.Geometry
+        typealias Anchor = ManualDotInsertionAnchor
+        func metadata(_ text: String, at: Int? = nil, selection: Int = 0) -> Geometry {
+            .init(characters: text.utf16.count,
+                  caret: NSRange(location: at ?? text.utf16.count, length: selection))
+        }
+        func read(_ text: String, at: Int? = nil, selection: Int = 0, same: Bool = true) -> Snapshot? {
+            let state = metadata(text, at: at, selection: selection)
+            return Snapshot.proven(text, before: state, after: state, sameEditor: same)
+        }
+
+        let empty = read("")!
+        precondition(empty.equals("", caretAt: 0))
+        let first = "合成🙂测试，完毕"
+        let cleanAnchor = Anchor(empty, acceptedDraft: "")!
+        precondition(cleanAnchor.inserted(in: first, caret: metadata(first).caret) ==
+                     NSRange(location: 0, length: first.utf16.count))
+        precondition(cleanAnchor.inserted(in: first, caret: metadata(first, at: 2).caret) == nil)
+        precondition(cleanAnchor.inserted(in: "", caret: empty.caret) == nil)
+        precondition(read(first, same: false) == nil)                 // Field rerendered.
+        precondition(read("😀", at: 1) == nil)                        // Half a UTF-16 surrogate pair.
+        precondition(read("旧草稿", at: 1, selection: 1)
+            .flatMap { Anchor($0, acceptedDraft: "旧草稿") } == nil)   // Selection is not a caret.
+        precondition(read("之前的未提交问题").flatMap { Anchor($0, acceptedDraft: "") } == nil)
+        precondition(Anchor(empty, acceptedDraft: "旧内容") != nil)     // Explicit empty reset is safe.
+        precondition(Snapshot.proven(nil, before: metadata(first), after: metadata(first), sameEditor: true) == nil)
+        precondition(Snapshot.proven(first, before: metadata(first), after: metadata(first, at: 1), sameEditor: true) == nil)
+        precondition(Snapshot.proven(first, before: metadata(first), after: metadata(first+"字"), sameEditor: true) == nil)
+        precondition(Snapshot.proven(first, before: metadata("短"), after: metadata("短"), sameEditor: true) == nil)
+        precondition(Snapshot.proven("", before: metadata("", at: -1), after: metadata("", at: -1), sameEditor: true) == nil)
+
+        let old = "前缀🙂后缀"
+        let offset = "前缀🙂".utf16.count
+        let anchor = Anchor(read(old, at: offset)!, acceptedDraft: old)!
+        let new = "前缀🙂摘录后缀"
+        precondition(anchor.inserted(in: new, caret: metadata(new, at: offset + 2).caret) ==
+                     NSRange(location: offset, length: 2))
+        precondition(anchor.inserted(in: "旧缀🙂摘录后缀", caret: metadata(new, at: offset + 2).caret) == nil)
+        precondition(anchor.inserted(in: "前缀🙂摘录后改", caret: metadata(new, at: offset + 2).caret) == nil)
+        precondition(anchor.inserted(in: new, caret: metadata(new, at: offset + 2, selection: 1).caret) == nil)
+        precondition(anchor.inserted(in: "完整替换了旧草稿，完毕", caret: metadata("完整替换了旧草稿，完毕").caret) == nil)
+        // Swift strings compare canonically. The accessibility offsets must not.
+        precondition(!Snapshot.sameText("é", "e\u{0301}"))
+        precondition(Anchor(read("e\u{0301}")!, acceptedDraft: "é") == nil)
     }
 }

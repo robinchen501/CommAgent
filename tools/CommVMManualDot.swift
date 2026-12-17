@@ -48,3 +48,77 @@ struct ManualDotTicket: Equatable {
         return "DOT_SEND:\(nonce):final:\(Data(value.utf8).base64EncodedString())\n"
     }
 }
+
+/// One application-owned AXStringForRange read bracketed by coherent metadata.
+/// AXValue is deliberately not accepted by this Dot-only adapter.
+struct ManualDotEditorSnapshot {
+    struct Geometry: Equatable {
+        let characters: Int
+        let caret: NSRange
+
+        var isBounded: Bool {
+            (0...16_384).contains(characters) && (0...characters).contains(caret.location)
+                && (0...(characters - caret.location)).contains(caret.length)
+        }
+    }
+
+    let text: String
+    let caret: NSRange
+
+    static func proven(_ value: String?, before: Geometry, after: Geometry, sameEditor: Bool) -> Self? {
+        guard sameEditor, before == after, before.isBounded, let value,
+              value.utf16.count == before.characters,
+              validUTF16(before.caret, in: value) else { return nil }
+        return Self(text: value, caret: before.caret)
+    }
+
+    static func validUTF16(_ range: NSRange, in text: String) -> Bool {
+        let units = text.utf16
+        let length = units.count
+        guard (0...length).contains(range.location), (0...(length - range.location)).contains(range.length)
+        else { return false }
+        for at in [range.location, range.location + range.length] where at < length {
+            let unit = units[units.index(units.startIndex, offsetBy: at)]
+            // A valid Swift string has supported Unicode scalars; an offset before a low
+            // surrogate is inside one scalar even when Foundation bridges an empty range.
+            if (0xDC00...0xDFFF).contains(unit) { return false }
+        }
+        return true
+    }
+
+    static func sameText(_ first: String, _ second: String) -> Bool {
+        first.utf16.elementsEqual(second.utf16)
+    }
+
+    func equals(_ expected: String, caretAt: Int? = nil) -> Bool {
+        Self.sameText(text, expected) && (caretAt == nil || (caret.length == 0 && caret.location == caretAt))
+    }
+}
+
+/// Pin the start caret and all previous UTF-16 units. A shift, replacement,
+/// reselected range or change to the editor cannot count as new dictated text.
+struct ManualDotInsertionAnchor {
+    let baseline: String
+    let offset: Int
+
+    init?(_ observation: ManualDotEditorSnapshot, acceptedDraft: String) {
+        // Clearing is safe. Nonempty text must be exactly the last confirmed draft.
+        guard observation.caret.length == 0, ManualDotEditorSnapshot.validUTF16(observation.caret, in: observation.text),
+              observation.text.isEmpty || observation.equals(acceptedDraft) else { return nil }
+        baseline = observation.text
+        offset = observation.caret.location
+    }
+
+    func inserted(in text: String, caret: NSRange) -> NSRange? {
+        let original = Array(baseline.utf16)
+        let current = Array(text.utf16)
+        guard current.count > original.count else { return nil }
+        let end = offset + current.count - original.count
+        let added = NSRange(location: offset, length: end - offset)
+        guard caret.length == 0, caret.location == end,
+              current.prefix(offset).elementsEqual(original.prefix(offset)),
+              current.suffix(from: end).elementsEqual(original.suffix(from: offset)),
+              ManualDotEditorSnapshot.validUTF16(added, in: text) else { return nil }
+        return added
+    }
+}
