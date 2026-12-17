@@ -1,4 +1,5 @@
 """One opt-in Codex response per verified PTT submission, no transcript persistence."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ def digest(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def follow(rows, expected, on_match=None):
+def follow(rows, expected):
     turn = final = None
     matched = False
     for row in rows:
@@ -44,8 +45,6 @@ def follow(rows, expected, on_match=None):
                 if item['type'] != 'input_text' or digest(item['text']) != expected:
                     return
                 matched = True
-                if on_match:
-                    on_match()
             elif p['role'] == 'assistant' and p.get('phase') == 'final_answer':
                 if not matched or final or len(p['content']) != 1:
                     return
@@ -94,9 +93,13 @@ class Bridge:
         self.pending = self.ready = self.worker = None
         self.generation = 0
         self.until = 0
+        # A single microphone must never have overlapping local checks.
+        self.probes = ThreadPoolExecutor(max_workers=1, thread_name_prefix='commvm-probe')
 
     def cancel(self):
         self.generation += 1
+        if self.pending:
+            self.pending[-1].cancel()
         self.pending = self.ready = None
 
     def begin(self, group, press):
@@ -105,7 +108,22 @@ class Bridge:
             return
         try:
             path = rollout(self.chat)
-            self.pending = path, path.stat().st_size, self.generation, press[1]
+            mark = path.stat().st_size
+            epoch, sid = self.generation, press[1]
+            if (self.rt/'reply-once').exists() and (self.rt/'reply-once.used').exists():
+                print('单次回传已用完 · 不再发射', flush=True)
+                return
+            started = time.monotonic()
+            self.deadline = float('inf')
+            def valid():
+                return time.monotonic() < self.deadline and self.valid(epoch, sid)
+            def check():
+                if not valid():
+                    raise RuntimeError('cancelled')
+                result = prepare_turn(self.rt, self.group, valid)
+                print(f'回传自检通过 · 按键后 {time.monotonic()-started:.2f} 秒', flush=True)
+                return result
+            self.pending = path, mark, epoch, valid, self.probes.submit(check)
         except Exception:
             print('回传跳过 · 无法定位指定聊天', flush=True)
 
@@ -119,23 +137,13 @@ class Bridge:
             return
         if self.worker and self.worker.is_alive():
             return
-        path, mark, epoch, sid = ticket
+        path, mark, epoch, valid, probe = ticket
         print('回传等待 · 绑定聊天尾号 '+self.chat[-6:], flush=True)
-        deadline = time.monotonic()+180
-        def valid():
-            return time.monotonic() < deadline and self.valid(epoch, sid)
+        submitted = time.monotonic()
+        self.deadline = submitted + 180
         def wait():
             try:
-                prepared = None
-                def prepare():
-                    nonlocal prepared
-                    if (self.rt/'reply-once').exists() and (self.rt/'reply-once.used').exists():
-                        raise RuntimeError('attempt spent')
-                    # The JSONL reader resumes at the same offset after the probe.
-                    start = time.monotonic()
-                    prepared = prepare_turn(self.rt, self.group, valid)
-                    print(f'回传自检通过 · 等待回复期间用时 {time.monotonic()-start:.2f} 秒', flush=True)
-                answer = follow(tail(path,mark,valid),fingerprint,prepare)
+                answer = follow(tail(path,mark,valid),fingerprint)
                 if not answer or not valid():
                     print('回传跳过 · 对话未匹配或已取消', flush=True)
                     return
@@ -147,8 +155,13 @@ class Bridge:
                 raw = render(text,self.plan['voice'],self.plan['rate'])
                 if self.plan.get('soften') is True:
                     raw = soften_pauses(raw)
+                pcm = prepare_pcm(raw)
+                rendered = time.monotonic()
+                prepared = probe.result(timeout=15)
                 if valid():
-                    self.ready = valid, prepare_pcm(raw), prepared
+                    now = time.monotonic()
+                    print(f'回传准备完成 · 提交到合成 {rendered-submitted:.2f} 秒 · 额外等待自检 {now-rendered:.2f} 秒', flush=True)
+                    self.ready = valid, pcm, prepared
             except Exception as exc:
                 print('回传已跳过 · '+type(exc).__name__,flush=True)
         self.worker = threading.Thread(target=wait,daemon=True)
@@ -185,6 +198,7 @@ class Bridge:
 
     def close(self):
         self.cancel()
+        self.probes.shutdown(wait=False, cancel_futures=True)
         if self.worker and self.until == float('inf'):
             self.worker.join(timeout=6)
 

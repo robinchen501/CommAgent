@@ -9,7 +9,7 @@ import threading
 import xml.etree.ElementTree as ET
 
 
-def button(xml, group):
+def button(xml, group, *, local_check=False):
     root = ET.fromstring(xml.split(b'</hierarchy>')[0]+b'</hierarchy>')
     def field(key):
         node, = [n for n in root.iter('node') if n.get('resource-id') ==
@@ -18,7 +18,7 @@ def button(xml, group):
     if field('title').get('text') != group:
         raise ValueError('unexpected channel')
     b = field('ll_hold_on_to_speak')
-    if b.get('enabled') != 'true':
+    if not local_check and b.get('enabled') != 'true':
         raise ValueError('PTT disabled')
     left, top, right, bottom = map(int, re.findall(r'-?\d+', b.get('bounds', '')))
     if not (0 <= left < right <= 540 and 0 <= top < bottom <= 960):
@@ -178,9 +178,9 @@ def transport(rt, valid):
 
 
 def prepare_turn(rt, group, valid):
-    """Run only the local capture while Codex is generating this turn."""
+    """Check local capture during reception. The send button may still be disabled."""
     with transport(rt, valid) as (profile, command, adb, inject, idle, _, _):
-        xy = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
+        xy = button(adb('exec-out','uiautomator','dump','/dev/tty'), group, local_check=True)
         if not valid():
             raise RuntimeError('cancelled')
         preflight(profile, command, adb, inject, idle)

@@ -53,15 +53,45 @@ class LiveTests(unittest.TestCase):
             self.assertIsNone(follow(events()[1:], digest('测试')))
             self.assertIn('未见新一轮', log.call_args.args[0])
 
-    def test_probe_only_for_verified_user(self):
-        rows = events()
-        def feed():
-            yield from rows[:2]
-            self.probe.assert_called_once()
-            yield from rows[2:]
-        self.assertEqual(follow(feed(), digest('测试'), self.probe), '完成')
-        self.assertIsNone(follow(rows, digest('其他'), self.probe))
-        self.probe.assert_called_once()
+    def test_probe_and_render_overlap_without_early_send(self):
+        entered, release = threading.Event(), threading.Event()
+        def probe(*args):
+            entered.set()
+            release.wait(3)
+            return 'checked'
+        self.probe.side_effect = probe
+        with patch('commvm.live_reply.rollout',return_value=self.path):
+            self.bridge.begin('A',('A','sid',0))
+        self.assertTrue(entered.wait(1))
+        with self.path.open('a') as f:
+            for row in events():
+                print(json.dumps(row),file=f)
+        rendered = threading.Event()
+        def render(*args):
+            rendered.set()
+            return b'\x10\x27'*1600
+        with patch('commvm.live_reply.render',side_effect=render):
+            self.bridge.submitted(digest('测试'))
+            self.assertTrue(rendered.wait(1))
+            self.assertFalse(self.bridge.busy('A'))
+            release.set()
+            self.bridge.worker.join(2)
+        self.assertEqual(self.bridge.ready[-1], 'checked')
+
+    def test_unrelated_press_does_not_probe(self):
+        self.bridge.begin('B',('B','sid',0))
+        self.bridge.begin('A',None)
+        self.probe.assert_not_called()
+
+    def test_unmatched_text_cannot_send(self):
+        with patch('commvm.live_reply.rollout',return_value=self.path):
+            self.bridge.begin('A',('A','sid',0))
+        with self.path.open('a') as f:
+            for row in events():
+                print(json.dumps(row),file=f)
+        self.bridge.submitted(digest('其他'))
+        self.bridge.worker.join(1)
+        self.assertFalse(self.bridge.busy('A'))
 
     def test_failed_probe_never_queues(self):
         self.probe.side_effect = ValueError('silent probe')
