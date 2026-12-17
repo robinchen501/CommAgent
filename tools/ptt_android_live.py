@@ -59,12 +59,12 @@ TELEMIC_PACKET_BYTES = 1920  # 10 ms mono float32 (480 samples)
 PCM_GAIN = 3.5
 VOICE_RMS_THRESHOLD = 0.005
 MIN_TRIGGER_FRAMES = 3  # 60 ms
-PRE_ROLL_FRAMES = 18  # 360 ms
+PRE_ROLL_FRAMES = 25  # 500 ms
 SILENCE_END_SECONDS = 4.0
 PRE_SPEECH_IDLE_SECONDS = 2.0
 MAX_UTTERANCE_SECONDS = 120.0
 DOUBAO_ARM_LEAD_SECONDS = 0.35
-DOUBAO_EVENT_LEAD_SECONDS = 0.14
+DOUBAO_EVENT_LEAD_SECONDS = 0.22
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
@@ -757,7 +757,17 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                 print(f"开始实时送入 Telemic · 首帧后 {time.monotonic() - first_audio_at:.2f} 秒", flush=True)
                 pcm_queue = bytearray()
                 voiced_frames = 0
-                for _, fpcm, frms in strip_leading_chime_frames(queued):
+                stripped = strip_leading_chime_frames(queued)
+                # Ensure >= 160 ms of quiet lead-in before the first voiced frame so Doubao
+                # never clips the opening syllable of a short standalone command like "完毕".
+                leading_quiet = 0
+                for _, _, frms in stripped:
+                    if frms >= VOICE_RMS_THRESHOLD:
+                        break
+                    leading_quiet += 1
+                if stripped and leading_quiet < 8:
+                    pcm_queue.extend(bytes((8 - leading_quiet) * FRAME_SAMPLES * 4))
+                for _, fpcm, frms in stripped:
                     pcm_queue.extend(fpcm)
                     if frms >= VOICE_RMS_THRESHOLD:
                         voiced_frames += 1
@@ -822,12 +832,20 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         if draining_reason is not None and len(pcm_queue) < TELEMIC_PACKET_BYTES:
                             break
 
-                    # Brief quiet tail so Doubao flushes final syllables cleanly.
+                    # Flush a brief quiet tail directly into Telemic so Doubao finalizes
+                    # trailing syllables on short standalone commands ("完毕") before hotkey stop.
                     if not stopping.is_set() and not ended_early and voiced_frames > 0:
-                        tail_sec = 0.15 if draining_reason == "released" else 0.25
-                        tail_until = time.monotonic() + tail_sec
-                        while not stopping.is_set() and time.monotonic() < tail_until:
-                            drain_raw_frames(stream, raw_pending, timeout=0.02)
+                        tail_packets = 22 if draining_reason == "released" else 25
+                        silent_packet = PCM_HEADER + bytes(TELEMIC_PACKET_BYTES)
+                        tail_next = max(time.monotonic(), next_send_at)
+                        for _ in range(tail_packets):
+                            if stopping.is_set():
+                                break
+                            wait = tail_next - time.monotonic()
+                            if wait > 0:
+                                drain_raw_frames(stream, raw_pending, timeout=min(wait, 0.01))
+                            udp.send(silent_packet)
+                            tail_next += TELEMIC_PACKET_BYTES / PCM_BYTES_PER_SECOND
                 finally:
                     if not stopping.is_set():
                         print(dictation_end_event(voiced_frames), flush=True)
