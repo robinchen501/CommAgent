@@ -1245,6 +1245,8 @@ final class TestSession: ObservableObject {
     var savedReplyHash: String?
     private var replyDigest: String?
     @Published var manualDotEnabled = false
+    @Published var dotSingleTurn = true
+    private var dotTurnUsed = false
     @Published var dotMode = DotReplyMode.manual
     @Published private(set) var extractedDotReply: String?
     private var dotReader: Task<Void, Never>?
@@ -1547,6 +1549,7 @@ final class TestSession: ObservableObject {
             }
             env["COMMVM_MANUAL_DOT"] = group
             activeDotGroup = group
+            dotTurnUsed = false
             manualDotRunning = true
             manualDotStatus = "等待已确认来源群的本轮提问"
         } else if armReplies && typing != nil && handsFree {
@@ -1755,6 +1758,13 @@ final class TestSession: ObservableObject {
                 case "PTT_DIRECT_RETRY_BEGIN": startNativeDictation(isRetry: true)
                 case "PTT_DIRECT_RETRY_CHECK": confirmRetryDraft()
                 case "PTT_HANDSFREE_BEGIN":
+                    if manualDotRunning && dotSingleTurn {
+                        guard !dotTurnUsed, advertisedDotNonce != nil else {
+                            stop()
+                            return nil
+                        }
+                        dotTurnUsed = true
+                    }
                     clearManualDotReview()
                     captureDotNonce = advertisedDotNonce
                     advertisedDotNonce = nil
@@ -3879,6 +3889,8 @@ struct SettingsView: View {
             card("同一个 Dot 聊天", icon: "mic") {
                 Toggle("本次监听启用 Dot 回传", isOn: $session.manualDotEnabled)
                     .disabled(session.running || session.selectingTypingTarget)
+                Toggle("仅允许首轮提问，下一轮开始前停止", isOn: $session.dotSingleTurn)
+                    .disabled(!session.manualDotEnabled || session.running || session.selectingTypingTarget)
                 Picker("本次回复方式", selection: $session.dotMode) {
                     ForEach(DotReplyMode.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
                 }.disabled(!session.manualDotEnabled || session.running || session.selectingTypingTarget)
