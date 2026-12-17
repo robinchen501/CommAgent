@@ -535,6 +535,23 @@ struct DotSurface {
         }
         return Self(stream: stream, anchor: anchor)
     }
+
+    /// Read the latest completed assistant (`dot`) message row for proactive reminder watching.
+    static func latestAssistantRow(_ editor: AXUIElement) -> (AXUIElement, String)? {
+        guard let (list, footer) = dotList(editor), !busy(footer) else { return nil }
+        let all = kids(list)
+        guard let row = all.last(where: isRow), !has(row, "self") else { return nil }
+        guard let body = try? dotBody(row, user: false) else { return nil }
+        let parts = kids(body)
+        guard parts.count == 2, has(parts[0], "message-surface"), has(parts[1], "message-inline-actions"),
+              kids(parts[1]).contains(where: {
+                  role($0) == "AXButton" && ["回复", "Reply"].contains(str($0, "AXDescription"))
+              }),
+              let text = plain(parts[0])?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        return (row, text)
+    }
+
     static func plain(_ node: AXUIElement, depth: Int = 0) -> String? {
         guard depth < 12 else { return nil }
         let kind = role(node)

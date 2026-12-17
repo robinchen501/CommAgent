@@ -9,6 +9,7 @@ struct ReplyPlan: Codable, Equatable {
         // user selects current-chat mode; never widen a previous permission.
         var followActive: Bool?
         var dotMode: Bool?
+        var dotProactive: Bool?
     }
 
     static let supported = ["codex", "antigravity"]
@@ -55,6 +56,7 @@ struct ReplyPlan: Codable, Equatable {
     }
 
     var dotReplies: Bool { dotGroup != nil && armed && self["codex"].enabled }
+    var dotProactive: Bool { dotReplies && self["codex"].dotProactive == true }
 
     var error: String? {
         if self["codex"].dotMode == true && (groups["codex"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

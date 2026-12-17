@@ -1269,8 +1269,11 @@ final class TestSession: ObservableObject {
     @Published var manualDotEnabled = false
     var savedDotGroup: String?
     var savedDotReplies = false
+    var savedDotProactive = false
     var savedDotLimit = 300
     private var dotList: AXUIElement?
+    private var dotProactiveWatcher: Task<Void, Never>?
+    private var lastProactiveDotRow: AXUIElement?
     private var effectiveDotMode: DotReplyMode { dotList == nil ? dotMode : (savedDotReplies ? .automatic : .manual) }
     private func matchesDotList(_ target: TypingTarget) -> Bool {
         guard let dotList else { return true }
@@ -1316,6 +1319,7 @@ final class TestSession: ObservableObject {
                         guard self.matchesDotList(target), self.manualDotTurn == ticket,
                               Date() < ticket.until, !Task.isCancelled else { return }
                         if mode == .automatic {
+                            self.lastProactiveDotRow = DotSurface.latestAssistantRow(target.field)?.0
                             self.returnDotReply(text, confirmed: true, keepWatching: true, followUp: wasEmitted)
                             followUpUntil = min(ticket.until, Date().addingTimeInterval(wasEmitted ? 35 : 45))
                             continue
@@ -1355,7 +1359,70 @@ final class TestSession: ObservableObject {
                 }
             }
             if !Task.isCancelled, let self, self.manualDotTurn == ticket, gate.emittedAny {
+                self.lastProactiveDotRow = DotSurface.latestAssistantRow(target.field)?.0
                 self.manualDotTurn = nil
+            }
+        }
+    }
+
+    private func stopDotProactiveWatcher() {
+        dotProactiveWatcher?.cancel()
+        dotProactiveWatcher = nil
+        lastProactiveDotRow = nil
+    }
+
+    private func startDotProactiveWatcher() {
+        stopDotProactiveWatcher()
+        guard savedDotProactive, let target = typingTarget else { return }
+        lastProactiveDotRow = DotSurface.latestAssistantRow(target.field)?.0
+        let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
+        log("Dot 主动提醒监听已开启 · 定时/推送消息将自动播报")
+        dotProactiveWatcher = Task { @MainActor [weak self] in
+            var pendingRow: AXUIElement?
+            var pendingText: String?
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, let self, self.manualDotRunning, self.running, !self.stopping else { return }
+                guard let currentTarget = self.typingTarget, self.matchesDotList(currentTarget) else {
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                // Never interfere with active PTT dictation or an active Q&A turn.
+                if self.handsFreeActive || self.preparingDoubao || self.manualDotTurn != nil {
+                    if let latest = DotSurface.latestAssistantRow(currentTarget.field)?.0 {
+                        self.lastProactiveDotRow = latest
+                    }
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                guard let (row, rawText) = DotSurface.latestAssistantRow(currentTarget.field) else {
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                if let last = self.lastProactiveDotRow, CFEqual(row, last) {
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                guard let text = ManualDotText.voiceSummary(rawText, maxChars: maxChars) else {
+                    continue
+                }
+                if let prevRow = pendingRow, CFEqual(row, prevRow), pendingText == text {
+                    self.lastProactiveDotRow = row
+                    pendingRow = nil
+                    pendingText = nil
+                    if let directInput = self.directInput {
+                        let b64 = Data(text.utf8).base64EncodedString()
+                        try? directInput.write(contentsOf: Data("DOT_PUSH:\(b64)\n".utf8))
+                        self.log("Dot 检测到主动提醒 · 已提交播报")
+                    }
+                } else {
+                    pendingRow = row
+                    pendingText = text
+                }
             }
         }
     }
@@ -1623,6 +1690,7 @@ final class TestSession: ObservableObject {
         env.removeValue(forKey: "COMMVM_DOT_EARLY_CHECK")
         env.removeValue(forKey: "COMMVM_DOT_PLAN")
         env.removeValue(forKey: "COMMVM_DOT_INBOUND")
+        stopDotProactiveWatcher()
         dotList = nil
         manualDotRunning = false
         activeDotGroup = ""
@@ -1664,6 +1732,9 @@ final class TestSession: ObservableObject {
             dotTurnUsed = false
             manualDotRunning = true
             manualDotStatus = "等待已确认来源群的本轮提问"
+            if savedDot && savedDotReplies && savedDotProactive {
+                startDotProactiveWatcher()
+            }
         } else if armReplies && typing != nil && handsFree {
             guard let savedReplyHash,
                   FileManager.default.fileExists(atPath: root.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path) else {
@@ -1730,6 +1801,7 @@ final class TestSession: ObservableObject {
             process = nil
             running = false
             if manualDotRunning { manualDotEnabled = false }
+            stopDotProactiveWatcher()
             manualDotRunning = false
             clearManualDotReview()
             return
@@ -1777,6 +1849,7 @@ final class TestSession: ObservableObject {
                 self.handsFreeActive = false
                 self.handsFreeRetryText = nil
                 if self.manualDotRunning { self.manualDotEnabled = false }
+                self.stopDotProactiveWatcher()
                 self.manualDotRunning = false
                 self.manualDotConfirmedDraft = ""
                 self.clearManualDotReview()
@@ -4060,6 +4133,7 @@ struct SettingsView: View {
                 plan = saved
                 session.savedDotGroup = saved.dotGroup
                 session.savedDotReplies = saved.dotReplies
+                session.savedDotProactive = saved.dotProactive
                 session.savedDotLimit = saved.limit
                 session.armReplies = saved.armed
                 session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
@@ -4082,6 +4156,7 @@ struct SettingsView: View {
             session.manualDotEnabled = false
             session.savedDotGroup = saved.dotGroup
             session.savedDotReplies = saved.dotReplies
+            session.savedDotProactive = saved.dotProactive
             session.savedDotLimit = saved.limit
             session.armReplies = saved.armed
             session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
@@ -4256,6 +4331,11 @@ struct SettingsView: View {
                             }
                         }
                         if item.id == TypingApp.codex.id && plan[item.id].dotMode == true {
+                            if plan.enabled && plan[item.id].enabled {
+                                Toggle("播报 Dot 主动提醒（定时/推送）", isOn: Binding(
+                                    get: { plan[item.id].dotProactive == true },
+                                    set: { plan[item.id].dotProactive = $0 ? true : nil }))
+                            }
                             Text(plan.enabled && plan[item.id].enabled
                                  ? "启动时打开 Dot，连续回传回复到上方群（按上方字数上限，最高 1000 字）。取消勾选可恢复普通 Codex 设置。"
                                  : "启动时打开 Dot，只提交听写。开启总开关和 Codex 回传后可双向对讲。")

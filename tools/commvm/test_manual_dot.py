@@ -245,6 +245,29 @@ class ManualDotTests(unittest.TestCase):
         self.assertEqual(self.tx.call_count, 2)
         self.assertEqual(self.render.call_args_list[-1].args[0], '第二条详细结果。')
 
+    def test_proactive_push_requires_opt_in_and_matching_group(self):
+        self.monitor.set_active_group('A')
+        payload = encoded('该喝水啦，喝几口吧。')
+        # Default plan has no dotProactive -> ignored.
+        self.bridge.command('DOT_PUSH:' + payload, 'A')
+        self.assertIsNone(self.bridge.worker)
+        self.tx.assert_not_called()
+
+        # Enable dotProactive in plan.
+        self.bridge.plan['clients'] = {'codex': {'enabled': True, 'dotMode': True, 'dotProactive': True}}
+        # Wrong group -> ignored.
+        self.bridge.command('DOT_PUSH:' + payload, 'B')
+        self.assertIsNone(self.bridge.worker)
+        self.tx.assert_not_called()
+
+        # Matching group -> synthesizes and transmits cleanly.
+        self.bridge.command('DOT_PUSH:' + payload, 'A')
+        self.join_worker()
+        self.assertTrue(self.bridge.busy('A'))
+        self.join_worker()
+        self.tx.assert_called_once()
+        self.render.assert_called_once_with('该喝水啦，喝几口吧。', 'Tingting', 180)
+
     def test_no_press_no_submit_wrong_group_or_automatic_fallback(self):
         self.bridge.begin('A', None)
         self.ack('0'*32)

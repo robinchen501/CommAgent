@@ -184,6 +184,9 @@ class ManualDotBridge(Bridge):
             if self.review and message == 'DOT_CANCEL:'+self.review.nonce:
                 self.cancel()
             return
+        if message.startswith('DOT_PUSH:'):
+            self._handle_proactive_push(message[len('DOT_PUSH:'):], group)
+            return
         if not message.startswith('DOT_SEND:'):
             return
         turn = self.review
@@ -316,6 +319,87 @@ class ManualDotBridge(Bridge):
                             threading.Thread(target=synth_rest, args=(prepared,), daemon=True).start()
             except Exception as exc:
                 print(f'Dot 回传已跳过 · {stage} · 未请求按键 · {error_detail(exc)} · 不重发', flush=True)
+
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def _handle_proactive_push(self, payload, group):
+        """Opt-in proactive Dot reminder/push broadcast to the bound group when idle."""
+        if self.inbound or not payload or group != self.allowed_group:
+            return
+        try:
+            self.check_plan()
+            client = (self.plan.get('clients') or {}).get('codex') or {}
+            if client.get('dotProactive') is not True:
+                return
+            if len(payload) > 8192:
+                raise ValueError('too long')
+            text = plain_text(base64.b64decode(payload, validate=True).decode('utf-8'))
+            if text is None or len(text) > self.plan.get('limit', MAX_PLAIN_TEXT):
+                raise ValueError('invalid proactive text')
+        except (ValueError, UnicodeError):
+            print('Dot 主动提醒已跳过 · 配置未启用或文本无效', flush=True)
+            return
+
+        epoch = self.generation
+        deadline = time.monotonic() + 75
+
+        def valid():
+            active_ok = (self.monitor.active_group_is(self.allowed_group)
+                         if hasattr(self.monitor, 'active_group_is') else True)
+            return (not self.stop.is_set() and self.generation == epoch
+                    and time.monotonic() < deadline and active_ok)
+
+        valid.source_loss = lambda: None
+        valid.floor = None
+
+        def check_source():
+            self.check_plan()
+            client = (self.plan.get('clients') or {}).get('codex') or {}
+            if client.get('dotProactive') is not True or not valid():
+                raise ValueError('Dot 主动提醒来源或群状态已变化')
+
+        def synth(chunk_text):
+            raw = render(chunk_text, self.plan.get('voice', 'Tingting'), self.plan.get('rate', 180))
+            if self.plan.get('soften') is True:
+                raw = soften_pauses(raw)
+            return prepare_pcm(raw)
+
+        def work():
+            stage = '主动提醒：复核来源'
+            try:
+                check_source()
+                print('Dot 收到主动提醒 · 正在合成播报', flush=True)
+                stage = '主动提醒：本机合成'
+                chunks = split_for_ptt(text)
+                first_pcm = synth(chunks[0])
+                rest_chunks = chunks[1:]
+                stage = '主动提醒：本地录音自检'
+                prepared = prepare_turn(self.rt, self.allowed_group, valid)
+                check_source()
+
+                def synth_rest():
+                    for extra in rest_chunks:
+                        if not valid():
+                            return
+                        try:
+                            check_source()
+                            pcm = synth(extra)
+                        except Exception:
+                            return
+                        with self.lock:
+                            if valid():
+                                self.pending_chunks.append((valid, check_source, pcm, self.allowed_group, prepared))
+
+                with self.lock:
+                    if valid():
+                        self.group = self.allowed_group
+                        self.pending_chunks = []
+                        self.ready = valid, check_source, first_pcm, prepared
+                        if rest_chunks:
+                            threading.Thread(target=synth_rest, daemon=True).start()
+            except Exception as exc:
+                print(f'Dot 主动提醒已跳过 · {stage} · 未请求按键 · {error_detail(exc)} · 不重发', flush=True)
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()

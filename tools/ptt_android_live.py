@@ -316,6 +316,12 @@ class GroupFollowMonitor:
                     and (not self._pending_switch or self._pending_switch[0] == group)):
                 return self._reply_press
 
+    def active_group_is(self, group):
+        with self._lock:
+            return (self._active_group == group and not self._stop.is_set()
+                    and self._thread is not None and self._thread.is_alive()
+                    and (not self._pending_switch or self._pending_switch[0] == group))
+
     def set_active_group(self, group_name):
         with self._lock:
             self._active_group = group_name.strip() if group_name else None
