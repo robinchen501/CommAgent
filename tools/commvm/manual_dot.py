@@ -14,7 +14,7 @@ import unicodedata
 from .live_reply import Bridge
 from .radio_tx import TxTrace, error_class, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
-from .reply_queue import render
+from .reply_queue import ALL_VOICES, render
 
 REVIEW_SECONDS = 90
 MAX_PLAIN_TEXT = 1000
@@ -102,7 +102,7 @@ class ManualDotBridge(Bridge):
                 and plan["groups"]["codex"] == self.allowed_group
                 and sum(g.strip().casefold() == self.allowed_group.casefold()
                         for g in plan["groups"].values()) == 1
-                and plan["voice"] in ("Tingting", "Eddy (中文（中国大陆）)")
+                and plan["voice"] in ALL_VOICES
                 and 120 <= plan["rate"] <= 240 and 20 <= plan["limit"] <= 1000):
             raise ValueError("invalid Dot settings")
         self.plan = plan

@@ -3965,8 +3965,52 @@ struct SettingsView: View {
     @State private var planStatus = ""
     @State private var loadedPlan = false
     @State private var savedPlan = ReplyPlan()
+    @State private var volcengineKeyInput = ""
+    @State private var volcengineKeyConfigured = false
+    @State private var volcengineKeyStatus = ""
     private var repliesChanged: Bool { plan != savedPlan }
+    private static var volcengineKeyURL: URL {
+        projectRoot.appendingPathComponent(".ptt-runtime/volcengine-api-key.private.txt")
+    }
+    private func refreshVolcengineKeyStatus() {
+        let envKey = ProcessInfo.processInfo.environment["VOLCENGINE_TTS_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !envKey.isEmpty {
+            volcengineKeyConfigured = true
+            return
+        }
+        if let raw = try? String(contentsOf: Self.volcengineKeyURL, encoding: .utf8),
+           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            volcengineKeyConfigured = true
+        } else {
+            volcengineKeyConfigured = false
+        }
+    }
+    private func saveVolcengineKey() {
+        let trimmed = volcengineKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            volcengineKeyStatus = "请先粘贴有效的火山 X-Api-Key"
+            return
+        }
+        do {
+            let url = Self.volcengineKeyURL
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data((trimmed + "\n").utf8).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            volcengineKeyInput = ""
+            volcengineKeyConfigured = true
+            volcengineKeyStatus = "已保存本机 Key（仅留本机，不写入配置或仓库）"
+        } catch {
+            volcengineKeyStatus = "保存 Key 失败，请检查目录权限"
+        }
+    }
+    private func clearVolcengineKey() {
+        try? FileManager.default.removeItem(at: Self.volcengineKeyURL)
+        volcengineKeyInput = ""
+        refreshVolcengineKeyStatus()
+        volcengineKeyStatus = volcengineKeyConfigured ? "检测到环境变量 Key，仍可用火山语音" : "已清除本机 Key，将自动回退本地婷婷"
+    }
     private func loadPlan() {
+        refreshVolcengineKeyStatus()
         guard !loadedPlan else { return }
         do {
             if FileManager.default.fileExists(atPath: Self.planURL.path) {
@@ -4096,8 +4140,33 @@ struct SettingsView: View {
                 }
                 Divider()
                 Picker("中文音色", selection: $plan.voice) {
-                    Text("婷婷").tag("Tingting")
-                    Text("Eddy").tag("Eddy (中文（中国大陆）)")
+                    Text("火山 · 小何 2.0（断网回退婷婷）").tag("zh_female_xiaohe_uranus_bigtts")
+                    Text("火山 · vv 弯弯（断网回退婷婷）").tag("zh_female_vv_uranus_bigtts")
+                    Text("本地 · 婷婷（离线）").tag("Tingting")
+                    Text("本地 · Eddy（离线）").tag("Eddy (中文（中国大陆）)")
+                }
+                if plan.voice.hasPrefix("zh_") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(volcengineKeyConfigured
+                             ? "已配置本机火山 Key · 合成异常或断网时自动回退本地婷婷。"
+                             : "未配置本机火山 Key · 保存后启用，未配置时自动回退本地婷婷。")
+                            .font(.caption)
+                            .foregroundStyle(volcengineKeyConfigured ? Color.secondary : Color.orange)
+                        HStack(spacing: 8) {
+                            SecureField(volcengineKeyConfigured ? "输入新 Key 以更新（留空保持当前）" : "粘贴火山引擎 X-Api-Key", text: $volcengineKeyInput)
+                                .textFieldStyle(.roundedBorder)
+                            Button("保存 Key") { saveVolcengineKey() }
+                                .buttonStyle(.bordered)
+                                .disabled(volcengineKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            if volcengineKeyConfigured {
+                                Button("清除") { clearVolcengineKey() }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                        if !volcengineKeyStatus.isEmpty {
+                            Text(volcengineKeyStatus).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 HStack {
                     Text("语速")

@@ -15,7 +15,7 @@ from uuid import UUID
 
 from .radio_tx import transmit, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
-from .reply_queue import replies, render
+from .reply_queue import ALL_VOICES, replies, render
 
 
 def digest(text):
@@ -486,7 +486,7 @@ def load_bridge(rt, stop, monitor, fingerprint):
             raise ValueError('binding changed')
         p = json.loads(data)
         if (p.get('persistentReplies') is True and p.get('live') is True and p['enabled'] is True
-                and routes(p) and p['voice'] in ('Tingting','Eddy (中文（中国大陆）)')
+                and routes(p) and p['voice'] in ALL_VOICES
                 and 120 <= p['rate'] <= 240 and 20 <= p['limit'] <= 1000):
             return Bridge(rt, stop, monitor, p, fingerprint)
     except Exception:
