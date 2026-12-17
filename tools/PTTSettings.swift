@@ -1245,6 +1245,51 @@ final class TestSession: ObservableObject {
     var savedReplyHash: String?
     private var replyDigest: String?
     @Published var manualDotEnabled = false
+    @Published var dotMode = DotReplyMode.manual
+    @Published private(set) var extractedDotReply: String?
+    private var dotReader: Task<Void, Never>?
+    private var dotBaseline: (String, DotSurface, String)?
+
+    private func watchDotReply(_ ticket: ManualDotTicket) {
+        guard dotMode != .manual, let (nonce, surface, question) = dotBaseline,
+              nonce == ticket.nonce, let target = typingTarget else {
+            if dotMode != .manual { manualDotStatus = "未识别对话区域，请手动粘贴" }
+            return
+        }
+        dotBaseline = nil
+        manualDotStatus = "正在等待本轮短回复，请保持原窗口和输入框聚焦"
+        let mode = dotMode
+        dotReader = Task { @MainActor [weak self] in
+            var gate = DotFinalGate(question)
+            while !Task.isCancelled, Date() < ticket.until {
+                try? await Task.sleep(for: .milliseconds(550))
+                guard !Task.isCancelled, let self, self.manualDotTurn == ticket,
+                      self.manualDotRunning, !self.stopping, self.dotMode == mode else { return }
+                do {
+                    guard target.isFocused, target.app.isActive else { throw DotSurface.Failure.moved }
+                    let row = try surface.read(target.field)
+                    if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil) {
+                        guard target.isFocused, target.app.isActive, self.manualDotTurn == ticket,
+                              Date() < ticket.until, !Task.isCancelled else { return }
+                        if mode == .automatic {
+                            self.returnDotReply(text, confirmed: true)
+                        } else {
+                            self.extractedDotReply = text
+                            self.manualDotStatus = "已提取本轮回复，请核对群名和全文后确认"
+                        }
+                        return
+                    }
+                    if let row, row.0 != gate.question || ManualDotText.selected(row.1) == nil {
+                        throw DotSurface.Failure.ambiguous
+                    }
+                } catch {
+                    self.manualDotStatus = "窗口或回复无法核对，已停止提取。可手动粘贴确认"
+                    self.log(self.manualDotStatus)
+                    return
+                }
+            }
+        }
+    }
     @Published var manualDotGroup = ""
     @Published private(set) var manualDotRunning = false
     @Published private(set) var manualDotTurn: ManualDotTicket?
@@ -1795,6 +1840,10 @@ final class TestSession: ObservableObject {
     }
 
     private func clearManualDotReview() {
+        dotReader?.cancel()
+        dotReader = nil
+        dotBaseline = nil
+        extractedDotReply = nil
         awaitingDotNonce = nil
         captureDotNonce = nil
         manualDotTurn = nil
@@ -1812,6 +1861,7 @@ final class TestSession: ObservableObject {
                 awaitingDotNonce = nil
                 manualDotTurn = ticket
                 manualDotStatus = "本轮提问已按回车并核对输入框清空，等待你确认回复"
+                watchDotReply(ticket)
             }
         } else if line.hasPrefix("PTT_DOT_RESET:") {
             let nonce = String(line.dropFirst("PTT_DOT_RESET:".count))
@@ -2595,6 +2645,12 @@ final class TestSession: ObservableObject {
                 status = "Dot 来源、附件、文字或光标未通过末次复核 · 未按回车"
                 return
             }
+            if manualDotRunning, dotMode != .manual, let nonce = dotSource,
+               let surface = DotSurface.capture(target.field) {
+                guard target.isFocused, captureDotNonce == nonce,
+                      target.readPinnedDotEditor()?.equals(expected, caretAt: range.location) == true else { return }
+                dotBaseline = (nonce, surface, expected)
+            }
             let sentAt = Date()
             let pressed = target.press(36)
             if pressed, manualDotRunning, let nonce = dotSource,
@@ -2854,7 +2910,7 @@ struct SettingsView: View {
         case parameters = "转写参数"
         case shortcuts = "语音快捷指令"
         case replies = "双向语音"
-        case manualDot = "Dot 手动回传"
+        case manualDot = "Dot 回传"
         case log = "测试日志"
 
         var icon: String {
@@ -3248,7 +3304,7 @@ struct SettingsView: View {
                             .disabled(session.inputMode != nil)
                     }
                     Divider().frame(height: 18).padding(.horizontal, 4)
-                    Text(session.manualDotEnabled ? "Dot 手动模式"
+                    Text(session.manualDotEnabled ? session.dotMode.rawValue
                          : repliesChanged ? "请保存双向语音设置" : session.armReplies ? "自动回传已开启" : "自动回传已关闭")
                         .font(.caption).foregroundStyle(.secondary)
                     Button(session.manualDotEnabled ? "选择 Dot 输入框" : "启动") {
@@ -3304,6 +3360,12 @@ struct SettingsView: View {
         }
         // The new verified token usually arrives while the log tab is visible.
         // Watch at the root, not in the conditionally-mounted Dot panel.
+        .onChange(of: session.extractedDotReply) { text in
+            if let text, dotReplyText.isEmpty { dotReplyText = text }
+        }
+        .onChange(of: session.manualDotEnabled) { enabled in
+            if !enabled { session.dotMode = .manual }
+        }
         .onChange(of: session.manualDotTurn?.nonce) { nonce in
             dotApproval = nil
             if nonce != nil { dotReplyText = "" }
@@ -3815,15 +3877,24 @@ struct SettingsView: View {
     private var manualDotSettings: some View {
         VStack(spacing: 14) {
             card("同一个 Dot 聊天", icon: "mic") {
-                Toggle("本次监听允许 Dot 手动确认回传", isOn: $session.manualDotEnabled)
+                Toggle("本次监听启用 Dot 回传", isOn: $session.manualDotEnabled)
                     .disabled(session.running || session.selectingTypingTarget)
+                Picker("本次回复方式", selection: $session.dotMode) {
+                    ForEach(DotReplyMode.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                }.disabled(!session.manualDotEnabled || session.running || session.selectingTypingTarget)
+                if session.dotMode != .manual {
+                    Text(session.dotMode == .automatic
+                         ? "本次监听会把匹配的短回复直接发到下方群，群成员都可听到。请勿提问私密内容。"
+                         : "只提取当前窗口本轮的短回复。请保持输入框聚焦，提取后核对并手动确认。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 TextField("已获准测试的对讲群全名", text: $session.manualDotGroup)
                     .disabled(session.running || session.selectingTypingTarget || !session.manualDotEnabled)
-                Text("填入已获准的测试群全名。点「选择 Dot 输入框」，再点原 Dot 的空输入框，然后点小窗中的「锁定输入框」。锁定和启动监听是两件事，随时可取消。只在这次监听停用自动回传，不修改原 Codex 设置。")
+                Text("填入已获准的测试群全名。点「选择 Dot 输入框」，再点原 Dot 的空输入框，然后点小窗中的「锁定输入框」。锁定和启动监听是两件事，随时可取消。本次不使用 Codex 或 Antigravity 的回传设置。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             card("粘贴本轮完整的最终回复", icon: "text.bubble") {
-                Text("从当前 Dot 对话手动复制已完成的一条，粘贴到这里。不读取剪贴板或聊天记录；请不要贴过程消息或私密内容。最多 \(ManualDotText.limit) 字。")
+                Text("从当前 Dot 对话手动复制已完成的一条，粘贴到这里。不读取剪贴板或私有日志；请不要贴过程消息或私密内容。最多 \(ManualDotText.limit) 字。")
                     .font(.caption).foregroundStyle(.secondary)
                 TextEditor(text: $dotReplyText)
                     .font(.body).frame(minHeight: 118)

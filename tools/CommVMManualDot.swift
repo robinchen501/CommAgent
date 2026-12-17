@@ -184,3 +184,126 @@ struct ManualDotPromptProjection {
         return .init(text: "", caret: geometry.caret, projectedPrompt: true)
     }
 }
+
+import AppKit
+
+/// Only plain, completed turns in the pinned editor's own conversation region.
+enum DotReplyMode: String, CaseIterable {
+    case manual = "手动粘贴"
+    case review = "自动提取，确认后回传"
+    case automatic = "自动提取并回传"
+}
+
+struct DotFinalGate {
+    let question: String
+    private var previous: String?
+    init(_ question: String) { self.question = question.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    mutating func observe(user: String?, answer: String?, complete: Bool) -> String? {
+        guard complete, !question.isEmpty, user == question, let answer,
+              let text = ManualDotText.selected(answer) else {
+            previous = nil
+            return nil
+        }
+        defer { previous = text }
+        return previous == text ? text : nil
+    }
+}
+
+@MainActor
+struct DotSurface {
+    let stream: AXUIElement
+    let anchor: AXUIElement
+
+    static func attr(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(node, key as CFString, &value) == .success else { return nil }
+        return value
+    }
+    static func str(_ node: AXUIElement, _ key: String) -> String {
+        attr(node,key) as? String ?? ""
+    }
+    static func kids(_ node: AXUIElement) -> [AXUIElement] {
+        attr(node,"AXChildren") as? [AXUIElement] ?? []
+    }
+    static func role(_ node: AXUIElement) -> String { str(node,"AXRole") }
+    // Only inspect button labels. Never descend into editable fields.
+    static func busy(_ node: AXUIElement, depth: Int = 0) -> Bool {
+        guard depth < 18 else { return true }
+        switch role(node) {
+        case "AXTextArea", "AXTextField", "AXStaticText": return false
+        case "AXButton":
+            return ["停止", "停止生成", "Stop", "Stop generating"].contains(str(node, "AXDescription"))
+        case "": return true
+        default: return kids(node).contains { busy($0, depth: depth + 1) }
+        }
+    }
+    static func region(_ editor: AXUIElement, checkIdle: Bool = true) -> AXUIElement? {
+        var node = editor
+        for _ in 0..<14 {
+            guard let parent = attr(node,"AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            node = parent as! AXUIElement
+            if str(node,"AXSubrole") == "AXLandmarkRegion" {
+                let sections = kids(node)
+                guard sections.count == 3, !checkIdle || !busy(sections[2]) else { return nil }
+                var body = sections[0]
+                for _ in 0..<2 {
+                    let children = kids(body)
+                    guard children.count == 1 else { return nil }
+                    body = children[0]
+                }
+                return body
+            }
+        }
+        return nil
+    }
+    static func heading(_ node: AXUIElement) -> String {
+        guard role(node) == "AXHeading", let child = kids(node).first else { return "" }
+        return str(child,"AXValue")
+    }
+    static func capture(_ editor: AXUIElement) -> Self? {
+        guard let stream = region(editor),
+              let anchor = kids(stream).last(where: { role($0) == "AXHeading" }),
+              ["ChatGPT 说：","ChatGPT said:"].contains(heading(anchor)) else { return nil }
+        return Self(stream: stream, anchor: anchor)
+    }
+    static func plain(_ node: AXUIElement, depth: Int = 0) -> String? {
+        guard depth < 6 else { return nil }
+        if role(node) == "AXStaticText" { return attr(node,"AXValue") as? String }
+        guard role(node) == "AXGroup" else { return nil }
+        let parts = kids(node)
+        guard (1...24).contains(parts.count) else { return nil }
+        var text = ""
+        for part in parts {
+            guard let value = plain(part,depth: depth+1) else { return nil }
+            text += value
+        }
+        return text
+    }
+    enum Failure: Error { case moved, ambiguous }
+    func read(_ editor: AXUIElement) throws -> (String,String)? {
+        guard let current = Self.region(editor, checkIdle: false), CFEqual(current,stream) else { throw Failure.moved }
+        let rows = Self.kids(stream)
+        guard let base = rows.lastIndex(where: { CFEqual($0,anchor) }) else { throw Failure.moved }
+        let headings = rows.indices.filter { $0 > base && Self.role(rows[$0]) == "AXHeading" }
+        guard headings.count <= 2 else { throw Failure.ambiguous }
+        guard headings.count == 2 else { return nil }
+        let u = headings[0], a = headings[1]
+        guard ["你说：","You said:"].contains(Self.heading(rows[u])),
+              ["ChatGPT 说：","ChatGPT said:"].contains(Self.heading(rows[a])) else { throw Failure.ambiguous }
+        let bubbles = rows[(u+1)..<a].filter {
+            (Self.attr($0,"AXDOMClassList") as? [String])?.contains("bg-user-message") == true
+        }
+        guard bubbles.count == 1, let user = Self.plain(bubbles[0]) else { return nil }
+        let rest = rows[(a+1)...]
+        guard let copy = rest.firstIndex(where: {
+            Self.role($0) == "AXButton" && ["复制","Copy"].contains(Self.str($0,"AXDescription"))
+        }), rows[(copy+1)...].prefix(3).contains(where: { Self.role($0) == "AXCheckBox" }) else { return nil }
+        guard Self.region(editor).map({ CFEqual($0, stream) }) == true else { return nil }
+        let body = rows[(a+1)..<copy]
+        guard (1...12).contains(body.count) else { throw Failure.ambiguous }
+        let lines = body.compactMap { Self.plain($0) }
+        guard lines.count == body.count else { throw Failure.ambiguous }
+        return (user.trimmingCharacters(in:.whitespacesAndNewlines), lines.joined(separator:"\n"))
+    }
+}

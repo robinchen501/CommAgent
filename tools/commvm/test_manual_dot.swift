@@ -3,6 +3,17 @@ import Foundation
 @main
 struct ManualDotTests {
     static func main() {
+        var gate = DotFinalGate(" 提问 ")
+        precondition(gate.observe(user: "提问", answer: "一", complete: true) == nil)
+        precondition(gate.observe(user: "提问", answer: "二", complete: true) == nil)
+        precondition(gate.observe(user: "提问", answer: "二", complete: false) == nil)
+        precondition(gate.observe(user: "提问", answer: "二", complete: true) == nil)
+        precondition(gate.observe(user: "其他", answer: "二", complete: true) == nil)
+        precondition(gate.observe(user: "提问", answer: "二", complete: true) == nil)
+        precondition(gate.observe(user: "提问", answer: "二", complete: true) == "二")
+        for _ in 0..<2 {
+            precondition(gate.observe(user: "提问", answer: String(repeating: "字", count: 161), complete: true) == nil)
+        }
         let nonce = "0123456789abcdef0123456789abcdef"
         let group = "A、测试"
         let base = Date(timeIntervalSince1970: 1_798_000_002)
