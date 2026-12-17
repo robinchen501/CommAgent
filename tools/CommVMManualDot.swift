@@ -66,8 +66,15 @@ struct ManualDotEditorSnapshot {
     let caret: NSRange
 
     static func proven(_ value: String?, before: Geometry, after: Geometry, sameEditor: Bool) -> Self? {
-        guard sameEditor, before == after, before.isBounded, let value,
-              value.utf16.count == before.characters,
+        guard sameEditor, before == after, before.isBounded else { return nil }
+        if before.characters == 0 {
+            // The two observations prove an empty editor and caret(0,0).
+            // A zero-length range query may have no answer. A contradictory nonempty
+            // result, if one was supplied, must never be accepted.
+            guard value == nil || value?.isEmpty == true else { return nil }
+            return Self(text: "", caret: before.caret)
+        }
+        guard let value, value.utf16.count == before.characters,
               validUTF16(before.caret, in: value) else { return nil }
         return Self(text: value, caret: before.caret)
     }
@@ -121,4 +128,29 @@ struct ManualDotInsertionAnchor {
               ManualDotEditorSnapshot.validUTF16(added, in: text) else { return nil }
         return added
     }
+}
+
+/// Selection is deliberately separate from starting a listener. A repeat click
+/// of the select button cannot start the test, even after a successful pin.
+struct ManualDotPickerGate {
+    enum Stage: Equatable { case choosing, locked, starting, finished }
+    private(set) var stage: Stage = .choosing
+
+    mutating func lock(_ valid: Bool) -> Bool {
+        guard stage == .choosing, valid else { return false }
+        stage = .locked
+        return true
+    }
+
+    mutating func requestStart() -> Bool {
+        guard stage == .locked else { return false }
+        stage = .starting
+        return true
+    }
+
+    mutating func retry() {
+        if stage == .starting { stage = .choosing }
+    }
+
+    mutating func finish() { stage = .finished }
 }

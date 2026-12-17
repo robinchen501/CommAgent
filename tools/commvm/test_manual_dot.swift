@@ -21,7 +21,8 @@ struct ManualDotTests {
                      == "DOT_SEND:\(nonce):final:\(expected)\n")
         precondition(ManualDotText.selected("仅试听也可以") != nil)
         testPinnedEditor()
-        print("PASS: manual reply ticket and exact focused editor/UTF-16 range proof")
+        testPickerPhases()
+        print("PASS: manual reply, exact editor range, empty API variants, and separate lock/start")
     }
 
     private static func testPinnedEditor() {
@@ -38,7 +39,15 @@ struct ManualDotTests {
         }
 
         let empty = read("")!
+        let emptyGeometry = metadata("")
         precondition(empty.equals("", caretAt: 0))
+        precondition(Snapshot.proven(nil, before: emptyGeometry, after: emptyGeometry, sameEditor: true)?
+            .equals("", caretAt: 0) == true)  // Empty but no zero-length range implementation.
+        precondition(Snapshot.proven(nil, before: emptyGeometry, after: emptyGeometry, sameEditor: false) == nil)
+        precondition(Snapshot.proven("非空", before: emptyGeometry, after: emptyGeometry, sameEditor: true) == nil)
+        precondition(Snapshot.proven(nil, before: emptyGeometry, after: metadata("非空"), sameEditor: true) == nil)
+        let invalidEmptyCaret = metadata("", at: 0, selection: 1)
+        precondition(Snapshot.proven(nil, before: invalidEmptyCaret, after: invalidEmptyCaret, sameEditor: true) == nil)
         let first = "合成🙂测试，完毕"
         let cleanAnchor = Anchor(empty, acceptedDraft: "")!
         precondition(cleanAnchor.inserted(in: first, caret: metadata(first).caret) ==
@@ -70,5 +79,23 @@ struct ManualDotTests {
         // Swift strings compare canonically. The accessibility offsets must not.
         precondition(!Snapshot.sameText("é", "e\u{0301}"))
         precondition(Anchor(read("e\u{0301}")!, acceptedDraft: "é") == nil)
+    }
+
+    private static func testPickerPhases() {
+        var picker = ManualDotPickerGate()
+        precondition(!picker.requestStart() && !picker.lock(false))
+        precondition(picker.lock(true) && picker.stage == .locked)
+        precondition(!picker.lock(true) && picker.stage == .locked)  // Repeat click doesn't start.
+        precondition(picker.requestStart() && picker.stage == .starting)
+        precondition(!picker.requestStart() && !picker.lock(true))
+        picker.retry()  // E.g. focus moved between selecting and pressing Start.
+        precondition(!picker.requestStart() && picker.stage == .choosing)
+        precondition(picker.lock(true) && picker.requestStart())
+        picker.finish()
+        precondition(!picker.requestStart() && !picker.lock(true))
+        var cancelled = ManualDotPickerGate()
+        precondition(cancelled.lock(true))
+        cancelled.finish()
+        precondition(cancelled.stage == .finished && !cancelled.requestStart())
     }
 }

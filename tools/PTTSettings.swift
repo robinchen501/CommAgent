@@ -118,10 +118,9 @@ struct TypingTarget {
         _ = AXUIElementSetAttributeValue(application, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     }
 
-    static func enableFrontmostWebAccessibility(onlyDot: Bool = false) {
+    static func enableFrontmostWebAccessibility() {
         guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              !onlyDot || app.bundleIdentifier == TypingApp.codex.bundleIdentifier else { return }
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
         enableWebAccessibility(for: application)
@@ -165,10 +164,9 @@ struct TypingTarget {
         return "前台=\(app.localizedName ?? "?")(\(app.bundleIdentifier ?? "?")), 窗口=\(windows.count)(focused=\(hasWin)), 焦点=\(focusDesc), 候选=[\(candStr)]"
     }
 
-    static func selectedField(onlyDot: Bool = false) -> Self? {
+    static func selectedField() -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              !onlyDot || app.bundleIdentifier == TypingApp.codex.bundleIdentifier else { return nil }
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
         enableWebAccessibility(for: application)
@@ -176,15 +174,66 @@ struct TypingTarget {
               let focused = element(application, kAXFocusedUIElementAttribute),
               let field = isEditable(focused) ? focused : ancestor(of: focused, matching: { isEditable($0) }, limit: 6)
         else { return nil }
-        if onlyDot {
-            guard CFEqual(focused, field), value(field, kAXRoleAttribute) as? String == kAXTextAreaRole,
-                  let frame = bounds(of: window), isComposerCandidate(field, for: .codex, in: frame)
-            else { return nil }
-            // The operator selects the actual editor. Do not automatically discover or focus another.
-            return Self(app: app, window: window, field: field, targetApp: .codex, pinnedManualDotEditor: true)
-        }
         return Self(app: app, window: window, field: field,
                     targetApp: TypingApp.matching(bundleIdentifier: app.bundleIdentifier))
+    }
+
+    enum DotPickFailure: Error {
+        case permission, desktop, window, composer, characters, nonempty, caret, selection, moved, unsettled
+
+        var message: String {
+            switch self {
+            case .permission: return "未授权辅助功能：请在 CommAgent 打开辅助功能设置。"
+            case .desktop: return "桌面 Dot 不在前台。先点原 Dot 对话底部的输入框。"
+            case .window: return "没读到 Dot 的前台窗口。请先打开原对话。"
+            case .composer: return "没选到 Dot 对话输入框。请点对话最下方的输入区域。"
+            case .characters: return "系统没有提供该输入框的字数，无法确认空白。不会启动。"
+            case .nonempty: return "系统仍检测到输入框有内容。草稿已保留；请只处理你不要的旧内容。"
+            case .caret: return "没有读到光标。请点输入框里面，让光标闪烁后再锁定。"
+            case .selection: return "输入框没有空白光标，可能仍选中文字。请点空白输入区。"
+            case .moved: return "刚才锁定的输入框不再聚焦。请回到原 Dot 输入框，再手动锁定。"
+            case .unsettled: return "刚才输入框位置或光标发生变化。请在原输入框内停稳后再锁定。"
+            }
+        }
+    }
+
+    static func pickDotEditor() -> Result<Self, DotPickFailure> {
+        guard AXIsProcessTrusted() else { return .failure(.permission) }
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier == TypingApp.codex.bundleIdentifier else { return .failure(.desktop) }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        enableWebAccessibility(for: application)
+        guard let window = element(application, kAXFocusedWindowAttribute),
+              let frame = bounds(of: window) else { return .failure(.window) }
+        // Only the operator's exact focused element. Don't search the window or
+        // guess an editor behind a newly focused field.
+        guard let field = element(application, kAXFocusedUIElementAttribute),
+              value(field, kAXRoleAttribute) as? String == kAXTextAreaRole,
+              value(field, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole
+        else { return .failure(.composer) }
+        let target = Self(app: app, window: window, field: field,
+                          targetApp: .codex, pinnedManualDotEditor: true)
+        if let failure = target.dotEmptyBlocker() { return .failure(failure) }
+        guard isComposerCandidate(field, for: .codex, in: frame) else { return .failure(.composer) }
+        guard target.isFocused else { return .failure(.moved) }
+        return .success(target)
+    }
+
+    func dotEmptyBlocker() -> DotPickFailure? {
+        guard pinnedManualDotEditor, isFocused else { return .moved }
+        guard let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int, count >= 0 else { return .characters }
+        guard count == 0 else { return .nonempty }
+        guard let caret = selection else { return .caret }
+        guard caret.location == 0, caret.length == 0 else { return .selection }
+        // The same focused element must still report the same empty metadata twice.
+        // No text, clipboard, selection change, or zero-length AX request.
+        let before = ManualDotEditorSnapshot.Geometry(characters: count,
+            caret: NSRange(location: caret.location, length: caret.length))
+        guard let after = dotEditorGeometry(), isFocused else { return .moved }
+        guard ManualDotEditorSnapshot.proven(nil, before: before, after: after, sameEditor: true) != nil
+        else { return .unsettled }
+        return nil
     }
 
     enum ComposerLookup {
@@ -611,19 +660,20 @@ struct TypingTarget {
             || Self.ancestor(of: focus, matching: { CFEqual($0, field) }, limit: 6) != nil
     }
 
+    private func dotEditorGeometry() -> ManualDotEditorSnapshot.Geometry? {
+        guard let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int,
+              let caret = selection else { return nil }
+        return .init(characters: count, caret: NSRange(location: caret.location, length: caret.length))
+    }
+
     func readPinnedDotEditor() -> ManualDotEditorSnapshot? {
         guard pinnedManualDotEditor, isFocused else { return nil }
-        func geometry() -> ManualDotEditorSnapshot.Geometry? {
-            guard let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int,
-                  let caret = selection else { return nil }
-            return .init(characters: count, caret: NSRange(location: caret.location, length: caret.length))
-        }
-        guard let before = geometry(), before.isBounded else { return nil }
+        guard let before = dotEditorGeometry(), before.isBounded else { return nil }
         let current: String?
         if before.characters == 0 {
             // A focused, independently double-checked count of zero is the empty editor.
             // Some AX implementations do not answer a zero-length parameterized query.
-            current = ""
+            current = nil
         } else {
             var range = CFRange(location: 0, length: before.characters)
             guard let axRange = AXValueCreate(.cfRange, &range) else { return nil }
@@ -633,7 +683,7 @@ struct TypingTarget {
             ) == .success else { return nil }
             current = result as? String
         }
-        guard let after = geometry() else { return nil }
+        guard let after = dotEditorGeometry() else { return nil }
         return ManualDotEditorSnapshot.proven(current, before: before, after: after, sameEditor: isFocused)
     }
 
@@ -878,6 +928,96 @@ struct NativeVoiceShortcut: Decodable {
     }
 }
 
+/// This panel never becomes main or key. Its two distinct buttons let the operator
+/// identify the chat editor without giving its keyboard focus to CommAgent.
+@MainActor
+private final class DotFocusPicker: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    private var flow = ManualDotPickerGate()
+    private let lockAction: () -> String?
+    private let startAction: () -> String?
+    private let cancelAction: () -> Void
+    private let hint = NSTextField(wrappingLabelWithString: "先点原 Dot 对话底部的空输入框，然后点「锁定输入框」。")
+    private let chooseButton = NSButton(title: "锁定输入框", target: nil, action: nil)
+    private let startButton = NSButton(title: "启动监听", target: nil, action: nil)
+
+    init(lock: @escaping () -> String?, start: @escaping () -> String?, cancel: @escaping () -> Void) {
+        lockAction = lock
+        startAction = start
+        cancelAction = cancel
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 376, height: 133),
+                   styleMask: [.titled, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false)
+        title = "选择 Dot 输入框"
+        level = .floating
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        isMovableByWindowBackground = true
+        hint.maximumNumberOfLines = 4
+        chooseButton.target = self
+        chooseButton.action = #selector(lockPressed)
+        startButton.target = self
+        startButton.action = #selector(startPressed)
+        startButton.isEnabled = false
+        let cancelButton = NSButton(title: "取消", target: self, action: #selector(cancelPressed))
+        let buttons = NSStackView(views: [cancelButton, chooseButton, startButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 9
+        let stack = NSStackView(views: [hint, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        guard let contentView else { return }
+        contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 17),
+            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -17),
+            stack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            hint.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
+    }
+
+    func present() {
+        if let screen = NSApp.keyWindow?.screen ?? NSScreen.main {
+            let frame = screen.visibleFrame
+            setFrameOrigin(CGPoint(x: frame.midX - self.frame.width / 2, y: frame.maxY - self.frame.height - 36))
+        }
+        orderFrontRegardless()
+    }
+
+    @objc private func lockPressed() {
+        guard flow.stage == .choosing else { return }
+        if let problem = lockAction() {
+            hint.stringValue = problem
+        } else if flow.lock(true) {
+            hint.stringValue = "已锁定 Dot 输入框 · 尚未启动监听。保持原对话，需要测试时再点「启动监听」。"
+            chooseButton.isEnabled = false
+            startButton.isEnabled = true
+        }
+    }
+
+    @objc private func startPressed() {
+        guard flow.requestStart() else { return }
+        if let problem = startAction() {
+            flow.retry()
+            hint.stringValue = problem
+            chooseButton.isEnabled = true
+            startButton.isEnabled = false
+        } else {
+            flow.finish()
+            close()
+        }
+    }
+
+    @objc private func cancelPressed() {
+        flow.finish()
+        cancelAction()
+        close()
+    }
+}
+
 @MainActor
 final class TestSession: ObservableObject {
     enum InputMode {
@@ -998,6 +1138,8 @@ final class TestSession: ObservableObject {
     private var captureDotNonce: String?
     private var awaitingDotNonce: String?
     private var manualDotConfirmedDraft = ""
+    private var dotPicker: DotFocusPicker?
+    private var dotSelectedEditor: TypingTarget?
     private let dotPreview = AVSpeechSynthesizer()
     private var advertisedCodexReply: String?
     private var captureCodexReply: String?
@@ -1038,7 +1180,7 @@ final class TestSession: ObservableObject {
                             onChannelResolved: @MainActor @escaping (GroupChannel) -> Void,
                             onReady: @MainActor @escaping (TypingTarget) -> Void) {
         if manualDotEnabled {
-            selectTypingTarget(onReady: onReady)
+            chooseManualDotEditor(onReady: onReady)
             return
         }
         guard reserve(.direct) else { return }
@@ -1106,6 +1248,10 @@ final class TestSession: ObservableObject {
     }
 
     func selectTypingTarget(onReady: @MainActor @escaping (TypingTarget) -> Void) {
+        if manualDotEnabled {
+            chooseManualDotEditor(onReady: onReady)
+            return
+        }
         guard reserve(.direct) else { return }
         guard AXIsProcessTrusted() else {
             needsAccessibility = true
@@ -1114,23 +1260,82 @@ final class TestSession: ObservableObject {
             return
         }
         selectingTypingTarget = true
-        let onlyDot = manualDotEnabled
-        status = onlyDot ? "请在 6 秒内点这个 Dot 对话底部的空输入框" : "请在 6 秒内点一下目标输入框"
+        status = "请在 6 秒内点一下目标输入框"
         Task { @MainActor in
             for _ in 0..<12 {
-                TypingTarget.enableFrontmostWebAccessibility(onlyDot: onlyDot)
+                TypingTarget.enableFrontmostWebAccessibility()
                 try? await Task.sleep(for: .milliseconds(500))
             }
             selectingTypingTarget = false
-            guard let target = TypingTarget.selectedField(onlyDot: onlyDot) else {
-                status = onlyDot ? "未锁定 Dot 输入框 · 未启动。请点「启动」后再选一次" : "没有选到可输入文字的编辑框"
-                self.log(onlyDot ? status : "\(status)（\(TypingTarget.frontmostFocusDiagnostic())）")
+            guard let target = TypingTarget.selectedField() else {
+                status = "没有选到可输入文字的编辑框"
+                self.log("\(status)（\(TypingTarget.frontmostFocusDiagnostic())）")
                 release(.direct)
                 return
             }
             offerManualTypingTarget = false
             onReady(target)
         }
+    }
+
+    private func chooseManualDotEditor(onReady: @MainActor @escaping (TypingTarget) -> Void) {
+        guard reserve(.direct) else { return }
+        guard ManualDotText.group(manualDotGroup) != nil else {
+            status = "请先填已获准的测试群全名"
+            manualDotStatus = status
+            release(.direct)
+            return
+        }
+        guard AXIsProcessTrusted() else {
+            needsAccessibility = true
+            status = TypingTarget.DotPickFailure.permission.message
+            manualDotStatus = status
+            release(.direct)
+            return
+        }
+        selectingTypingTarget = true
+        offerManualTypingTarget = false
+        reportDotPicker("已打开选择小窗 · 还没启动监听")
+        let picker = DotFocusPicker(lock: { [weak self] () -> String? in
+            guard let self else { return "请重新打开选择小窗。" }
+            switch TypingTarget.pickDotEditor() {
+            case .success(let target):
+                self.dotSelectedEditor = target
+                self.reportDotPicker("已锁定 Dot 输入框 · 尚未启动监听")
+                return nil
+            case .failure(let why):
+                self.dotSelectedEditor = nil
+                self.reportDotPicker(why.message)
+                return why.message
+            }
+        }, start: { [weak self] () -> String? in
+            guard let self, let selected = self.dotSelectedEditor else { return TypingTarget.DotPickFailure.moved.message }
+            if let why = selected.dotEmptyBlocker() {
+                self.dotSelectedEditor = nil
+                self.reportDotPicker(why.message)
+                return why.message
+            }
+            self.dotSelectedEditor = nil
+            self.dotPicker = nil
+            self.selectingTypingTarget = false
+            onReady(selected)
+            return nil
+        }, cancel: { [weak self] in
+            guard let self else { return }
+            self.dotSelectedEditor = nil
+            self.dotPicker = nil
+            self.selectingTypingTarget = false
+            self.release(.direct)
+            self.reportDotPicker("已取消选择 · 未启动监听")
+        })
+        dotPicker = picker
+        picker.present()
+    }
+
+    private func reportDotPicker(_ message: String) {
+        status = message
+        manualDotStatus = message
+        log(message)
     }
 
     func start(phrase: String, seconds: Int, options: [String], manualDictation: Bool, automaticDictation: Bool, thread: String?, typing: TypingTarget? = nil, handsFree: Bool = false) {
@@ -1167,7 +1372,7 @@ final class TestSession: ObservableObject {
         manualDotConfirmedDraft = ""
         if manualDotEnabled {
             guard let group = ManualDotText.group(manualDotGroup),
-                  let typing, handsFree, typing.pinnedManualDotEditor,
+                  let typing, handsFree, automaticDictation, !manualDictation, typing.pinnedManualDotEditor,
                   typing.app.bundleIdentifier == TypingApp.codex.bundleIdentifier,
                   !typing.clipboardCompat,
                   FileManager.default.fileExists(atPath: root.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path) else {
@@ -1175,14 +1380,8 @@ final class TestSession: ObservableObject {
                 manualDotStatus = status
                 return
             }
-            guard let sample = typing.readPinnedDotEditor() else {
-                status = "不能核对这个 Dot 输入框的文字范围 · 未启动"
-                manualDotStatus = status
-                return
-            }
-            guard sample.equals("", caretAt: 0) else {
-                status = "Dot 输入框已有草稿 · 已保留，未启动。请先自行处理，再用空输入框启动"
-                manualDotStatus = status
+            if let why = typing.dotEmptyBlocker() {
+                reportDotPicker(why.message)
                 return
             }
             env["COMMVM_MANUAL_DOT"] = group
@@ -2931,7 +3130,7 @@ struct SettingsView: View {
                     Text(session.manualDotEnabled ? "Dot 手动模式"
                          : repliesChanged ? "请保存双向语音设置" : session.armReplies ? "自动回传已开启" : "自动回传已关闭")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("启动") {
+                    Button(session.manualDotEnabled ? "选择 Dot 输入框" : "启动") {
                         page = .log
                         let root = Self.projectRoot
                         session.selectTypingTarget(forSelectionID: targetSelectionID, root: root,
@@ -2985,6 +3184,7 @@ struct SettingsView: View {
     }
 
     private var directStartHelp: String {
+        if session.manualDotEnabled { return "只选择并锁定原 Dot 输入框，不会自动启动监听" }
         if targetSelectionID == "auto" {
             if let matched = TypingApp.matching(channelName: groupChannel.name) {
                 return "使用豆包自动听写，按当前群名定位 \(matched.label) 聊天的输入框"
@@ -3493,8 +3693,8 @@ struct SettingsView: View {
                 Toggle("本次监听允许 Dot 手动确认回传", isOn: $session.manualDotEnabled)
                     .disabled(session.running || session.selectingTypingTarget)
                 TextField("已获准测试的对讲群全名", text: $session.manualDotGroup)
-                    .disabled(session.running || !session.manualDotEnabled)
-                Text("填入群名唯一、且已获准的测试群。点下方「启动」后，在六秒内点原 Dot 对话底部的空输入框。监听时保持这个输入框在前台；不会自动换聊天。只在这次监听停用自动回传，不修改原 Codex 设置。")
+                    .disabled(session.running || session.selectingTypingTarget || !session.manualDotEnabled)
+                Text("填入已获准的测试群全名。点「选择 Dot 输入框」，再点原 Dot 的空输入框，然后点小窗中的「锁定输入框」。锁定和启动监听是两件事，随时可取消。只在这次监听停用自动回传，不修改原 Codex 设置。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             card("粘贴本轮完整的最终回复", icon: "text.bubble") {
