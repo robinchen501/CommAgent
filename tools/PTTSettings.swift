@@ -803,8 +803,12 @@ struct TypingTarget {
                                                before: before, after: after, sameEditor: isFocused)
     }
 
+    var isDotEditor: Bool {
+        pinnedManualDotEditor || (targetApp?.id == TypingApp.codex.id && DotSurface.dotList(field) != nil)
+    }
+
     func readPinnedDotEditor() -> ManualDotEditorSnapshot? {
-        guard pinnedManualDotEditor, isFocused else { return nil }
+        guard isDotEditor, isFocused else { return nil }
         guard let before = dotEditorGeometry(), before.isBounded else { return nil }
         let current: String?
         if before.characters == 0 {
@@ -826,13 +830,13 @@ struct TypingTarget {
     }
 
     var text: String? {
-        if pinnedManualDotEditor { return readPinnedDotEditor()?.text }
+        if isDotEditor { return readPinnedDotEditor()?.text }
         return Self.value(field, kAXValueAttribute) as? String
     }
     var placeholder: String? { Self.value(field, kAXPlaceholderValueAttribute) as? String }
 
     func draftSample(readOrdinaryCaret: Bool = true) -> (text: String, caret: CFRange?)? {
-        if pinnedManualDotEditor {
+        if isDotEditor {
             guard let sample = readPinnedDotEditor() else { return nil }
             return (sample.text, CFRange(location: sample.caret.location, length: sample.caret.length))
         }
@@ -841,7 +845,7 @@ struct TypingTarget {
     }
 
     var liveText: String? {
-        if pinnedManualDotEditor { return readPinnedDotEditor()?.text }
+        if isDotEditor { return readPinnedDotEditor()?.text }
         if targetApp?.usesElectronCompat == true,
            let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int,
            count >= 0 {
