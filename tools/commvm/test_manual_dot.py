@@ -68,6 +68,54 @@ class ManualDotTests(unittest.TestCase):
             work.join(2)
             self.assertFalse(work.is_alive())
 
+    def test_early_probe_overlaps_reply_but_cannot_send_alone(self):
+        self.bridge.early_check = True
+        release = threading.Event()
+        started = threading.Event()
+        def check(*args):
+            started.set()
+            release.wait(2)
+            return 'early'
+        self.probe.side_effect = check
+        nonce = self.begin()
+        self.assertTrue(started.wait(1))
+        self.render.assert_not_called()
+        self.ack(nonce)
+        self.send(nonce)
+        self.assertFalse(self.bridge.busy('A'))
+        self.tx.assert_not_called()
+        release.set()
+        self.join_worker()
+        self.assertTrue(self.bridge.busy('A'))
+        self.join_worker()
+        self.probe.assert_called_once()
+        self.tx.assert_called_once()
+        self.assertEqual(self.tx.call_args.kwargs['prepared'], 'early')
+        self.assertIs(self.tx.call_args.args[3], self.probe.call_args.args[2])
+
+    def test_early_probe_failure_no_retry(self):
+        self.bridge.early_check = True
+        self.probe.side_effect = RuntimeError('probe failed')
+        nonce = self.begin()
+        self.ack(nonce)
+        self.send(nonce)
+        self.join_worker()
+        self.assertFalse(self.bridge.busy('A'))
+        self.probe.assert_called_once()
+        self.tx.assert_not_called()
+
+    def test_early_probe_cancelled_before_submission(self):
+        self.bridge.early_check = True
+        nonce = self.begin()
+        turn = self.bridge.review
+        turn.probe.result(timeout=2)
+        self.bridge.cancel()
+        self.assertFalse(turn.valid())
+        self.send(nonce)
+        self.assertFalse(self.bridge.busy('A'))
+        self.tx.assert_not_called()
+        self.render.assert_not_called()
+
     def test_only_explicit_send_uses_same_tx_after_prepare(self):
         nonce = self.begin()
         self.ack(nonce)

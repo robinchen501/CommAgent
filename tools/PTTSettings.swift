@@ -1544,6 +1544,7 @@ final class TestSession: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "COMMVM_ARMED")
         env.removeValue(forKey: "COMMVM_MANUAL_DOT")
+        env.removeValue(forKey: "COMMVM_DOT_EARLY_CHECK")
         manualDotRunning = false
         activeDotGroup = ""
         advertisedDotNonce = nil
@@ -1564,6 +1565,7 @@ final class TestSession: ObservableObject {
                 return
             }
             env["COMMVM_MANUAL_DOT"] = group
+            if dotMode == .automatic { env["COMMVM_DOT_EARLY_CHECK"] = "1" }
             activeDotGroup = group
             dotTurnUsed = false
             manualDotRunning = true

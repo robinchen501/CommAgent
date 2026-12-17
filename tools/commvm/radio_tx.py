@@ -157,6 +157,9 @@ def hold(touch, recording, inject, valid, timeout=2, *, trace=None, arm_floor=No
                     if trace:
                         trace.stage = TxStage.INJECT
                         trace.audio_requested = True
+                    started = getattr(valid, 'dot_started', None)
+                    if isinstance(started, float):
+                        print(f'Dot 开始注入 · 按键后 {time.monotonic()-started:.2f} 秒 · 非实体首音', flush=True)
                     inject()
                     return
                 break

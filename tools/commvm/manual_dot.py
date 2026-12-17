@@ -1,5 +1,6 @@
 """Single explicitly approved, user-selected Dot reply. No chat or clipboard access."""
 import base64
+from concurrent.futures import Future
 from dataclasses import dataclass
 import re
 import secrets
@@ -42,15 +43,17 @@ class Review:
     nonce: str
     valid: Callable[[], bool]
     submitted: bool = False
+    probe: Future = None
 
 
 class ManualDotBridge(Bridge):
     """Never call native-chat sources. Final content is asserted by the operator."""
 
-    def __init__(self, rt, stop, monitor, group):
+    def __init__(self, rt, stop, monitor, group, *, early_check=False):
         if not group_name(group):
             raise ValueError('missing unique Dot test group')
         super().__init__(rt, stop, monitor, dict(groups={}))
+        self.early_check = early_check
         self.allowed_group = group
         self.review = None
         self.announced = False
@@ -60,6 +63,8 @@ class ManualDotBridge(Bridge):
         pass
 
     def cancel(self):
+        if self.review and self.review.probe:
+            self.review.probe.cancel()
         if self.review is not None and self.announced:
             print('PTT_DOT_RESET:'+self.review.nonce, flush=True)
         self.review = None
@@ -89,7 +94,19 @@ class ManualDotBridge(Bridge):
         valid.source_loss = lambda: self.monitor.reply_loss(token)
         valid.floor = self.monitor.tx_floor(token, group)
         self.review = Review(group, secrets.token_hex(16), valid)
-        # Nothing is synthesized or injected until the user confirms a specific reply.
+        # Only an isolated local reference. No reply text, touch or radio transmission.
+        if self.early_check:
+            valid.dot_started = time.monotonic()
+
+            def check():
+                if not valid():
+                    raise RuntimeError('stopped')
+                result = prepare_turn(self.rt, group, valid)
+                if valid():
+                    print(f'Dot 本地自检通过 · 按键后 {time.monotonic()-valid.dot_started:.2f} 秒', flush=True)
+                return result
+
+            self.review.probe = self.probes.submit(check)
         print('PTT_DOT_SOURCE:'+self.review.nonce, flush=True)
 
     def prepare(self, request):
@@ -148,6 +165,8 @@ class ManualDotBridge(Bridge):
             stage = '开麦前：复核本轮来源'
             try:
                 check_source()
+                if turn.probe is not None:
+                    print(f'Dot 收到最终回复 · 按键后 {time.monotonic()-valid.dot_started:.2f} 秒', flush=True)
                 stage = '开麦前：本机合成'
                 pcm = prepare_pcm(render(text, 'Tingting', 180))
                 stage = '开麦前：复核本轮来源'
@@ -155,7 +174,12 @@ class ManualDotBridge(Bridge):
                 # Same preflight and exclusive local capture as existing replies.
                 # Never hold PTT or silence incoming events while just preparing.
                 stage = '开麦前：本地录音自检'
-                prepared = prepare_turn(self.rt, turn.group, valid)
+                if turn.probe is None:
+                    prepared = prepare_turn(self.rt, turn.group, valid)
+                else:
+                    prepared = turn.probe.result(timeout=15)
+                    check_source()
+                    print(f'Dot 合成和自检完成 · 按键后 {time.monotonic()-valid.dot_started:.2f} 秒', flush=True)
                 with self.lock:
                     if valid():
                         self.ready = valid, check_source, pcm, prepared

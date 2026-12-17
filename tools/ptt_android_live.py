@@ -591,7 +591,8 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             from commvm.manual_dot import ManualDotBridge, group_name
             # Do not fall back to any automatic route when manual mode was selected.
             if group_name(dot_group) and not auto_binding:
-                bridge = ManualDotBridge(RUNTIME, stopping, monitor, dot_group)
+                bridge = ManualDotBridge(RUNTIME, stopping, monitor, dot_group,
+                                         early_check=os.environ.get("COMMVM_DOT_EARLY_CHECK") == "1")
         elif auto_binding:
             from commvm.live_reply import load_bridge
             bridge = load_bridge(RUNTIME, stopping, monitor, auto_binding)
