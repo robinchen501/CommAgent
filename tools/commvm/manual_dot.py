@@ -9,7 +9,7 @@ from typing import Callable
 import unicodedata
 
 from .live_reply import Bridge
-from .radio_tx import prepare_turn
+from .radio_tx import TxTrace, error_class, prepare_turn
 from .reply_gain import prepare_pcm
 from .reply_queue import render
 
@@ -84,6 +84,9 @@ class ManualDotBridge(Bridge):
                     and time.monotonic() < self.deadline
                     and self.monitor.reply_current(group, sid) is token)
 
+        # Expose a diagnostic for this exact press without changing any check
+        # or retaining other members' identifiers in logs.
+        valid.source_loss = lambda: self.monitor.reply_loss(token)
         self.review = Review(group, secrets.token_hex(16), valid)
         # Nothing is synthesized or injected until the user confirms a specific reply.
         print('PTT_DOT_SOURCE:'+self.review.nonce, flush=True)
@@ -141,21 +144,28 @@ class ManualDotBridge(Bridge):
                 raise ValueError('Dot 来源群或本轮已经变化')
 
         def work():
+            stage = '开麦前：复核本轮来源'
             try:
                 check_source()
+                stage = '开麦前：本机合成'
                 pcm = prepare_pcm(render(text, 'Tingting', 180))
+                stage = '开麦前：复核本轮来源'
                 check_source()
                 # Same preflight and exclusive local capture as existing replies.
                 # Never hold PTT or silence incoming events while just preparing.
+                stage = '开麦前：本地录音自检'
                 prepared = prepare_turn(self.rt, turn.group, valid)
                 with self.lock:
                     if valid():
                         self.ready = valid, check_source, pcm, prepared
             except Exception as exc:
-                print('Dot 回传已跳过 · '+type(exc).__name__+' · 不重发', flush=True)
+                print(f'Dot 回传已跳过 · {stage} · 未请求按键 · {error_class(exc)} · 不重发', flush=True)
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
+
+    def tx_trace(self, valid):
+        return TxTrace(getattr(valid, 'source_loss', lambda: None))
 
     def busy(self, group):
         if self.review and not self.review.valid():

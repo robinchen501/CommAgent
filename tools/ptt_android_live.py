@@ -98,6 +98,7 @@ class GroupFollowMonitor:
         self._last_press = None
         self.reply_muted = None
         self._reply_press = None
+        self._last_reply_loss = None
         self._targets_mtime = None
         self._keywords = ("codex", "antigravity")
         self._proc = None
@@ -148,10 +149,13 @@ class GroupFollowMonitor:
                     with self._lock:
                         if self.reply_muted == group_name:
                             if self._strict_manual and (group_name, sid) != self._last_press:
+                                if self._reply_press is not None:
+                                    self._last_reply_loss = (self._reply_press, 'same_group_new_press')
                                 self._reply_press = None
                             continue
                         if (group_name, sid) != self._last_press:
                             self._last_press = self._reply_press = (group_name, sid)
+                            self._last_reply_loss = None
                             self._pending_press = (group_name, sid, now)
                         if self._is_known_target(group_name):
                             self._pending_switch = (group_name, sid, now)
@@ -209,7 +213,15 @@ class GroupFollowMonitor:
     def _invalidate_other_group(self, group):
         # Caller holds _lock. Returning to the old group must not revive a press.
         if self._reply_press and self._reply_press[0] != group:
+            if self._strict_manual:
+                self._last_reply_loss = (self._reply_press, 'group_changed')
             self._reply_press = None
+
+    def reply_loss(self, token):
+        """Explanatory metadata only; the original validity test is independent."""
+        with self._lock:
+            lost = self._last_reply_loss
+            return lost[1] if lost is not None and lost[0] is token else None
 
     def reply_current(self, group, sid):
         """Return this press's identity, not just equality of potentially reused SIDs."""

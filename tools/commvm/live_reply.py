@@ -430,6 +430,10 @@ class Bridge:
         self.worker = threading.Thread(target=wait, daemon=True)
         self.worker.start()
 
+    def tx_trace(self, valid):
+        # Only manual Dot opts in; the original automatic routes stay unchanged.
+        return None
+
     def busy(self, group):
         if self.group and group != self.group:
             self.cancel()
@@ -444,12 +448,19 @@ class Bridge:
             return False
 
         def send():
+            trace = self.tx_trace(valid)
             try:
                 verify_source()
                 if valid():
-                    transmit(self.rt, group, pcm, valid, prepared=prepared)
+                    if trace:
+                        transmit(self.rt, group, pcm, valid, prepared=prepared, trace=trace)
+                    else:
+                        transmit(self.rt, group, pcm, valid, prepared=prepared)
+                elif trace:
+                    print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
             except Exception as exc:
-                print('回传中止 · 不重发 · '+type(exc).__name__, flush=True)
+                detail = trace.failure(exc) if trace else type(exc).__name__
+                print('回传中止 · 不重发 · '+detail, flush=True)
             finally:
                 self.until = time.monotonic()+.8
 

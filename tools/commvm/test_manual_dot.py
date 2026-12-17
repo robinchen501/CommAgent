@@ -183,6 +183,48 @@ class ManualDotTests(unittest.TestCase):
         self.probe.assert_called_once()
         self.tx.assert_not_called()
 
+    def test_muted_new_press_cancels_during_warmup_regardless_of_claimed_identity(self):
+        from commvm.radio_tx import hold
+        for offset, uid in enumerate(('matches-local-uid', 'real-other-uid', None)):
+            with self.subTest(uid=uid):
+                self.tx.reset_mock()
+                self.log.reset_mock()
+                self.monitor.reply_muted = None
+                nonce = self.begin(sid=700+offset)
+                self.ack(nonce)
+                # Private App-control frames legitimately contain the nonce; the
+                # human-readable transport error must not.
+                self.log.reset_mock()
+                self.send(nonce)
+                self.join_worker()
+                sent = []
+                self.monitor.reply_muted = 'A'
+
+                def fake_tx(rt, group, pcm, valid, *, prepared, trace):
+                    def recording():
+                        if not sent:
+                            return False
+                        # Same sudden group event at the start of the mocked app's recording.
+                        # Local-looking, clearly external, and unidentified remain equal.
+                        line = self.speak('A',900+offset) + (f", uid={uid}" if uid else '')
+                        self.logcat(line)
+                        return True
+                    hold(sent.append, recording, lambda: sent.append('audio'), valid, trace=trace)
+
+                self.tx.side_effect = fake_tx
+                self.assertTrue(self.bridge.busy('A'))
+                self.join_worker()
+                self.assertEqual(sent, [200, 0])
+                self.assertIn('同群收到不同按键事件', str(self.log.call_args_list))
+                self.assertIn('录音预热', str(self.log.call_args_list))
+                self.assertIn('未开始注入回复语音', str(self.log.call_args_list))
+                if uid: self.assertNotIn(uid, str(self.log.call_args_list))
+                self.assertNotIn(nonce, str(self.log.call_args_list))
+                self.bridge.until = 0
+                self.send(nonce)
+                self.assertFalse(self.bridge.busy('A'))
+                self.tx.assert_called_once()
+
     def test_group_guard_not_substring_or_protocol_line(self):
         for name in [None, '', ' A ', 'A\nB', 'A\x1b', '不'*65]:
             self.assertIsNone(group_name(name))

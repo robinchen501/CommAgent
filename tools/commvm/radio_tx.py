@@ -1,5 +1,7 @@
 """Single-shot CommVM transport. No retries, no host audio output."""
 from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import Enum
 import hashlib
 import re
 import subprocess
@@ -7,6 +9,88 @@ import sys
 import time
 import threading
 import xml.etree.ElementTree as ET
+from typing import Callable
+
+
+class TxStage(Enum):
+    SOURCE = '开麦前：复核本轮来源'
+    PCM = '开麦前：语音格式检查'
+    TRANSPORT = '开麦前：隔离设备与双向 TLS'
+    TURN = '开麦前：检查原回传凭证'
+    TARGET = '开麦前：检查群和对讲界面'
+    PROBE = '开麦前：本地录音自检'
+    BASELINE = '开麦前：检查群、音频隔离和本地缓存'
+    BEFORE_PRESS = '开麦前：检查录音空闲'
+    PRESS = '请求按下对讲键'
+    RECORD = '按键后：等待录音'
+    WARMUP = '按键后：录音预热'
+    INJECT = '按键后：注入回复音频'
+
+
+# Allowlist program-defined causes only. Never print tool output, user text,
+# device identifiers, group/chat names, exception payloads, or file paths.
+_TX_REASONS = {
+    (RuntimeError, 'different turn'): '原回传凭证已失效',
+    (RuntimeError, 'busy or cancelled'): '录音已占用或本轮已取消',
+    (RuntimeError, 'recording not confirmed'): '未能持续确认录音',
+    (RuntimeError, 'stopped'): '本轮来源已失效',
+    (RuntimeError, 'previous capture not released'): '上一段录音未释放',
+    (RuntimeError, 'probe unavailable'): '本地录音探针未就绪',
+    (RuntimeError, 'probe failed'): '本地录音探针未通过',
+    (ValueError, 'wrong AVD'): '不是隔离实验实例',
+    (ValueError, 'media not muted'): '媒体未通过隔离核验',
+    (ValueError, 'wrong activity'): '不在对讲页面',
+    (ValueError, 'audio route changed'): '音频隔离状态变化',
+    (ValueError, 'target changed'): '来源群、前台或按键位置变化',
+    (ValueError, 'unexpected channel'): '当前群不是原来源群',
+    (ValueError, 'PTT disabled'): '对讲键不可用',
+}
+_SOURCE_NOTES = {
+    'same_group_new_press': '同群收到不同按键事件；不能确认是本机回显，已中止',
+    'group_changed': '检测到切群，已中止',
+}
+
+
+def error_class(exc):
+    name = type(exc).__name__
+    return name if name in {'RuntimeError', 'ValueError', 'TimeoutError', 'TimeoutExpired',
+                            'FutureTimeoutError', 'CalledProcessError', 'OSError',
+                            'ConnectionError', 'FileNotFoundError', '_MultiThreadedRendezvous'} else '其他异常'
+
+
+@dataclass
+class TxTrace:
+    source_loss: Callable[[], object]
+    stage: TxStage = TxStage.SOURCE
+    press_requested: bool = False
+    press_ack: bool = False
+    audio_requested: bool = False
+    release_requested: bool = False
+    release_ack: bool = False
+
+    def failure(self, exc):
+        reason = None
+        # Type and exact tuple must match a known constant. Do not format the exception.
+        if type(exc) in (RuntimeError, ValueError) and len(exc.args) == 1 and isinstance(exc.args[0], str):
+            reason = _TX_REASONS.get((type(exc), exc.args[0]))
+        parts = [self.stage.value]
+        if reason:
+            parts.append(reason)
+        try:
+            loss = self.source_loss()
+        except Exception:
+            loss = None  # A failed diagnostic cannot change the failure or trigger a retry.
+        if isinstance(loss, str) and loss in _SOURCE_NOTES:
+            parts.append(_SOURCE_NOTES[loss])
+        if self.press_requested:
+            parts.append('按键请求已应答' if self.press_ack else '按键请求已发出，未确认')
+        else:
+            parts.append('未请求按键')
+        parts.append('已请求注入回复，接收未确认' if self.audio_requested else '未开始注入回复语音')
+        if self.release_requested:
+            parts.append('松键请求已应答' if self.release_ack else '已请求松键，未确认')
+        parts.append(error_class(exc))
+        return ' · '.join(parts)
 
 
 def button(xml, group, *, local_check=False):
@@ -30,14 +114,24 @@ def button(xml, group, *, local_check=False):
 CAPTURE_WARMUP = .30
 
 
-def hold(touch, recording, inject, valid, timeout=2):
+def hold(touch, recording, inject, valid, timeout=2, *, trace=None):
+    if trace:
+        trace.stage = TxStage.BEFORE_PRESS
     if not valid() or recording() or not valid():
         raise RuntimeError('busy or cancelled')
     try:
+        if trace:
+            trace.stage = TxStage.PRESS
+            trace.press_requested = True
         touch(200)
+        if trace:
+            trace.press_ack = True
+            trace.stage = TxStage.RECORD
         end = time.monotonic()+timeout
         while valid() and time.monotonic() < end:
             if recording():
+                if trace:
+                    trace.stage = TxStage.WARMUP
                 ready = time.monotonic() + CAPTURE_WARMUP
                 if ready >= end:
                     break
@@ -46,13 +140,20 @@ def hold(touch, recording, inject, valid, timeout=2):
                         raise RuntimeError('stopped')
                     time.sleep(.02)
                 if valid() and recording() and valid() and time.monotonic() < end:
+                    if trace:
+                        trace.stage = TxStage.INJECT
+                        trace.audio_requested = True
                     inject()
                     return
                 break
             time.sleep(.06)
         raise RuntimeError('recording not confirmed')
     finally:
+        if trace:
+            trace.release_requested = True
         touch(0)
+        if trace:
+            trace.release_ack = True
 
 
 def isolated_music(dump):
@@ -227,16 +328,24 @@ def prepare_turn(rt, group, valid):
         return (rt, group, valid, xy, time.monotonic())
 
 
-def transmit(rt, group, pcm, valid, *, prepared=None):
+def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
+    if trace:
+        trace.stage = TxStage.PCM
     if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
         raise ValueError('invalid PCM')
+    if trace:
+        trace.stage = TxStage.TRANSPORT
     with transport(rt, valid) as (profile, command, adb, inject, idle, stub, pb):
+        if trace:
+            trace.stage = TxStage.TURN
         if prepared is not None:
             root, channel, owner, (x,y), finished = prepared
             if root != rt or channel != group or owner is not valid or not valid():
                 raise RuntimeError('different turn')
             if not 0 <= time.monotonic()-finished <= 8:
                 prepared = None
+        if trace:
+            trace.stage = TxStage.TARGET
         if prepared is None:
             x,y = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
         if b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus'):
@@ -252,19 +361,26 @@ def transmit(rt, group, pcm, valid, *, prepared=None):
             raise ValueError('audio route changed')
         try:
             if prepared is None:
+                if trace:
+                    trace.stage = TxStage.PROBE
                 preflight(profile, command, adb, inject, idle)
         except Exception as exc:
             reason = {'silent probe': '录音静音', 'weak or mismatched probe': '录音偏弱或不匹配',
                       'unknown probe': '探针校验失败', 'incomplete probe': '录音不完整'}
             print('回传自检未通过 · 未按对讲键 · '+reason.get(str(exc), type(exc).__name__), flush=True)
             raise
+        if trace:
+            trace.stage = TxStage.BASELINE
         if (button(adb('exec-out','uiautomator','dump','/dev/tty'), group) != (x,y)
                 or not isolated_music(adb('shell','dumpsys audio'))
                 or b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus')):
             raise ValueError('target changed')
         before = cache_files(adb)
         try:
-            hold(touch, recording, lambda: inject(pcm), valid)
+            if trace:
+                hold(touch, recording, lambda: inject(pcm), valid, trace=trace)
+            else:
+                hold(touch, recording, lambda: inject(pcm), valid)
         finally:
             if valid():
                 try:

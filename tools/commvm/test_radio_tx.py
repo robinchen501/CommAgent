@@ -37,6 +37,58 @@ class RadioTests(unittest.TestCase):
             hold(edges.append,lambda:bool(edges),lambda:1/0,lambda:True)
         self.assertEqual(edges,[200,0])
 
+    def test_diagnostics_distinguish_cancel_before_press_after_press_and_during_injection(self):
+        from radio_tx import TxStage, TxTrace
+        from unittest.mock import patch
+        trace = TxTrace(lambda: None)
+        with self.assertRaises(RuntimeError) as busy:
+            hold(self.fail, lambda:True, self.fail, lambda:True, trace=trace)
+        self.assertEqual(trace.stage, TxStage.BEFORE_PRESS)
+        self.assertIn('未请求按键', trace.failure(busy.exception))
+        self.assertFalse(trace.release_requested)
+
+        trace = TxTrace(lambda: 'same_group_new_press')
+        edges = []
+        checks = iter([True, True, True, False])
+        with self.assertRaises(RuntimeError) as stopped:
+            hold(edges.append, lambda:bool(edges), self.fail, lambda:next(checks), trace=trace)
+        self.assertEqual(trace.stage, TxStage.WARMUP)
+        self.assertEqual(edges, [200,0])
+        message = trace.failure(stopped.exception)
+        self.assertIn('不能确认是本机回显', message)
+        self.assertIn('未开始注入回复语音', message)
+        self.assertIn('松键请求已应答', message)
+
+        trace = TxTrace(lambda: 'sensitive-session-id')
+        edges = []
+        def failed_audio():
+            raise RuntimeError('sensitive-reply-text-or-file')
+        with patch('radio_tx.CAPTURE_WARMUP',0):
+            with self.assertRaises(RuntimeError) as failed:
+                hold(edges.append, lambda:bool(edges), failed_audio, lambda:True, trace=trace)
+        self.assertEqual(trace.stage, TxStage.INJECT)
+        self.assertEqual(edges, [200,0])
+        message = trace.failure(failed.exception)
+        self.assertIn('已请求注入回复，接收未确认', message)
+        self.assertNotIn('sensitive', message)
+
+    def test_diagnostics_do_not_interfere_with_release_or_mask_the_unknown_key_state(self):
+        from radio_tx import TxTrace
+        trace = TxTrace(lambda: (_ for _ in ()).throw(ValueError('sensitive-diagnostics')))
+        edges = []
+        def unknown_key(pressure):
+            edges.append(pressure)
+            if pressure == 200: raise TimeoutError('private-device-label')
+        with self.assertRaises(TimeoutError) as failed:
+            hold(unknown_key, lambda:False, self.fail, lambda:True, trace=trace)
+        self.assertEqual(edges, [200,0])
+        self.assertFalse(trace.press_ack)
+        message = trace.failure(failed.exception)
+        self.assertIn('按键请求已发出，未确认', message)
+        self.assertIn('松键请求已应答', message)
+        self.assertNotIn('private', message)
+        self.assertNotIn('sensitive', message)
+
     def test_group(self):
         xml = b'<hierarchy><node resource-id="com.ifengyu.intercom:id/title" text="A"/><node resource-id="com.ifengyu.intercom:id/ll_hold_on_to_speak" enabled="true" bounds="[10,20][50,60]"/></hierarchy>'
         self.assertEqual(button(xml,'A'),(30,40))
