@@ -4417,24 +4417,49 @@ struct SettingsView: View {
     }
 
     private var shortcuts: some View {
-        card("编辑待发送文字", icon: "bolt") {
-            Toggle("启用语音快捷指令", isOn: $shortcutsEnabled)
-            Text("口令适用于实时打字和软件辅助输入。请把每条口令单独说一遍，编辑结果会显示在日志中。")
-                .foregroundStyle(.secondary)
-            Divider()
-            VStack(alignment: .leading, spacing: 12) {
-                shortcutField("从末尾删除指定字数", text: $deletePhrase)
-                Text("用 {数字} 表示 1–999，例如「删除5个字」或「删除十个字」。")
-                    .font(.caption)
+        VStack(spacing: 14) {
+            card("编辑待发送文字", icon: "bolt") {
+                Toggle("启用语音快捷指令", isOn: $shortcutsEnabled)
+                Text("口令适用于实时打字和软件辅助输入。请把每条口令单独说一遍，编辑结果会显示在日志中。")
                     .foregroundStyle(.secondary)
-                shortcutField("删除上一段语音", text: $removeLastPhrase)
-                shortcutField("清空待发送文字", text: $clearPhrase)
-                shortcutField("撤销上一次语音编辑", text: $undoPhrase)
-                Text("留空可停用单项。标点和空格也计入删除字数。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Divider()
+                VStack(alignment: .leading, spacing: 12) {
+                    shortcutField("从末尾删除指定字数", text: $deletePhrase)
+                    Text("用 {数字} 表示 1–999，例如「删除5个字」或「删除十个字」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    shortcutField("删除上一段语音", text: $removeLastPhrase)
+                    shortcutField("清空待发送文字", text: $clearPhrase)
+                    shortcutField("撤销上一次语音编辑", text: $undoPhrase)
+                    Text("留空可停用单项。标点和空格也计入删除字数。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(!shortcutsEnabled)
             }
-            .disabled(!shortcutsEnabled)
+            card("触发语音回复（Vibe Coding）", icon: "waveform") {
+                Text("普通 Codex / Antigravity 聊天选择「按语音口令触发」时，平时保持单向听写；仅在话里包含下方任意触发词时，本轮才会把回复语音播报到对讲机。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("逗号分隔，留空使用默认触发词", text: Binding(
+                    get: { plan.voiceTriggers ?? "" },
+                    set: { plan.voiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                    .textFieldStyle(.roundedBorder)
+                Text("当前生效：\(plan.effectiveVoiceTriggers.joined(separator: "、"))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("恢复默认") { plan.voiceTriggers = nil }
+                        .buttonStyle(.bordered)
+                        .disabled(plan.voiceTriggers == nil)
+                    Spacer()
+                    Text(repliesChanged && planStatus != "保存失败，请检查目录权限" ? "请保存更改" : planStatus)
+                        .font(.caption)
+                    Button("保存触发词") { savePlan() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(validatedPlan.error != nil || !loadedPlan || session.running)
+                }
+            }
         }
         .disabled(session.running)
     }
