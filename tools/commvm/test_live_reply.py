@@ -45,6 +45,11 @@ class LiveTests(unittest.TestCase):
         rows[-1]['payload']['turn_id']='b'
         self.assertIsNone(follow(rows,digest('测试')))
 
+    def test_in_progress_turn_is_not_a_new_request(self):
+        with patch('builtins.print') as log:
+            self.assertIsNone(follow(events()[1:], digest('测试')))
+            self.assertIn('未见新一轮', log.call_args.args[0])
+
     def test_config_pin(self):
         data = json.dumps(self.plan).encode()
         (self.rt/'reply-plan.json').write_bytes(data)

@@ -35,7 +35,10 @@ def follow(rows, expected):
                 return
         elif row['type'] == 'response_item' and kind == 'message':
             if p['role'] == 'user':
-                if not turn or matched or len(p['content']) != 1:
+                if not turn:
+                    print('回传跳过 · 未见新一轮开始，请等绑定聊天空闲后再提问', flush=True)
+                    return
+                if matched or len(p['content']) != 1:
                     return
                 item = p['content'][0]
                 if item['type'] != 'input_text' or digest(item['text']) != expected:
@@ -53,7 +56,11 @@ def follow(rows, expected):
 def tail(path, mark, valid):
     with path.open('rb') as f:
         f.seek(mark)
+        warn_at = time.monotonic()+8
         while valid():
+            if f.tell() == mark and time.monotonic() >= warn_at:
+                print('回传等待 · 绑定聊天没有新增记录，请核对当前聊天与双向语音设置', flush=True)
+                warn_at = float('inf')
             pos = f.tell()
             line = f.readline(2**22)
             if len(line) == 2**22:
@@ -111,6 +118,7 @@ class Bridge:
         if self.worker and self.worker.is_alive():
             return
         path, mark, epoch, sid = ticket
+        print('回传等待 · 绑定聊天尾号 '+self.chat[-6:], flush=True)
         deadline = time.monotonic()+180
         def valid():
             return time.monotonic() < deadline and self.valid(epoch, sid)
