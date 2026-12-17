@@ -3,7 +3,10 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from reply_queue import replies, run
+if __package__:
+    from .reply_queue import ALL_VOICES, replies, run
+else:
+    from reply_queue import ALL_VOICES, replies, run
 
 
 def name(value):
@@ -65,9 +68,9 @@ def configuration(value):
     if value.get('enabled') is not True:
         raise ValueError('offline replies disabled')
     voice, rate, limit = (value[k] for k in ('voice','rate','limit'))
-    if voice not in ('Tingting','Eddy (中文（中国大陆）)') or type(rate) != int or not 120 <= rate <= 240:
+    if voice not in ALL_VOICES or type(rate) != int or not 120 <= rate <= 240:
         raise ValueError('invalid voice settings')
-    if type(limit) != int or not 20 <= limit <= 180 or not value['groups']:
+    if type(limit) != int or not 20 <= limit <= 1000 or not value['groups']:
         raise ValueError('invalid reply limit or missing groups')
     return Router((g,a) for a,g in value['groups'].items()), dict(voice=voice,rate=rate,limit=limit)
 

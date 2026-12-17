@@ -1,23 +1,40 @@
-"""One opt-in Codex response per verified PTT submission, no transcript persistence."""
-from concurrent.futures import ThreadPoolExecutor
+"""Opt-in group replies. Bind a fresh press, client, chat and final answer; never persist text."""
+import base64
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 import time
+from typing import Callable, NamedTuple, Optional
+from uuid import UUID
 
-from .radio_tx import transmit, prepare_turn
+from .radio_tx import error_detail, transmit, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
-from .reply_queue import replies, render
+from .reply_queue import ALL_VOICES, replies, render
 
 
 def digest(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def follow(rows, expected):
+CONFIRM_WINDOW = 5  # seconds to see the submitted input; long replies may still finish later
+
+
+def fresh(row, submitted_at):
+    raw = row.get('timestamp')
+    if not isinstance(raw, str) or not raw.endswith('Z'):
+        return False
+    now = datetime.fromisoformat(raw[:-1] + '+00:00').timestamp()
+    return submitted_at <= now <= submitted_at + CONFIRM_WINDOW
+
+
+def follow(rows, expected, *, submitted_at=None, accepted=lambda: None):
     turn = final = None
     matched = False
     for row in rows:
@@ -28,10 +45,19 @@ def follow(rows, expected):
                 if turn or not p.get('turn_id'):
                     return
                 turn = p['turn_id']
-            elif kind == 'turn_aborted':
+                if submitted_at is not None:
+                    at = p.get('turn_attribution')
+                    if (not fresh(row, submitted_at) or not isinstance(at, dict)
+                            or at.get('turn_trigger') != 'composer' or at.get('turn_id') != turn
+                            or at.get('root_turn_id') != turn or p.get('root_turn_id') != turn
+                            or at.get('parent_turn_id') is not None or at.get('initiating_agent_path') is not None):
+                        return
+            elif kind in ('turn_aborted', 'error', 'task_failed', 'task_cancelled'):
                 return
             elif kind == 'task_complete':
-                if matched and final and turn == p.get('turn_id') and p.get('last_agent_message') == final:
+                if (matched and final and turn == p.get('turn_id') and p.get('last_agent_message') == final
+                        and (submitted_at is None or p.get('root_turn_id') == turn
+                             and p.get('status', 'completed') == 'completed' and not p.get('error'))):
                     return final
                 return
         elif row['type'] == 'response_item' and kind == 'message':
@@ -39,12 +65,14 @@ def follow(rows, expected):
                 if not turn:
                     print('回传跳过 · 未见新一轮开始，请等绑定聊天空闲后再提问', flush=True)
                     return
-                if matched or len(p['content']) != 1:
+                if (matched or len(p['content']) != 1 or
+                        (submitted_at is not None and not fresh(row, submitted_at))):
                     return
                 item = p['content'][0]
                 if item['type'] != 'input_text' or digest(item['text']) != expected:
                     return
                 matched = True
+                accepted()
             elif p['role'] == 'assistant' and p.get('phase') == 'final_answer':
                 if not matched or final or len(p['content']) != 1:
                     return
@@ -54,11 +82,48 @@ def follow(rows, expected):
                 final = item['text']
 
 
-def tail(path, mark, valid):
+class Cursor(NamedTuple):
+    position: int
+    device: int
+    inode: int
+    anchor: bytes
+
+    @classmethod
+    def at_end(cls, path):
+        with path.open('rb') as f:
+            return cls.mark(f)
+
+    @classmethod
+    def mark(cls, f):
+        st = os.fstat(f.fileno())
+        f.seek(max(0, st.st_size - 128))
+        last = f.read(128)
+        if f.tell() != st.st_size or (last and not last.endswith(b'\n')):
+            raise ValueError('chat update in progress')
+        return cls(st.st_size, st.st_dev, st.st_ino, last)
+
+    def verify_file(self, f):
+        st = os.fstat(f.fileno())
+        if (st.st_dev, st.st_ino) != (self.device, self.inode) or st.st_size < self.position:
+            raise ValueError('chat replaced')
+        f.seek(self.position - len(self.anchor))
+        if f.read(len(self.anchor)) != self.anchor:
+            raise ValueError('chat rewritten')
+
+    def verify(self, path):
+        with path.open('rb') as f:
+            self.verify_file(f)
+
+
+def tail(path, cursor, valid, startup_deadline=lambda: float("inf")):
+    mark = cursor.position
     with path.open('rb') as f:
+        cursor.verify_file(f)
         f.seek(mark)
         warn_at = time.monotonic()+8
         while valid():
+            if time.monotonic() >= startup_deadline():
+                return
             if f.tell() == mark and time.monotonic() >= warn_at:
                 print('回传等待 · 绑定聊天没有新增记录，请核对当前聊天与双向语音设置', flush=True)
                 warn_at = float('inf')
@@ -73,128 +138,550 @@ def tail(path, mark, valid):
             yield json.loads(line)
 
 
+def recent_codex_sources(limit=8):
+    home = Path.home()/'.codex'
+    sessions = (home/'sessions').resolve()
+    result = {}
+    try:
+        with sqlite3.connect((home/'state_5.sqlite').as_uri()+'?mode=ro', uri=True, timeout=.1) as db:
+            rows = db.execute(
+                'select id, rollout_path from threads where archived=0 order by updated_at desc limit ?',
+                (limit,),
+            ).fetchall()
+    except sqlite3.Error:
+        return result
+    for thread, raw_path in rows:
+        try:
+            path = Path(raw_path).resolve()
+            if path.is_relative_to(sessions) and path.name.endswith('-'+thread+'.jsonl') and path.is_file():
+                result[path] = Cursor.at_end(path)
+        except OSError:
+            continue
+    return result
+
+
+def _cursor_at(f, st, pos):
+    anchor_len = min(128, pos)
+    f.seek(pos - anchor_len)
+    anchor = f.read(anchor_len)
+    return Cursor(pos, st.st_dev, st.st_ino, anchor)
+
+
+def follow_codex_auto(cursors, valid, expected, deadline, *, submitted_at=None, accepted=None):
+    """Locate whichever local Codex rollout receives the exact submitted user_message."""
+    tracked = {p: c.position for p, c in cursors.items()}
+    while valid() and time.monotonic() < deadline:
+        for p in recent_codex_sources(limit=4):
+            if p not in tracked:
+                tracked[p] = 0
+        for path, pos in list(tracked.items()):
+            try:
+                with path.open('rb') as f:
+                    st = os.fstat(f.fileno())
+                    if st.st_size <= pos:
+                        continue
+                    f.seek(pos)
+                    while True:
+                        row_offset = f.tell()
+                        raw = f.readline(2**21)
+                        if not raw or not raw.endswith(b'\n'):
+                            break
+                        tracked[path] = f.tell()
+                        try:
+                            row = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if row.get('type') != 'event_msg':
+                            continue
+                        payload = row.get('payload') or {}
+                        if payload.get('type') == 'user_message':
+                            msg = payload.get('message')
+                            if isinstance(msg, str) and digest(msg) == expected and (submitted_at is None or fresh(row, submitted_at)):
+                                start_cur = _cursor_at(f, st, row_offset)
+                                return follow(
+                                    tail(path, start_cur, valid, lambda: float('inf')),
+                                    expected, submitted_at=submitted_at, accepted=accepted,
+                                )
+            except OSError:
+                continue
+        time.sleep(.2)
+    return None
+
+
 def rollout(thread):
     home = Path.home()/'.codex'
     with sqlite3.connect((home/'state_5.sqlite').as_uri()+'?mode=ro', uri=True, timeout=.1) as db:
         path, = db.execute('select rollout_path from threads where id=? and archived=0',
                            (thread,)).fetchone()
     path = Path(path).resolve()
-    if not path.is_relative_to((home/'sessions').resolve()) or not path.name.endswith(thread+'.jsonl'):
+    if not path.is_relative_to((home/'sessions').resolve()) or not path.name.endswith('-'+thread+'.jsonl'):
         raise ValueError('unverified chat')
     return path
 
 
+def transcript(client, chat):
+    if client == 'codex':
+        return rollout(chat)
+    if client == 'antigravity':
+        path = (Path.home()/'.gemini'/'antigravity'/'brain'/chat/
+                '.system_generated'/'logs'/'transcript.jsonl')
+        if path.resolve() == path and path.is_file():
+            return path
+    raise ValueError('unverified chat')
+
+
+def recent_antigravity_sources(limit=8):
+    root = Path.home()/'.gemini'/'antigravity'/'brain'
+    if not root.is_dir():
+        return {}
+    candidates = []
+    for p in root.glob('*/.system_generated/logs/transcript.jsonl'):
+        try:
+            st = p.stat()
+            if p.resolve() == p and p.is_file():
+                candidates.append((st.st_mtime, p))
+        except OSError:
+            continue
+    candidates.sort(reverse=True)
+    result = {}
+    for _, p in candidates[:limit]:
+        try:
+            result[p] = Cursor.at_end(p)
+        except OSError:
+            continue
+    return result
+
+
+def follow_antigravity_auto(cursors, valid, expected, deadline):
+    """Locate whichever local Antigravity transcript receives the exact submitted USER_INPUT."""
+    root = Path.home()/'.gemini'/'antigravity'/'brain'
+    tracked = {p: c.position for p, c in cursors.items()}
+    while valid() and time.monotonic() < deadline:
+        if root.is_dir():
+            for p in root.glob('*/.system_generated/logs/transcript.jsonl'):
+                if p not in tracked:
+                    try:
+                        if p.resolve() == p and p.is_file() and time.time() - p.stat().st_mtime < 30:
+                            tracked[p] = 0
+                    except OSError:
+                        pass
+        for path, pos in list(tracked.items()):
+            try:
+                with path.open('rb') as f:
+                    st = os.fstat(f.fileno())
+                    if st.st_size <= pos:
+                        continue
+                    f.seek(pos)
+                    while True:
+                        row_offset = f.tell()
+                        raw = f.readline(2**21)
+                        if not raw or not raw.endswith(b'\n'):
+                            break
+                        tracked[path] = f.tell()
+                        try:
+                            row = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if (row.get('type') == 'USER_INPUT' and row.get('source') == 'USER_EXPLICIT'
+                                and row.get('status') == 'DONE' and type(row.get('step_index')) is int):
+                            match = re.fullmatch(
+                                r'<USER_REQUEST>(.*?)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>)?\s*',
+                                row.get('content', ''), re.DOTALL)
+                            if match and digest(match[1]) == expected:
+                                start_cur = _cursor_at(f, st, row_offset)
+                                return follow_antigravity(path, start_cur, valid, expected)
+            except OSError:
+                continue
+        time.sleep(.2)
+    return None
+
+
+def follow_antigravity(path, cursor, valid, expected):
+    """Only an explicit request followed by one completed, tool-free model answer.
+
+    Do not guess the final answer to a tool run or accept a pending/rewritten step.
+    The local transcript has no Codex-style task_complete, so require its terminal
+    row to remain the unchanged end of this exact transcript before handoff.
+    """
+    rows = tail(path, cursor, valid)
+    try:
+        user = next(rows, None)
+        if (not user or user.get('type') != 'USER_INPUT' or user.get('source') != 'USER_EXPLICIT'
+                or user.get('status') != 'DONE' or type(user.get('step_index')) is not int):
+            return
+        match = re.fullmatch(r'<USER_REQUEST>(.*?)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>)?\s*',
+                             user.get('content', ''), re.DOTALL)
+        if not match or digest(match[1]) != expected:
+            return
+        final = next(rows, None)
+        if (not final or final.get('source') != 'MODEL' or final.get('type') != 'PLANNER_RESPONSE'
+                or final.get('status') != 'DONE' or type(final.get('step_index')) is not int
+                or final['step_index'] != user['step_index'] + 1 or final.get('tool_calls')
+                or final.get('is_final', True) is not True or final.get('phase', 'final_answer') != 'final_answer'
+                or not isinstance(final.get('content'), str) or not final['content'].strip()):
+            return
+        # A transcript update with another step is ambiguous even if it arrived in one write.
+        snapshot = Cursor.at_end(path)
+        with path.open('rb') as f:
+            f.seek(cursor.position)
+            if ([json.loads(f.readline(2**22)) for _ in range(2)] != [user, final]
+                    or f.tell() != snapshot.position):
+                return
+        for _ in range(4):
+            if not valid():
+                return
+            time.sleep(.2)
+        if valid() and snapshot == Cursor.at_end(path):
+            return final['content'], snapshot
+    finally:
+        rows.close()
+
+
+class Route(NamedTuple):
+    client: str
+    chat: Optional[str]  # None = follow active Codex chat, never a wildcard on the wire
+
+
+class Source(NamedTuple):
+    path: Path
+    cursor: Cursor
+
+
+class Pending(NamedTuple):
+    route: Route
+    epoch: int
+    valid: Callable[[], bool]
+    probe: Future
+    nonce: Optional[str]
+    source: Optional[Source] = None
+    marked_at: Optional[float] = None
+
+
+def canonical_uuid(value):
+    if not isinstance(value, str) or not re.fullmatch('[0-9a-fA-F-]{36}', value):
+        return
+    try:
+        normalized = str(UUID(value))
+    except ValueError:
+        return
+    if normalized == value.lower():
+        return normalized
+
+
+def codex_source(chat):
+    path = rollout(chat)
+    with path.open('rb') as f:
+        raw = f.readline(2**21)
+        if not raw.endswith(b'\n'):
+            raise ValueError('missing chat identity')
+        metadata = json.loads(raw)
+        if metadata['type'] != 'session_meta' or metadata['payload'].get('id') != chat:
+            raise ValueError('unverified chat identity')
+        return Source(path, Cursor.mark(f))
+
+
+def routes(plan):
+    groups = plan['groups']
+    clients = plan.get('clients', {'codex': {'enabled': True, 'chat': plan.get('chat')}})
+    names = [v.strip().casefold() for v in groups.values() if v.strip()]
+    result = {}
+    for client in ('codex', 'antigravity'):
+        config = clients.get(client)
+        group = groups.get(client, '').strip()
+        if (not group or names.count(group.casefold()) != 1 or not isinstance(config, dict)
+                or config.get('enabled') is not True):
+            continue
+        if client == 'codex' and config.get('dotMode') is True:
+            continue  # Native Dot is handled exclusively by the dedicated App session.
+        if client in ('codex', 'antigravity') and config.get('followActive') is True:
+            result[group] = Route(client, None)
+        elif chat := canonical_uuid(config.get('chat')):
+            result[group] = Route(client, chat)
+    return result
+
+
 class Bridge:
-    def __init__(self, rt, stop, monitor, plan):
+    def __init__(self, rt, stop, monitor, plan, fingerprint=None):
         self.rt, self.stop, self.monitor = rt, stop, monitor
-        self.plan = plan
-        self.group = plan['groups']['codex']
-        self.chat = plan['chat']
-        self.pending = self.ready = self.worker = None
+        self.plan, self.fingerprint = plan, fingerprint
+        self.routes = routes(plan)
+        self.group = self.pending = self.ready = self.worker = None
+        self.inline_dot = None
+        self.codex_auto_cursors = None
         self.generation = 0
         self.until = 0
+        self.lock = threading.Lock()
         # A single microphone must never have overlapping local checks.
         self.probes = ThreadPoolExecutor(max_workers=1, thread_name_prefix='commvm-probe')
 
+    def check_sources(self):
+        for group, route in list(self.routes.items()):
+            try:
+                if route.client == 'codex':
+                    if route.chat:
+                        codex_source(route.chat)
+                elif route.chat:
+                    transcript(*route).stat()
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                print(f'{route.client} 回传跳过 · 请检查绑定聊天', flush=True)
+                del self.routes[group]
+        if not self.routes:
+            raise ValueError('no verified chat')
+
+    def check_plan(self):
+        if self.fingerprint:
+            data = (self.rt/'reply-plan.json').read_bytes()
+            if hashlib.sha256(data).hexdigest() != self.fingerprint:
+                raise ValueError('binding changed')
+
     def cancel(self):
-        self.generation += 1
-        if self.pending:
-            self.pending[-1].cancel()
-        self.pending = self.ready = None
+        with self.lock:
+            self.generation += 1
+            if self.pending:
+                self.pending.probe.cancel()
+            if self.inline_dot:
+                self.inline_dot[3].cancel()
+            self.group = self.pending = self.ready = self.inline_dot = self.codex_auto_cursors = None
 
     def begin(self, group, press):
         self.cancel()
-        if group != self.group or not press or press[0] != group:
+        route = self.routes.get(group)
+        if not route or not press or press[0] != group or not press[1] or press[1] == '0':
+            return
+        token = self.monitor.reply_current(group, press[1])
+        if not token:
             return
         try:
-            path = rollout(self.chat)
-            mark = path.stat().st_size
+            self.check_plan()
+            source = None
+            if route.client != 'codex':
+                if route.chat is None and route.client == 'antigravity':
+                    source = Source(None, recent_antigravity_sources())
+                else:
+                    path = transcript(*route)
+                    source = Source(path, Cursor.at_end(path))
+            elif route.chat is None:
+                self.codex_auto_cursors = recent_codex_sources()
             epoch, sid = self.generation, press[1]
-            if (self.rt/'reply-once').exists() and (self.rt/'reply-once.used').exists():
-                print('单次回传已用完 · 不再发射', flush=True)
-                return
+            self.group = group
             started = time.monotonic()
             self.deadline = float('inf')
+
             def valid():
-                return time.monotonic() < self.deadline and self.valid(epoch, sid)
+                return (not self.stop.is_set() and epoch == self.generation
+                        and time.monotonic() < self.deadline and self.monitor.reply_current(group, sid) is token)
+
             def check():
                 if not valid():
                     raise RuntimeError('cancelled')
-                result = prepare_turn(self.rt, self.group, valid)
+                result = prepare_turn(self.rt, group, valid)
                 print(f'回传自检通过 · 按键后 {time.monotonic()-started:.2f} 秒', flush=True)
                 return result
-            self.pending = path, mark, epoch, valid, self.probes.submit(check)
+
+            nonce = secrets.token_hex(16) if route.client == 'codex' else None
+            self.pending = Pending(route, epoch, valid, self.probes.submit(check), nonce, source)
+            if nonce:
+                print(f'PTT_REPLY_SOURCE:{nonce}', flush=True)
         except Exception:
-            print('回传跳过 · 无法定位指定聊天', flush=True)
+            print('回传跳过 · 无法定位指定聊天或设置已更改', flush=True)
 
-    def valid(self, epoch, sid):
-        return (not self.stop.is_set() and epoch == self.generation
-                and self.monitor.reply_current(self.group, sid))
+    def prepare(self, request):
+        """Pin an exact chat/file before the App is allowed to arm the Enter."""
+        nonce, _, chat = request.partition(':')
+        if not re.fullmatch('[0-9a-f]{32}', nonce):
+            return
+        ticket = self.pending
+        ready = False
+        if (ticket and ticket.nonce == nonce and ticket.source is None
+                and ticket.valid() and canonical_uuid(chat) == chat
+                and ticket.route.chat in (None, chat)):
+            try:
+                self.check_plan()
+                source = codex_source(chat)
+                if ticket.valid():
+                    self.pending = ticket._replace(route=Route('codex', chat),
+                                                   source=source, marked_at=time.time())
+                    ready = True
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                pass
+        status = 'PREPARED' if ready else 'UNAVAILABLE'
+        print(f'PTT_REPLY_{status}:{nonce}', flush=True)
 
-    def submitted(self, fingerprint):
+    def submitted(self, acknowledgment):
         ticket, self.pending = self.pending, None
-        if not ticket or not re.fullmatch('[a-f0-9]{64}',fingerprint):
+        if not ticket:
             return
-        if self.worker and self.worker.is_alive():
+        route, epoch, valid, probe, nonce, source, marked = ticket
+        if (route.client == 'codex' and nonce and acknowledgment == f'codex-dot:{nonce}'
+                and valid()):
+            self.deadline = time.monotonic() + 120
+            self.inline_dot = (nonce, epoch, valid, probe, self.group, set())
+            print('回传等待 · 已识别 Codex Dot 窗口，等待回复', flush=True)
             return
-        path, mark, epoch, valid, probe = ticket
-        print('回传等待 · 绑定聊天尾号 '+self.chat[-6:], flush=True)
+        parts = acknowledgment.split(':')
+        client, fingerprint = parts[0], parts[-1]
+        sent_at = None
+        codex_auto = False
+        if client == 'codex-auto' and route.client == 'codex' and len(parts) == 4 and parts[1] == nonce and re.fullmatch('[0-9]{13}', parts[2]):
+            client = 'codex'
+            sent_at = int(parts[2]) / 1000
+            codex_auto = True
+        elif client == 'codex' and len(parts) == 4 and parts[1] == nonce and re.fullmatch('[0-9]{13}', parts[2]):
+            sent_at = int(parts[2]) / 1000
+        now = time.time()
+        verified = (len(parts) == 2 if route.client != 'codex' else
+                    (sent_at is not None and now - sent_at < 3) if codex_auto else
+                    sent_at is not None and marked is not None
+                    and marked - .001 <= sent_at <= now + .001
+                    and now - sent_at < 2 and sent_at - marked < 3)
+        if ((not source and not codex_auto) or client != route.client or not re.fullmatch('[a-f0-9]{64}', fingerprint)
+                or not verified or not valid()):
+            probe.cancel()
+            self.cancel()
+            return
+        path, cursor = (None, self.codex_auto_cursors or {}) if codex_auto else source
+        print(f'回传等待 · {client} 已锁定本轮聊天', flush=True)
         submitted = time.monotonic()
         self.deadline = submitted + 180
+        confirmation_deadline = submitted + CONFIRM_WINDOW
+
+        def confirmed():
+            nonlocal confirmation_deadline
+            confirmation_deadline = float('inf')
+
         def wait():
             try:
-                answer = follow(tail(path,mark,valid),fingerprint)
+                snapshot = None
+                if client == 'codex':
+                    if codex_auto:
+                        answer = follow_codex_auto(cursor, valid, fingerprint, confirmation_deadline,
+                                                   submitted_at=sent_at, accepted=confirmed)
+                    else:
+                        answer = follow(tail(path, cursor, valid, lambda: confirmation_deadline),
+                                        fingerprint, submitted_at=sent_at, accepted=confirmed)
+                else:
+                    if path is None:
+                        answer, snapshot = follow_antigravity_auto(cursor, valid, fingerprint, confirmation_deadline) or (None, None)
+                    else:
+                        answer, snapshot = follow_antigravity(path, cursor, valid, fingerprint) or (None, None)
                 if not answer or not valid():
                     print('回传跳过 · 对话未匹配或已取消', flush=True)
                     return
-                event = dict(agent='codex',turn_id=str(epoch),role='assistant',
-                             phase='final_answer',text=answer)
-                text, = replies([json.dumps(event)])
-                if len(text)>self.plan['limit']:
-                    raise ValueError('too long')
-                raw = render(text,self.plan['voice'],self.plan['rate'])
+                event = dict(agent=client, turn_id=str(epoch), role='assistant',
+                             phase='final_answer', text=answer)
+                cap = self.plan['limit']
+                text, = replies([json.dumps(event)], max_chars=None)
+                if len(text) > cap:
+                    window = text[:cap]
+                    cut = max((window.rfind(ch) for ch in '。！？；\n'), default=-1)
+                    text = (text[:cut + 1] if cut >= max(12, cap // 3) else window).strip()
+                raw = render(text, self.plan['voice'], self.plan['rate'])
                 if self.plan.get('soften') is True:
                     raw = soften_pauses(raw)
                 pcm = prepare_pcm(raw)
                 rendered = time.monotonic()
                 prepared = probe.result(timeout=15)
-                if valid():
-                    now = time.monotonic()
-                    print(f'回传准备完成 · 提交到合成 {rendered-submitted:.2f} 秒 · 额外等待自检 {now-rendered:.2f} 秒', flush=True)
-                    self.ready = valid, pcm, prepared
+
+                def verify_source():
+                    self.check_plan()
+                    if path is not None:
+                        cursor.verify(path)
+                        if snapshot and Cursor.at_end(path) != snapshot:
+                            raise ValueError('ambiguous reply')
+
+                with self.lock:
+                    if valid():
+                        self.ready = valid, verify_source, pcm, prepared
+                        now = time.monotonic()
+                        print(f'回传准备完成 · 提交到合成 {rendered-submitted:.2f} 秒 · 额外等待自检 {now-rendered:.2f} 秒', flush=True)
             except Exception as exc:
-                print('回传已跳过 · '+type(exc).__name__,flush=True)
-        self.worker = threading.Thread(target=wait,daemon=True)
+                print('回传已跳过 · ' + error_detail(exc), flush=True)
+
+        # Cancelled workers can finish cleanup without suppressing the next group's reply.
+        self.worker = threading.Thread(target=wait, daemon=True)
         self.worker.start()
 
+    def inline_dot_reply(self, message, group):
+        """Handle a Dot-window reply extracted while running in normal Codex dual-channel mode."""
+        if not message or not message.startswith('CODEX_DOT_REPLY:'):
+            return
+        parts = message.split(':', 2)
+        state = self.inline_dot
+        if not state or len(parts) != 3:
+            return
+        nonce, epoch, valid, probe, target_group, sent_texts = state
+        if parts[1] != nonce or group != target_group or not valid():
+            return
+        try:
+            if len(parts[2]) > 8192:
+                raise ValueError('too long')
+            text = base64.b64decode(parts[2], validate=True).decode('utf-8').strip()
+            if not text or len(text) > self.plan['limit'] or text in sent_texts:
+                return
+        except (ValueError, UnicodeError):
+            return
+        sent_texts.add(text)
+
+        def work():
+            try:
+                self.check_plan()
+                if not valid():
+                    return
+                raw = render(text, self.plan['voice'], self.plan['rate'])
+                if self.plan.get('soften') is True:
+                    raw = soften_pauses(raw)
+                pcm = prepare_pcm(raw)
+                prepared = probe.result(timeout=15)
+                if not valid():
+                    return
+                with self.lock:
+                    if epoch == self.generation and valid():
+                        self.ready = valid, self.check_plan, pcm, prepared
+            except Exception as exc:
+                print('回传已跳过 · ' + type(exc).__name__, flush=True)
+
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def tx_trace(self, valid):
+        # Only manual Dot opts in; the original automatic routes stay unchanged.
+        return None
+
     def busy(self, group):
-        if self.worker and self.worker.is_alive() and self.ready is None and time.monotonic()<self.until:
+        if self.group and group != self.group:
+            self.cancel()
+        if time.monotonic() < self.until:
             return True
-        if self.ready:
-            valid, pcm, prepared = self.ready
-            self.ready = None
-            if group != self.group or not valid():
-                return False
-            def send():
-                try:
-                    # A local acceptance run may cap the session at one attempt,
-                    # including across scrcpy reconnects and worker restarts.
-                    if (self.rt/'reply-once').exists():
-                        try:
-                            (self.rt/'reply-once.used').touch(exist_ok=False)
-                        except FileExistsError:
-                            print('单次回传已用完 · 不再发射', flush=True)
-                            return
-                    transmit(self.rt,group,pcm,valid,prepared=prepared)
-                except Exception as exc:
-                    print('回传中止 · 不重发 · '+type(exc).__name__,flush=True)
-                finally:
-                    self.until = time.monotonic()+.8
-            self.until = float('inf')
-            self.worker = threading.Thread(target=send,daemon=True)
-            self.worker.start()
-            return True
-        return time.monotonic()<self.until
+        with self.lock:
+            ready, self.ready = self.ready, None
+        if not ready:
+            return False
+        valid, verify_source, pcm, prepared = ready
+        if group != self.group or not valid():
+            return False
+
+        def send():
+            trace = None
+            try:
+                trace = self.tx_trace(valid)
+                verify_source()
+                if valid():
+                    if trace:
+                        transmit(self.rt, group, pcm, valid, prepared=prepared, trace=trace)
+                    else:
+                        transmit(self.rt, group, pcm, valid, prepared=prepared)
+                elif trace:
+                    print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
+            except Exception as exc:
+                detail = trace.failure(exc) if trace else type(exc).__name__
+                print('回传中止 · 不重发 · '+detail, flush=True)
+            finally:
+                self.until = time.monotonic()+.8
+
+        self.until = float('inf')
+        self.worker = threading.Thread(target=send, daemon=True)
+        self.worker.start()
+        return True
 
     def close(self):
         self.cancel()
@@ -209,11 +696,10 @@ def load_bridge(rt, stop, monitor, fingerprint):
         if hashlib.sha256(data).hexdigest() != fingerprint:
             raise ValueError('binding changed')
         p = json.loads(data)
-        if (p.get('live') is True and p['enabled'] is True and
-                re.fullmatch('[a-f0-9-]{36}',p['chat']) and p['groups']['codex'].strip()
-                and p['voice'] in ('Tingting','Eddy (中文（中国大陆）)')
-                and 120 <= p['rate'] <= 240 and 20 <= p['limit'] <= 180):
-            return Bridge(rt,stop,monitor,p)
+        if (p.get('persistentReplies') is True and p.get('live') is True and p['enabled'] is True
+                and routes(p) and p['voice'] in ALL_VOICES
+                and 120 <= p['rate'] <= 240 and 20 <= p['limit'] <= 1000):
+            return Bridge(rt, stop, monitor, p, fingerprint)
     except Exception:
         pass
-    print('回传未启用 · 请检查聊天和群绑定',flush=True)
+    print('回传未启用 · 请检查聊天和群绑定', flush=True)

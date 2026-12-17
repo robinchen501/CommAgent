@@ -1,5 +1,10 @@
 """Stream real-time PCM from the Android 35 lab emulator (scrcpy raw) into Telemic."""
 
+import os
+
+os.environ.setdefault("GRPC_VERBOSITY", "ERROR")
+os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
+
 from collections import deque
 from contextlib import contextmanager
 import json
@@ -14,8 +19,9 @@ import time
 
 import numpy as np
 
+from commvm.own_floor import ExactFloor, FloorPermit, frame as floor_frame, member as floor_member, scope_and_clock
 from ptt_group_channel import read_lab_channel, switch_lab_group
-from ptt_telemic import CACHE, PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, decode_clip, dictate, wait_for_app
+from ptt_telemic import CACHE, PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, app_reply, decode_clip, dictate, wait_for_app
 from ptt_to_codex import PTTChime, PTT_RELEASE_GUARD_FRAMES
 
 import os
@@ -53,12 +59,12 @@ TELEMIC_PACKET_BYTES = 1920  # 10 ms mono float32 (480 samples)
 PCM_GAIN = 3.5
 VOICE_RMS_THRESHOLD = 0.005
 MIN_TRIGGER_FRAMES = 3  # 60 ms
-PRE_ROLL_FRAMES = 18  # 360 ms
+PRE_ROLL_FRAMES = 25  # 500 ms
 SILENCE_END_SECONDS = 4.0
 PRE_SPEECH_IDLE_SECONDS = 2.0
 MAX_UTTERANCE_SECONDS = 120.0
 DOUBAO_ARM_LEAD_SECONDS = 0.35
-DOUBAO_EVENT_LEAD_SECONDS = 0.14
+DOUBAO_EVENT_LEAD_SECONDS = 0.22
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
@@ -84,8 +90,9 @@ CURRENT_GROUP_RE = re.compile(
 class GroupFollowMonitor:
     """Watch Android 35 Xiaomi Intercom logcat for cross-group channel/speak events and cached first clips."""
 
-    def __init__(self):
+    def __init__(self, *, strict_manual=False):
         self._lock = threading.Lock()
+        self._strict_manual = strict_manual
         self._pending_switch = None  # (group_name, sid, monotonic_ts)
         self._pending_press = None  # (group_name, sid, monotonic_ts)
         self._last_stop_at = 0.0
@@ -94,9 +101,12 @@ class GroupFollowMonitor:
         self._completed_sids = deque(maxlen=256)
         self._last_switch_at = 0.0
         self._active_group = None
-        self._last_press_sid = None
+        self._last_press = None
         self.reply_muted = None
-        self._reply_sid = None
+        self._reply_press = None
+        self._last_reply_loss = None
+        self._own_floor = None
+        self._vendor_member = None
         self._targets_mtime = None
         self._keywords = ("codex", "antigravity")
         self._proc = None
@@ -126,8 +136,21 @@ class GroupFollowMonitor:
         return any(keyword in lower for keyword in self._reload_keywords())
 
     def start(self):
+        command = [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL]
+        logcat = ["logcat", "-T", "1", "-s", "LogUtils-A:D", "LogUtils-A:I"]
+        if self._strict_manual:
+            def adb(*args):
+                return subprocess.check_output(command+list(args), timeout=3,
+                                               stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            source = scope_and_clock(adb)
+            if source is not None:
+                self._own_floor = ExactFloor(source[0])
+                # Native request/result and Java member echoes must be observed
+                # in one ordered stream with process and Android UID attribution.
+                logcat = ["logcat", "-b", "main", "-b", "events", "-v", "epoch", "-v", "uid", "-T", "1", "-s",
+                          "LogUtils-A:I", "PocSpeakManager:D", "session:D", "am_proc_start:I", "am_proc_died:I"]
         self._proc = subprocess.Popen(
-            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "logcat", "-T", "1", "-s", "LogUtils-A:D", "LogUtils-A:I"],
+            command+logcat,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
         )
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -140,16 +163,43 @@ class GroupFollowMonitor:
             for line in self._proc.stdout:
                 if self._stop.is_set():
                     break
+                header = floor_frame(line) if self._own_floor is not None else None
+                if header and header.tag in ("am_proc_start", "am_proc_died"):
+                    with self._lock:
+                        if self._own_floor.process_event(header):
+                            self._lose_floor("local_floor_unproven")
+                    continue
+                if header and header.tag in ("PocSpeakManager", "session"):
+                    with self._lock:
+                        if self._own_floor.native(header):
+                            self._lose_floor("local_floor_unproven")
+                    continue
                 match = SPEAK_STARTED_RE.search(line)
                 if match:
                     group_name, sid = match.group(1).strip(), match.group(2)
                     now = time.monotonic()
                     with self._lock:
+                        proof = self._own_floor
+                        observed = floor_member(header, group_name, sid)
+                        if proof is not None and proof.lease is not None:
+                            # This suppresses at most one positively granted self
+                            # echo. Missing, competing, replayed, or foreign events
+                            # still revoke the original source immediately.
+                            if (self.reply_muted == group_name and self._reply_press is proof.lease.original_press
+                                    and self._active_group == group_name and proof.exact_echo(header, observed)):
+                                continue
+                            self._lose_floor("same_group_new_press" if group_name == self._active_group else "group_changed")
                         if self.reply_muted == group_name:
+                            if self._strict_manual and (group_name, sid) != self._last_press:
+                                if self._reply_press is not None:
+                                    self._last_reply_loss = (self._reply_press, 'same_group_new_press')
+                                self._reply_press = None
                             continue
-                        if sid != self._last_press_sid:
-                            self._last_press_sid = sid
-                            self._reply_sid = sid
+                        if (group_name, sid) != self._last_press:
+                            self._last_press = self._reply_press = (group_name, sid)
+                            self._vendor_member = (observed if proof is not None and header is not None
+                                                   and header.actor == proof.scope else None)
+                            self._last_reply_loss = None
                             self._pending_press = (group_name, sid, now)
                         if self._is_known_target(group_name):
                             self._pending_switch = (group_name, sid, now)
@@ -157,6 +207,12 @@ class GroupFollowMonitor:
                 stopped = SPEAK_STOPPED_RE.search(line)
                 if stopped:
                     with self._lock:
+                        proof = self._own_floor
+                        if proof is not None and proof.lease is not None and proof.lease.echoed:
+                            # Never keep injecting after the witnessed floor ended.
+                            # STOP_PLAYING for the preceding receive path is not a floor-end.
+                            if "_speakType=MEMBER_STOPED" in line:
+                                self._lose_floor("local_floor_unproven")
                         self._last_stop_at = time.monotonic()
                         self._last_stop_group = stopped.group(1).strip()
                     continue
@@ -169,8 +225,7 @@ class GroupFollowMonitor:
                 if curr:
                     with self._lock:
                         channel = curr.group(1).strip()
-                        if self._active_group != channel:
-                            self._reply_sid = None
+                        self._invalidate_other_group(channel)
                         self._current_group_event = (channel, time.monotonic())
                     continue
                 member = MEMBER_LIST_RE.search(line)
@@ -186,6 +241,9 @@ class GroupFollowMonitor:
                             ):
                                 self._pending_switch = None
                         continue
+                    if self._strict_manual and ingroup >= 1:
+                        with self._lock:
+                            self._invalidate_other_group(group_name)
                     if ingroup >= 1 and self._is_known_target(group_name):
                         now = time.monotonic()
                         with self._lock:
@@ -193,6 +251,8 @@ class GroupFollowMonitor:
                             # so it never overwrites a rapid double-click to a third group (e.g. codex -> Antigravity -> muse).
                             if self._active_group and group_name.lower() == self._active_group.lower():
                                 continue
+                            # Invalidate immediately, even if the UI coalesces B -> A.
+                            self._invalidate_other_group(group_name)
                             # Do not overwrite a pending speak-triggered switch that carries a clip sid.
                             if not self._pending_switch or self._pending_switch[0].lower() != group_name.lower():
                                 self._pending_switch = (group_name, None, now)
@@ -200,15 +260,72 @@ class GroupFollowMonitor:
         except OSError:
             pass
 
-    def reply_current(self, group, sid):
+    def _lose_floor(self, reason):
+        # Caller holds _lock. The grant is never a replacement for the source token.
+        if self._own_floor is not None:
+            self._own_floor.fail()
+        if self._reply_press is not None:
+            self._last_reply_loss = (self._reply_press, reason)
+        self._reply_press = None
+
+    def tx_floor(self, token, group):
+        return FloorPermit(self, token, group)
+
+    def arm_own_floor(self, token, group, scope, clock):
         with self._lock:
-            return (self._active_group == group and self._reply_sid == sid
+            if (self._own_floor is None or self._vendor_member is None
+                    or self._reply_press is not token or self._active_group != group
+                    or self.reply_muted != group or self._vendor_member.group != group
+                    or self._stop.is_set() or self._thread is None or not self._thread.is_alive()
+                    or (self._pending_switch and self._pending_switch[0] != group)):
+                return None
+            return self._own_floor.begin(token, self._vendor_member, clock, scope)
+
+    def own_floor_ready(self, lease, scope=None):
+        with self._lock:
+            proof = self._own_floor
+            return (proof is not None and lease is not None and proof.ready(lease)
+                    and (scope is None or proof.scope == scope)
+                    and not self._stop.is_set() and self._thread is not None and self._thread.is_alive()
+                    and self._reply_press is lease.original_press and self._active_group == lease.target.group)
+
+    def close_own_floor(self, lease):
+        with self._lock:
+            if self._own_floor is not None:
+                self._own_floor.close(lease)
+
+    def _invalidate_other_group(self, group):
+        # Caller holds _lock. Returning to the old group must not revive a press.
+        if self._reply_press and self._reply_press[0] != group:
+            if self._strict_manual:
+                self._lose_floor('group_changed')
+            else:
+                self._reply_press = None
+
+    def reply_loss(self, token):
+        """Explanatory metadata only; the original validity test is independent."""
+        with self._lock:
+            lost = self._last_reply_loss
+            return lost[1] if lost is not None and lost[0] is token else None
+
+    def reply_current(self, group, sid):
+        """Return this press's identity, not just equality of potentially reused SIDs."""
+        with self._lock:
+            if (self._active_group == group and self._reply_press == (group, sid)
                     and not self._stop.is_set() and self._thread.is_alive()
+                    and (not self._pending_switch or self._pending_switch[0] == group)):
+                return self._reply_press
+
+    def active_group_is(self, group):
+        with self._lock:
+            return (self._active_group == group and not self._stop.is_set()
+                    and self._thread is not None and self._thread.is_alive()
                     and (not self._pending_switch or self._pending_switch[0] == group))
 
     def set_active_group(self, group_name):
         with self._lock:
             self._active_group = group_name.strip() if group_name else None
+            self._invalidate_other_group(self._active_group)
 
     def pop_switch_request(self, current_group):
         now = time.monotonic()
@@ -233,7 +350,7 @@ class GroupFollowMonitor:
     def mark_switch_succeeded(self):
         with self._lock:
             self._last_switch_at = time.monotonic()
-            self._pending_press = None
+            # pop_switch_request already consumed its own sid. Keep any newer press.
 
     def wait_current_group(self, target_group, since_ts, timeout=1.2):
         wanted = target_group.strip().lower()
@@ -241,7 +358,7 @@ class GroupFollowMonitor:
         while time.monotonic() < deadline:
             with self._lock:
                 evt = self._current_group_event
-            if evt and evt[1] >= since_ts and wanted in evt[0].lower():
+            if evt and evt[1] >= since_ts and wanted == evt[0].strip().lower():
                 return True
             time.sleep(0.03)
         return False
@@ -445,13 +562,9 @@ def wait_for_app_draining(stream, raw_pending, stopping, seconds, capture_frames
             if capture_frames is not None:
                 mono, pcm, rms = s16_stereo_to_f32_mono(raw)
                 capture_frames.append((mono, pcm, rms))
-        message = app_message(0)
-        if message and message.startswith("OK:"):
-            if bridge:
-                bridge.submitted(message[3:])
-            return True
-        if message in ("OK", "SKIP", "NO_TEXT"):
-            return message == "OK"
+        result = app_reply(app_message(0), bridge)
+        if result is not None:
+            return result
     return False
 
 
@@ -480,25 +593,35 @@ def dictation_end_event(voiced_frames):
 
 
 def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_frames_limit, max_frames_limit):
-    monitor = GroupFollowMonitor().start()
+    dot_group = os.environ.get("COMMVM_MANUAL_DOT")
+    inbound_dot = bool(dot_group) and os.environ.get("COMMVM_DOT_INBOUND") == "1"
+    monitor = GroupFollowMonitor(strict_manual=bool(dot_group) and not inbound_dot).start()
     bridge = None
     try:
-        if os.environ.get("COMMVM_ARMED"):
+        auto_binding = os.environ.get("COMMVM_ARMED")
+        if dot_group:
+            from commvm.manual_dot import ManualDotBridge, group_name
+            # Do not fall back to any automatic route when manual mode was selected.
+            if group_name(dot_group) and not auto_binding:
+                bridge = ManualDotBridge(RUNTIME, stopping, monitor, dot_group,
+                                         early_check=os.environ.get("COMMVM_DOT_EARLY_CHECK") == "1",
+                                         inbound=inbound_dot, plan_hash=os.environ.get("COMMVM_DOT_PLAN"))
+        elif auto_binding:
             from commvm.live_reply import load_bridge
-            bridge = load_bridge(RUNTIME, stopping, monitor, os.environ["COMMVM_ARMED"])
-            if bridge:
-                try:
-                    cert = RUNTIME / "voice-lab/tx-profile/cert"
-                    subprocess.run(["/usr/bin/openssl","x509","-checkend","60","-noout","-in",str(cert)],
-                                   check=True,timeout=2,capture_output=True)
-                    from commvm.radio_tx import controller, CAPTURE_WARMUP
-                    from commvm.live_reply import rollout
-                    rollout(bridge.chat).stat()
-                    with controller(RUNTIME):
-                        print(f"CommVM 已绑定 · 双向 TLS 已连接 · 录音等待 {CAPTURE_WARMUP*1000:.0f} 毫秒",flush=True)
-                except Exception as exc:
-                    print(f"CommVM 聊天或连接检查失败 · {type(exc).__name__} · 仅保留入站",flush=True)
-                    bridge = None
+            bridge = load_bridge(RUNTIME, stopping, monitor, auto_binding)
+        if bridge and not inbound_dot:
+            try:
+                cert = RUNTIME / "voice-lab/tx-profile/cert"
+                subprocess.run(["/usr/bin/openssl","x509","-checkend","60","-noout","-in",str(cert)],
+                               check=True,timeout=2,capture_output=True)
+                from commvm.radio_tx import controller, CAPTURE_WARMUP
+                bridge.check_sources()
+                with controller(RUNTIME):
+                    print(f"CommVM 已绑定 · 双向 TLS 已连接 · 录音等待 {CAPTURE_WARMUP*1000:.0f} 毫秒",flush=True)
+            except Exception as exc:
+                print(f"CommVM 聊天或连接检查失败 · {type(exc).__name__} · 仅保留入站",flush=True)
+                bridge.close()
+                bridge = None
         current_group = read_lab_channel().get("name")
         monitor.set_active_group(current_group)
         with scrcpy_raw_pcm_stream() as (stream, raw_pending), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -512,8 +635,11 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             print("READY · Android 35 实时取音（emulator-5588 → Telemic），等待群语音", flush=True)
 
             while not stopping.is_set():
-                if app_message(0) == "END":
-                    pass
+                message = app_message(0)
+                if bridge and dot_group:
+                    bridge.command(message, current_group)
+                elif bridge and message and message.startswith("CODEX_DOT_REPLY:") and hasattr(bridge, "inline_dot_reply"):
+                    bridge.inline_dot_reply(message, current_group)
                 if bridge:
                     if bridge.busy(current_group):
                         monitor.reply_muted = current_group
@@ -557,7 +683,9 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                                         pcm = decode_clip(raw_amr)
                                         if pcm and not stopping.is_set():
                                             print("正在补播切群首条语音", flush=True)
-                                            dictate(pcm, time.monotonic(), stopping)
+                                            if bridge:
+                                                bridge.begin(current_group, (target_group, first_sid, switch_started_at))
+                                            dictate(pcm, time.monotonic(), stopping, bridge=bridge)
                                 except (OSError, ValueError, subprocess.SubprocessError):
                                     print("切群首条语音补播失败 · 后续语音将实时上屏", flush=True)
                         monitor.mark_switch_succeeded()
@@ -597,7 +725,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     continue
 
                 if bridge:
-                    bridge.begin(current_group, press_event)
+                    bridge.begin(current_group, press_event if triggered_by_event else None)
                 first_audio_at = time.monotonic()
                 print(triggered_reason, flush=True)
                 print("PTT_HANDSFREE_BEGIN", flush=True)
@@ -629,7 +757,17 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                 print(f"开始实时送入 Telemic · 首帧后 {time.monotonic() - first_audio_at:.2f} 秒", flush=True)
                 pcm_queue = bytearray()
                 voiced_frames = 0
-                for _, fpcm, frms in strip_leading_chime_frames(queued):
+                stripped = strip_leading_chime_frames(queued)
+                # Ensure >= 160 ms of quiet lead-in before the first voiced frame so Doubao
+                # never clips the opening syllable of a short standalone command like "完毕".
+                leading_quiet = 0
+                for _, _, frms in stripped:
+                    if frms >= VOICE_RMS_THRESHOLD:
+                        break
+                    leading_quiet += 1
+                if stripped and leading_quiet < 8:
+                    pcm_queue.extend(bytes((8 - leading_quiet) * FRAME_SAMPLES * 4))
+                for _, fpcm, frms in stripped:
                     pcm_queue.extend(fpcm)
                     if frms >= VOICE_RMS_THRESHOLD:
                         voiced_frames += 1
@@ -694,12 +832,20 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         if draining_reason is not None and len(pcm_queue) < TELEMIC_PACKET_BYTES:
                             break
 
-                    # Brief quiet tail so Doubao flushes final syllables cleanly.
+                    # Flush a brief quiet tail directly into Telemic so Doubao finalizes
+                    # trailing syllables on short standalone commands ("完毕") before hotkey stop.
                     if not stopping.is_set() and not ended_early and voiced_frames > 0:
-                        tail_sec = 0.15 if draining_reason == "released" else 0.25
-                        tail_until = time.monotonic() + tail_sec
-                        while not stopping.is_set() and time.monotonic() < tail_until:
-                            drain_raw_frames(stream, raw_pending, timeout=0.02)
+                        tail_packets = 22 if draining_reason == "released" else 25
+                        silent_packet = PCM_HEADER + bytes(TELEMIC_PACKET_BYTES)
+                        tail_next = max(time.monotonic(), next_send_at)
+                        for _ in range(tail_packets):
+                            if stopping.is_set():
+                                break
+                            wait = tail_next - time.monotonic()
+                            if wait > 0:
+                                drain_raw_frames(stream, raw_pending, timeout=min(wait, 0.01))
+                            udp.send(silent_packet)
+                            tail_next += TELEMIC_PACKET_BYTES / PCM_BYTES_PER_SECOND
                 finally:
                     if not stopping.is_set():
                         print(dictation_end_event(voiced_frames), flush=True)

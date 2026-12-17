@@ -1,9 +1,11 @@
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -22,6 +24,32 @@ def events(text='完成'):
             msg('assistant',text,'final_answer'),event('task_complete',last_agent_message=text)]
 
 
+C = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+
+
+def session_meta(chat):
+    return json.dumps(dict(type='session_meta', payload=dict(id=chat)))+'\n'
+
+
+def native_rows(rows, at=None):
+    timestamp = datetime.fromtimestamp(at if at is not None else time.time(), timezone.utc)
+    stamp = timestamp.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    for row in rows:
+        row = dict(row, timestamp=stamp, payload=dict(row['payload']))
+        p = row['payload']
+        if p.get('type') in ('task_started', 'task_complete'):
+            p['root_turn_id'] = p['turn_id']
+        if p.get('type') == 'task_started':
+            p['turn_attribution'] = dict(turn_id=p['turn_id'], root_turn_id=p['turn_id'],
+                                         turn_trigger='composer', parent_turn_id=None)
+        yield row
+
+
+def codex_ack(nonce, text='测试', at=None):
+    sent_at = at if at is not None else time.time()
+    return f'codex:{nonce}:{int(sent_at*1000)}:{digest(text)}'
+
+
 class LiveTests(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
@@ -31,13 +59,20 @@ class LiveTests(unittest.TestCase):
         self.addCleanup(probe.stop)
         self.rt = Path(d.name)
         self.path = self.rt/'chat.jsonl'
-        self.path.write_text('old\n')
-        self.plan = dict(enabled=True,live=True,voice='Tingting',limit=100,rate=180,
-                         groups={'codex':'A'},chat='a'*36)
+        self.path.write_text(session_meta(C))
+        self.plan = dict(enabled=True,live=True,persistentReplies=True,voice='Tingting',limit=100,rate=180,
+                         groups={'codex':'A'},chat=C)
         self.stop = threading.Event()
         self.monitor = Mock()
         self.bridge = Bridge(self.rt,self.stop,self.monitor,self.plan)
         self.addCleanup(self.bridge.close)
+
+    def arm(self):
+        with patch('commvm.live_reply.rollout', return_value=self.path):
+            self.bridge.begin('A', ('A','sid',0))
+            self.nonce = self.bridge.pending.nonce
+            self.bridge.prepare(f'{self.nonce}:{C}')
+        self.sent_at = time.time()
 
     def test_matching(self):
         self.assertEqual(follow(events(),digest('测试')),'完成')
@@ -60,18 +95,17 @@ class LiveTests(unittest.TestCase):
             release.wait(3)
             return 'checked'
         self.probe.side_effect = probe
-        with patch('commvm.live_reply.rollout',return_value=self.path):
-            self.bridge.begin('A',('A','sid',0))
+        self.arm()
         self.assertTrue(entered.wait(1))
         with self.path.open('a') as f:
-            for row in events():
+            for row in native_rows(events(), self.sent_at):
                 print(json.dumps(row),file=f)
         rendered = threading.Event()
         def render(*args):
             rendered.set()
             return b'\x10\x27'*1600
         with patch('commvm.live_reply.render',side_effect=render):
-            self.bridge.submitted(digest('测试'))
+            self.bridge.submitted(codex_ack(getattr(self, 'nonce', ''), at=getattr(self, 'sent_at', None)))
             self.assertTrue(rendered.wait(1))
             self.assertFalse(self.bridge.busy('A'))
             release.set()
@@ -84,12 +118,11 @@ class LiveTests(unittest.TestCase):
         self.probe.assert_not_called()
 
     def test_unmatched_text_cannot_send(self):
-        with patch('commvm.live_reply.rollout',return_value=self.path):
-            self.bridge.begin('A',('A','sid',0))
+        self.arm()
         with self.path.open('a') as f:
-            for row in events():
+            for row in native_rows(events(), self.sent_at):
                 print(json.dumps(row),file=f)
-        self.bridge.submitted(digest('其他'))
+        self.bridge.submitted(codex_ack(self.nonce, '其他', self.sent_at))
         self.bridge.worker.join(1)
         self.assertFalse(self.bridge.busy('A'))
 
@@ -105,13 +138,12 @@ class LiveTests(unittest.TestCase):
         self.assertIsNotNone(load_bridge(self.rt,self.stop,self.monitor,hashlib.sha256(data).hexdigest()))
 
     def prepare(self, ready=True):
-        with patch('commvm.live_reply.rollout',return_value=self.path):
-            self.bridge.begin('A',('A','sid',0))
+        self.arm()
         with self.path.open('a') as f:
-            for row in events():
+            for row in native_rows(events(), self.sent_at):
                 print(json.dumps(row),file=f)
         with patch('commvm.live_reply.render',return_value=b'\x10\x27'*1600):
-            self.bridge.submitted(digest('测试'))
+            self.bridge.submitted(codex_ack(getattr(self, 'nonce', ''), at=getattr(self, 'sent_at', None)))
             self.bridge.worker.join(2)
         self.assertEqual(self.bridge.ready is not None, ready)
 
@@ -146,14 +178,29 @@ class LiveTests(unittest.TestCase):
             self.assertFalse(send.call_args.args[-1]())
             send.assert_called_once()
 
-    def test_single_attempt_even_after_timeout(self):
+    def test_legacy_markers_do_not_block_later_turns(self):
         (self.rt/'reply-once').touch()
-        with patch('commvm.live_reply.transmit',side_effect=TimeoutError) as send:
-            for i in range(2):
-                self.prepare(ready=i == 0)
+        (self.rt/'reply-once.used').touch()
+        with patch('commvm.live_reply.transmit',side_effect=[TimeoutError, None, None]) as send:
+            for count in range(1,4):
+                self.prepare()
                 self.bridge.busy('A')
                 self.bridge.worker.join(2)
-            send.assert_called_once()
+                self.assertEqual(send.call_count,count)
+                self.bridge.until = 0
+                self.bridge.busy('A')
+                self.assertEqual(send.call_count,count)
+
+    def test_old_or_disabled_settings_cannot_arm(self):
+        for key in ('persistentReplies','enabled','live'):
+            plan = self.plan.copy()
+            if key == 'persistentReplies':
+                del plan[key]
+            else:
+                plan[key] = False
+            data = json.dumps(plan).encode()
+            (self.rt/'reply-plan.json').write_bytes(data)
+            self.assertIsNone(load_bridge(self.rt,self.stop,self.monitor,hashlib.sha256(data).hexdigest()))
 
     def test_stop_after_render(self):
         self.prepare()
@@ -162,5 +209,5 @@ class LiveTests(unittest.TestCase):
 
     def test_missing_press(self):
         self.bridge.begin('A',None)
-        self.bridge.submitted(digest('测试'))
+        self.bridge.submitted(codex_ack(getattr(self, 'nonce', ''), at=getattr(self, 'sent_at', None)))
         self.assertIsNone(self.bridge.worker)

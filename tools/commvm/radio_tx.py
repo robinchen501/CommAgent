@@ -1,5 +1,7 @@
 """Single-shot CommVM transport. No retries, no host audio output."""
 from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import Enum
 import hashlib
 import re
 import subprocess
@@ -7,6 +9,108 @@ import sys
 import time
 import threading
 import xml.etree.ElementTree as ET
+from typing import Callable
+
+
+class TxStage(Enum):
+    SOURCE = '开麦前：复核本轮来源'
+    PCM = '开麦前：语音格式检查'
+    TRANSPORT = '开麦前：隔离设备与双向 TLS'
+    TURN = '开麦前：检查原回传凭证'
+    TARGET = '开麦前：检查群和对讲界面'
+    PROBE = '开麦前：本地录音自检'
+    BASELINE = '开麦前：检查群、音频隔离和本地缓存'
+    BEFORE_PRESS = '开麦前：检查录音空闲'
+    PRESS = '请求按下对讲键'
+    RECORD = '按键后：等待录音'
+    WARMUP = '按键后：录音预热'
+    INJECT = '按键后：注入回复音频'
+
+
+# Allowlist program-defined causes only. Never print tool output, user text,
+# device identifiers, group/chat names, exception payloads, or file paths.
+_TX_REASONS = {
+    (RuntimeError, 'different turn'): '原回传凭证已失效',
+    (RuntimeError, 'busy or cancelled'): '录音已占用或本轮已取消',
+    (RuntimeError, 'recording not confirmed'): '未能持续确认录音',
+    (RuntimeError, 'stopped'): '本轮来源已失效',
+    (RuntimeError, 'previous capture not released'): '上一段录音未释放',
+    (RuntimeError, 'probe unavailable'): '本地录音探针未就绪',
+    (RuntimeError, 'probe failed'): '本地录音探针未通过',
+    (RuntimeError, 'local floor unavailable'): '未能绑定本机 SDK 话权来源',
+    (RuntimeError, 'local floor not confirmed'): '未确认本机获得当前流的独占话权',
+    (ValueError, 'wrong AVD'): '不是隔离实验实例',
+    (ValueError, 'media not muted'): '媒体未通过隔离核验',
+    (ValueError, 'wrong activity'): '不在对讲页面',
+    (ValueError, 'audio route changed'): '音频隔离状态变化',
+    (ValueError, 'target changed'): '来源群、前台或按键位置变化',
+    (ValueError, 'unexpected channel'): '当前群不是原来源群',
+    (ValueError, 'PTT disabled'): '对讲键不可用',
+    (ValueError, 'silent probe'): '本地录音探针静音',
+    (ValueError, 'weak or mismatched probe'): '本地录音探针偏弱或不匹配',
+    (ValueError, 'incomplete probe'): '本地录音探针不完整',
+    (ValueError, 'unknown probe'): '本地录音探针校验失败',
+    (ValueError, 'unexpected viewport'): '模拟器分辨率异常',
+    (ValueError, 'short clip'): '本地录音时长不足',
+}
+_SOURCE_NOTES = {
+    'same_group_new_press': '同群收到不同按键事件；不能确认是本机回显，已中止',
+    'group_changed': '检测到切群，已中止',
+    'local_floor_unproven': '本机话权凭证不完整、冲突或已结束，已中止',
+}
+
+
+def error_class(exc):
+    name = type(exc).__name__
+    return name if name in {'RuntimeError', 'ValueError', 'TimeoutError', 'TimeoutExpired',
+                            'FutureTimeoutError', 'CalledProcessError', 'OSError',
+                            'ConnectionError', 'FileNotFoundError', '_MultiThreadedRendezvous'} else '其他异常'
+
+
+def error_detail(exc):
+    if type(exc) in (RuntimeError, ValueError) and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        reason = _TX_REASONS.get((type(exc), exc.args[0]))
+        if reason:
+            return f'{error_class(exc)}({reason})'
+        if 'not enough values to unpack' in exc.args[0] or 'too many values to unpack' in exc.args[0]:
+            return f'{error_class(exc)}(对讲界面控件暂不可见)'
+    return error_class(exc)
+
+
+@dataclass
+class TxTrace:
+    source_loss: Callable[[], object]
+    floor: object = None
+    stage: TxStage = TxStage.SOURCE
+    press_requested: bool = False
+    press_ack: bool = False
+    audio_requested: bool = False
+    release_requested: bool = False
+    release_ack: bool = False
+
+    def failure(self, exc):
+        reason = None
+        # Type and exact tuple must match a known constant. Do not format the exception.
+        if type(exc) in (RuntimeError, ValueError) and len(exc.args) == 1 and isinstance(exc.args[0], str):
+            reason = _TX_REASONS.get((type(exc), exc.args[0]))
+        parts = [self.stage.value]
+        if reason:
+            parts.append(reason)
+        try:
+            loss = self.source_loss()
+        except Exception:
+            loss = None  # A failed diagnostic cannot change the failure or trigger a retry.
+        if isinstance(loss, str) and loss in _SOURCE_NOTES:
+            parts.append(_SOURCE_NOTES[loss])
+        if self.press_requested:
+            parts.append('按键请求已应答' if self.press_ack else '按键请求已发出，未确认')
+        else:
+            parts.append('未请求按键')
+        parts.append('已请求注入回复，接收未确认' if self.audio_requested else '未开始注入回复语音')
+        if self.release_requested:
+            parts.append('松键请求已应答' if self.release_ack else '已请求松键，未确认')
+        parts.append(error_class(exc))
+        return ' · '.join(parts)
 
 
 def button(xml, group, *, local_check=False):
@@ -28,16 +132,33 @@ def button(xml, group, *, local_check=False):
 
 # AppOps can become active before the microphone actually consumes PCM.
 CAPTURE_WARMUP = .30
+# Keep a passed local loopback probe valid across Dot tool calls + cloud TTS.
+PREPARED_TTL = 45
 
 
-def hold(touch, recording, inject, valid, timeout=2):
+def hold(touch, recording, inject, valid, timeout=2, *, trace=None, arm_floor=None, verify_floor=None):
+    if trace:
+        trace.stage = TxStage.BEFORE_PRESS
     if not valid() or recording() or not valid():
         raise RuntimeError('busy or cancelled')
+    if arm_floor is not None:
+        if not arm_floor():
+            raise RuntimeError('local floor unavailable')
+        if not valid():
+            raise RuntimeError('stopped')
     try:
+        if trace:
+            trace.stage = TxStage.PRESS
+            trace.press_requested = True
         touch(200)
+        if trace:
+            trace.press_ack = True
+            trace.stage = TxStage.RECORD
         end = time.monotonic()+timeout
         while valid() and time.monotonic() < end:
             if recording():
+                if trace:
+                    trace.stage = TxStage.WARMUP
                 ready = time.monotonic() + CAPTURE_WARMUP
                 if ready >= end:
                     break
@@ -46,13 +167,28 @@ def hold(touch, recording, inject, valid, timeout=2):
                         raise RuntimeError('stopped')
                     time.sleep(.02)
                 if valid() and recording() and valid() and time.monotonic() < end:
+                    if verify_floor is not None:
+                        if not verify_floor():
+                            raise RuntimeError('local floor not confirmed')
+                        if not valid() or not recording() or not valid() or time.monotonic() >= end:
+                            raise RuntimeError('stopped')
+                    if trace:
+                        trace.stage = TxStage.INJECT
+                        trace.audio_requested = True
+                    started = getattr(valid, 'dot_started', None)
+                    if isinstance(started, float):
+                        print(f'Dot 开始注入 · 按键后 {time.monotonic()-started:.2f} 秒 · 非实体首音', flush=True)
                     inject()
                     return
                 break
             time.sleep(.06)
         raise RuntimeError('recording not confirmed')
     finally:
+        if trace:
+            trace.release_requested = True
         touch(0)
+        if trace:
+            trace.release_ack = True
 
 
 def isolated_music(dump):
@@ -76,10 +212,10 @@ REFERENCE_SHA = '5ad312029a30f0a52192ee8af68009338fa7ddcd377bd53e0be2b3a71ffbdf9
 def verify_capture(reference, capture, report=None):
     if len(capture) != 8100 + 96000:
         raise ValueError('incomplete probe')
-    return compare_audio(reference, capture[8100:], report)
+    return compare_audio(reference, capture[8100:], report, verify_tail=True)
 
 
-def compare_audio(reference, audio, report=None):
+def compare_audio(reference, audio, report=None, *, verify_tail=False):
     import numpy as np
     if len(audio) < len(reference):
         raise ValueError('short clip')
@@ -98,15 +234,42 @@ def compare_audio(reference, audio, report=None):
     scores = np.sum(centered*r, axis=1) / np.maximum(1, np.linalg.norm(centered,axis=1)*np.linalg.norm(r))
     i = int(scores.argmax())
     aligned = windows[i]
-    head = int(np.flatnonzero(ref > 300)[0])
+    active = np.flatnonzero(ref > 300)
+    head, end = int(active[0]), int(active[-1]) + 1
     gain = np.linalg.norm(aligned)/np.linalg.norm(ref)
     head_ratio = np.linalg.norm(aligned[head:head+10]) / max(1, gain*np.linalg.norm(ref[head:head+10]))
+    tail = slice(max(0, end-10), end)
+    tail_ratio = np.linalg.norm(aligned[tail]) / max(1, gain*np.linalg.norm(ref[tail]))
     if report is not None:
-        report.update(correlation=float(scores[i]), head_ratio=float(head_ratio), gain=float(gain))
+        report.update(correlation=float(scores[i]), head_ratio=float(head_ratio),
+                      tail_ratio=float(tail_ratio), gain=float(gain))
     if (not np.isfinite(scores[i]) or scores[i] < .85 or gain < .1 or
-            head_ratio < .7):
+            head_ratio < .7 or (verify_tail and tail_ratio < .7)):
         raise ValueError('weak or mismatched probe')
     return float(scores[i])
+
+
+def capture_released(dump):
+    # The emulator retains historical 8 kHz inputs. Only live input threads
+    # count; the 48 kHz scrcpy output monitor must be allowed to keep running.
+    live = dump.split(b'Historical Thread Log', 1)[0]
+    if not re.search(rb'(?m)^Output thread ', live):
+        return False
+    for block in re.split(rb'(?m)^Input thread ', live)[1:]:
+        rate = re.search(rb'(?m)^\s+Sample rate: (\d+) Hz', block)
+        if not rate or rate[1] == b'8000':
+            return False
+    return True
+
+
+def wait_capture_release(adb, valid):
+    deadline = time.monotonic() + 2
+    while valid() and time.monotonic() < deadline:
+        dump = adb('shell', "dumpsys media.audio_flinger | grep -E '^(Output thread |Input thread |  Sample rate: |Historical Thread Log)'")
+        if capture_released(dump):
+            return
+        time.sleep(.15)
+    raise RuntimeError('previous capture not released')
 
 
 def preflight(profile, command, adb, send, valid, report=None):
@@ -114,10 +277,11 @@ def preflight(profile, command, adb, send, valid, report=None):
     if (hashlib.sha256(reference).hexdigest() != REFERENCE_SHA or
             adb('shell','sha256sum',PROBE).split()[0] != PROBE_SHA):
         raise ValueError('unknown probe')
+    wait_capture_release(adb, valid)
     if not valid():
         raise RuntimeError('busy')
     # stdin belongs to the App control pipe. adb shell -T still forwards
-    # input and can consume OK:<digest> while the early probe is running.
+    # input and can consume OK:<client>:<digest> while the early probe is running.
     with subprocess.Popen(command+['shell','-T',PROBE], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
@@ -125,7 +289,7 @@ def preflight(profile, command, adb, send, valid, report=None):
             time.sleep(CAPTURE_WARMUP)
             if proc.poll() is not None or not valid():
                 raise RuntimeError('probe unavailable')
-            send(reference)
+            send(reference, local_capture=True)
             raw, err = proc.communicate(timeout=3)
             if proc.returncode or b'xruns=0' not in err.splitlines() or not valid():
                 raise RuntimeError('probe failed')
@@ -153,6 +317,15 @@ def controller(rt):
         yield stub, pb
 
 
+def padded_audio(pcm, *, local_capture=False):
+    # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
+    # reference. Reserve margin for capture warmup, state checks and gRPC drain.
+    # Keep the live radio lead-in and tail exactly as before.
+    before, after = (6400, 3200) if local_capture else (11200, 4800)
+    data = bytes(before)+pcm+bytes(after)
+    return data + bytes(-len(data)%320)
+
+
 @contextmanager
 def transport(rt, valid):
     lab = rt/'voice-lab'
@@ -167,9 +340,8 @@ def transport(rt, valid):
     if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
     with controller(rt) as (stub, pb):
-        def inject(pcm):
-            data = bytes(11200)+pcm+bytes(4800)
-            data += bytes(-len(data)%320)
+        def inject(pcm, *, local_capture=False):
+            data = padded_audio(pcm, local_capture=local_capture)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
             stream_packets(stub.injectAudio, data,
                            lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)
@@ -184,27 +356,61 @@ def transport(rt, valid):
 def prepare_turn(rt, group, valid):
     """Check local capture during reception. The send button may still be disabled."""
     with transport(rt, valid) as (profile, command, adb, inject, idle, _, _):
-        xy = button(adb('exec-out','uiautomator','dump','/dev/tty'), group, local_check=True)
+        xy = None
+        for attempt in range(3):
+            if not valid():
+                raise RuntimeError('cancelled')
+            try:
+                xy = button(adb('exec-out','uiautomator','dump','/dev/tty'), group, local_check=True)
+                break
+            except (ET.ParseError, ValueError) as exc:
+                # Incoming-speech UI animation can briefly make uiautomator dump incomplete.
+                if (attempt < 2 and type(exc) is ET.ParseError) or (
+                        attempt < 2 and isinstance(exc, ValueError)
+                        and exc.args and isinstance(exc.args[0], str)
+                        and 'unpack' in exc.args[0]):
+                    time.sleep(0.4)
+                    continue
+                raise
         if not valid():
             raise RuntimeError('cancelled')
-        preflight(profile, command, adb, inject, idle)
+        for attempt in range(2):
+            report = {}
+            try:
+                preflight(profile, command, adb, inject, idle, report=report)
+                break
+            except ValueError as exc:
+                if (attempt == 0 and str(exc) == 'weak or mismatched probe'
+                        and valid()):
+                    print(
+                        f"Dot 本地自检波动（corr={report.get('correlation', 0):.2f} "
+                        f"head={report.get('head_ratio', 0):.2f} tail={report.get('tail_ratio', 0):.2f}）· 重测一次",
+                        flush=True,
+                    )
+                    time.sleep(0.5)
+                    continue
+                raise
         return (rt, group, valid, xy, time.monotonic())
 
 
-def transmit(rt, group, pcm, valid, *, prepared=None):
+def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
+    if trace:
+        trace.stage = TxStage.PCM
     if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
         raise ValueError('invalid PCM')
+    if trace:
+        trace.stage = TxStage.TRANSPORT
     with transport(rt, valid) as (profile, command, adb, inject, idle, stub, pb):
+        if trace:
+            trace.stage = TxStage.TURN
         if prepared is not None:
             root, channel, owner, (x,y), finished = prepared
             if root != rt or channel != group or owner is not valid or not valid():
                 raise RuntimeError('different turn')
-            if not 0 <= time.monotonic()-finished <= 8:
+            if not 0 <= time.monotonic()-finished <= PREPARED_TTL:
                 prepared = None
-        if prepared is None:
-            x,y = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
-        if b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus'):
-            raise ValueError('wrong activity')
+        if trace:
+            trace.stage = TxStage.TARGET
         def touch(pressure):
             stub.sendTouch(pb.TouchEvent(touches=[pb.Touch(x=x,y=y,identifier=0,
                            pressure=pressure)]),timeout=2)
@@ -212,25 +418,41 @@ def transmit(rt, group, pcm, valid, *, prepared=None):
             state = adb('shell','cmd appops get com.ifengyu.intercom RECORD_AUDIO')
             return any(b'RECORD_AUDIO: allow' in line and b'running' in line
                        for line in state.splitlines())
-        if not isolated_music(adb('shell','dumpsys audio')):
-            raise ValueError('audio route changed')
-        try:
-            if prepared is None:
+        if prepared is None:
+            x,y = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
+            if b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus'):
+                raise ValueError('wrong activity')
+            if not isolated_music(adb('shell','dumpsys audio')):
+                raise ValueError('audio route changed')
+            try:
+                if trace:
+                    trace.stage = TxStage.PROBE
                 preflight(profile, command, adb, inject, idle)
-        except Exception as exc:
-            reason = {'silent probe': '录音静音', 'weak or mismatched probe': '录音偏弱或不匹配',
-                      'unknown probe': '探针校验失败', 'incomplete probe': '录音不完整'}
-            print('回传自检未通过 · 未按对讲键 · '+reason.get(str(exc), type(exc).__name__), flush=True)
-            raise
+            except Exception as exc:
+                reason = {'silent probe': '录音静音', 'weak or mismatched probe': '录音偏弱或不匹配',
+                          'unknown probe': '探针校验失败', 'incomplete probe': '录音不完整'}
+                print('回传自检未通过 · 未按对讲键 · '+reason.get(str(exc), type(exc).__name__), flush=True)
+                raise
+        if trace:
+            trace.stage = TxStage.BASELINE
         if (button(adb('exec-out','uiautomator','dump','/dev/tty'), group) != (x,y)
                 or not isolated_music(adb('shell','dumpsys audio'))
                 or b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus')):
             raise ValueError('target changed')
         before = cache_files(adb)
+        floor = trace.floor if trace else None
         try:
-            hold(touch, recording, lambda: inject(pcm), valid)
+            if floor is not None:
+                hold(touch, recording, lambda: inject(pcm), valid, trace=trace,
+                     arm_floor=lambda: floor.arm(adb), verify_floor=lambda: floor.ready(adb))
+            elif trace:
+                hold(touch, recording, lambda: inject(pcm), valid, trace=trace)
+            else:
+                hold(touch, recording, lambda: inject(pcm), valid)
         finally:
-            if valid():
+            if floor is not None:
+                floor.close()
+            if valid() and (floor is None or trace.audio_requested):
                 try:
                     raw = new_clip(adb, before)
                     result = check_clip(rt, pcm, raw)
@@ -296,12 +518,20 @@ def check_clip(rt, pcm, raw):
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
+    # Verified 18s continuous zero-xrun sweet spot for CommVMInputV1 (20ms ALSA buffer):
+    # 200ms prefill (10 packets) then 20ms real-time pacing; larger bursts trigger pcm_readi I/O error.
+    prefill_packets = 10
 
     def packets():
         start = time.monotonic()
-        for i in range(0,len(data),320):
+        for idx, i in enumerate(range(0, len(data), 320)):
             if cancelled.is_set():
                 return
+            if idx >= prefill_packets:
+                due = start + (idx - prefill_packets) * 0.02
+                wait = due - time.monotonic()
+                if wait > 0 and cancelled.wait(wait):
+                    return
             yield make_packet(data[i:i+320])
         cancelled.wait(max(0, start + len(data)/16000 + .18 - time.monotonic()))
 

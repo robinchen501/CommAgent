@@ -37,6 +37,58 @@ class RadioTests(unittest.TestCase):
             hold(edges.append,lambda:bool(edges),lambda:1/0,lambda:True)
         self.assertEqual(edges,[200,0])
 
+    def test_diagnostics_distinguish_cancel_before_press_after_press_and_during_injection(self):
+        from radio_tx import TxStage, TxTrace
+        from unittest.mock import patch
+        trace = TxTrace(lambda: None)
+        with self.assertRaises(RuntimeError) as busy:
+            hold(self.fail, lambda:True, self.fail, lambda:True, trace=trace)
+        self.assertEqual(trace.stage, TxStage.BEFORE_PRESS)
+        self.assertIn('未请求按键', trace.failure(busy.exception))
+        self.assertFalse(trace.release_requested)
+
+        trace = TxTrace(lambda: 'same_group_new_press')
+        edges = []
+        checks = iter([True, True, True, False])
+        with self.assertRaises(RuntimeError) as stopped:
+            hold(edges.append, lambda:bool(edges), self.fail, lambda:next(checks), trace=trace)
+        self.assertEqual(trace.stage, TxStage.WARMUP)
+        self.assertEqual(edges, [200,0])
+        message = trace.failure(stopped.exception)
+        self.assertIn('不能确认是本机回显', message)
+        self.assertIn('未开始注入回复语音', message)
+        self.assertIn('松键请求已应答', message)
+
+        trace = TxTrace(lambda: 'sensitive-session-id')
+        edges = []
+        def failed_audio():
+            raise RuntimeError('sensitive-reply-text-or-file')
+        with patch('radio_tx.CAPTURE_WARMUP',0):
+            with self.assertRaises(RuntimeError) as failed:
+                hold(edges.append, lambda:bool(edges), failed_audio, lambda:True, trace=trace)
+        self.assertEqual(trace.stage, TxStage.INJECT)
+        self.assertEqual(edges, [200,0])
+        message = trace.failure(failed.exception)
+        self.assertIn('已请求注入回复，接收未确认', message)
+        self.assertNotIn('sensitive', message)
+
+    def test_diagnostics_do_not_interfere_with_release_or_mask_the_unknown_key_state(self):
+        from radio_tx import TxTrace
+        trace = TxTrace(lambda: (_ for _ in ()).throw(ValueError('sensitive-diagnostics')))
+        edges = []
+        def unknown_key(pressure):
+            edges.append(pressure)
+            if pressure == 200: raise TimeoutError('private-device-label')
+        with self.assertRaises(TimeoutError) as failed:
+            hold(unknown_key, lambda:False, self.fail, lambda:True, trace=trace)
+        self.assertEqual(edges, [200,0])
+        self.assertFalse(trace.press_ack)
+        message = trace.failure(failed.exception)
+        self.assertIn('按键请求已发出，未确认', message)
+        self.assertIn('松键请求已应答', message)
+        self.assertNotIn('private', message)
+        self.assertNotIn('sensitive', message)
+
     def test_group(self):
         xml = b'<hierarchy><node resource-id="com.ifengyu.intercom:id/title" text="A"/><node resource-id="com.ifengyu.intercom:id/ll_hold_on_to_speak" enabled="true" bounds="[10,20][50,60]"/></hierarchy>'
         self.assertEqual(button(xml,'A'),(30,40))
@@ -86,7 +138,12 @@ class RadioTests(unittest.TestCase):
         self.assertGreater(verify_capture(x,record(ref)),.99)
         weak = ref.copy()
         weak[:10] = 0
-        for bad in (b'', bytes(104100), record(weak), record(ref[::-1]), record(ref*.01)):
+        cut_tail = ref.copy()
+        cut_tail[-10:] = 0
+        report = {}
+        verify_capture(x, record(ref), report)
+        self.assertGreater(report['tail_ratio'], .99)
+        for bad in (b'', bytes(104100), record(weak), record(cut_tail), record(ref[::-1]), record(ref*.01)):
             with self.assertRaises(ValueError):
                 verify_capture(x,bad)
 
@@ -121,10 +178,36 @@ class RadioTests(unittest.TestCase):
             tx.transmit(rt,'A',bytes(1600),valid,prepared=ticket)
             probe.assert_not_called()
             hold.assert_called_once()
-            expired = ticket[:-1]+(time.monotonic()-9,)
+            expired = ticket[:-1]+(time.monotonic()-(tx.PREPARED_TTL+1),)
             tx.transmit(rt,'A',bytes(1600),valid,prepared=expired)
             probe.assert_called_once()
             self.assertEqual(hold.call_count,2)
+
+    def test_local_probe_keeps_full_reference_inside_recording_window(self):
+        import radio_tx as tx
+        pcm = b'x' * 72160
+        local = tx.padded_audio(pcm, local_capture=True)
+        self.assertEqual(len(local) % 320, 0)
+        self.assertEqual(local[6400:6400+len(pcm)], pcm)
+        self.assertLess(tx.CAPTURE_WARMUP + .15 + len(local)/16000 + .18, 5.8)
+        live = bytes(11200)+pcm+bytes(4800)
+        self.assertEqual(tx.padded_audio(pcm), live + bytes(-len(live)%320))
+
+    def test_capture_release_guard(self):
+        from unittest.mock import Mock, patch
+        import radio_tx as tx
+        idle = b'Output thread x\n  Sample rate: 48000 Hz\nInput thread scrcpy\n  Sample rate: 48000 Hz\n'
+        busy = idle + b'Input thread probe\n  Sample rate: 8000 Hz\n'
+        self.assertTrue(tx.capture_released(idle + b'Historical Thread Log\n' + busy))
+        self.assertFalse(tx.capture_released(busy))
+        self.assertFalse(tx.capture_released(b''))
+        self.assertFalse(tx.capture_released(idle+b'Input thread unknown\n'))
+        adb = Mock(side_effect=[busy, idle])
+        with patch.object(tx.time, 'sleep'):
+            tx.wait_capture_release(adb, lambda: True)
+        self.assertEqual(adb.call_count, 2)
+        with self.assertRaises(RuntimeError):
+            tx.wait_capture_release(adb, lambda: False)
 
     def test_early_probe_cannot_consume_app_ack(self):
         import hashlib
@@ -139,5 +222,7 @@ class RadioTests(unittest.TestCase):
             proc = launch.return_value.__enter__.return_value
             proc.poll.return_value = 1
             with self.assertRaisesRegex(RuntimeError, 'probe unavailable'):
-                tx.preflight(profile, ['adb'], lambda *args:tx.PROBE_SHA, self.fail, lambda:True)
+                def adb(*args):
+                    return tx.PROBE_SHA if 'sha256sum' in args else b'Output thread x'
+                tx.preflight(profile, ['adb'], adb, self.fail, lambda:True)
             self.assertEqual(launch.call_args.kwargs['stdin'], subprocess.DEVNULL)
