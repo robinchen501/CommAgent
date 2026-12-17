@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 
-from .radio_tx import transmit
+from .radio_tx import transmit, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
 from .reply_queue import replies, render
 
@@ -16,7 +16,7 @@ def digest(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def follow(rows, expected):
+def follow(rows, expected, on_match=None):
     turn = final = None
     matched = False
     for row in rows:
@@ -44,6 +44,8 @@ def follow(rows, expected):
                 if item['type'] != 'input_text' or digest(item['text']) != expected:
                     return
                 matched = True
+                if on_match:
+                    on_match()
             elif p['role'] == 'assistant' and p.get('phase') == 'final_answer':
                 if not matched or final or len(p['content']) != 1:
                     return
@@ -124,7 +126,16 @@ class Bridge:
             return time.monotonic() < deadline and self.valid(epoch, sid)
         def wait():
             try:
-                answer = follow(tail(path,mark,valid),fingerprint)
+                prepared = None
+                def prepare():
+                    nonlocal prepared
+                    if (self.rt/'reply-once').exists() and (self.rt/'reply-once.used').exists():
+                        raise RuntimeError('attempt spent')
+                    # The JSONL reader resumes at the same offset after the probe.
+                    start = time.monotonic()
+                    prepared = prepare_turn(self.rt, self.group, valid)
+                    print(f'回传自检通过 · 等待回复期间用时 {time.monotonic()-start:.2f} 秒', flush=True)
+                answer = follow(tail(path,mark,valid),fingerprint,prepare)
                 if not answer or not valid():
                     print('回传跳过 · 对话未匹配或已取消', flush=True)
                     return
@@ -137,7 +148,7 @@ class Bridge:
                 if self.plan.get('soften') is True:
                     raw = soften_pauses(raw)
                 if valid():
-                    self.ready = valid, prepare_pcm(raw)
+                    self.ready = valid, prepare_pcm(raw), prepared
             except Exception as exc:
                 print('回传已跳过 · '+type(exc).__name__,flush=True)
         self.worker = threading.Thread(target=wait,daemon=True)
@@ -147,7 +158,7 @@ class Bridge:
         if self.worker and self.worker.is_alive() and self.ready is None and time.monotonic()<self.until:
             return True
         if self.ready:
-            valid, pcm = self.ready
+            valid, pcm, prepared = self.ready
             self.ready = None
             if group != self.group or not valid():
                 return False
@@ -161,7 +172,7 @@ class Bridge:
                         except FileExistsError:
                             print('单次回传已用完 · 不再发射', flush=True)
                             return
-                    transmit(self.rt,group,pcm,valid)
+                    transmit(self.rt,group,pcm,valid,prepared=prepared)
                 except Exception as exc:
                     print('回传中止 · 不重发 · '+type(exc).__name__,flush=True)
                 finally:

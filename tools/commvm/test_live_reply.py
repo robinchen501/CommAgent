@@ -26,6 +26,9 @@ class LiveTests(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
+        probe = patch('commvm.live_reply.prepare_turn')
+        self.probe = probe.start()
+        self.addCleanup(probe.stop)
         self.rt = Path(d.name)
         self.path = self.rt/'chat.jsonl'
         self.path.write_text('old\n')
@@ -50,13 +53,28 @@ class LiveTests(unittest.TestCase):
             self.assertIsNone(follow(events()[1:], digest('测试')))
             self.assertIn('未见新一轮', log.call_args.args[0])
 
+    def test_probe_only_for_verified_user(self):
+        rows = events()
+        def feed():
+            yield from rows[:2]
+            self.probe.assert_called_once()
+            yield from rows[2:]
+        self.assertEqual(follow(feed(), digest('测试'), self.probe), '完成')
+        self.assertIsNone(follow(rows, digest('其他'), self.probe))
+        self.probe.assert_called_once()
+
+    def test_failed_probe_never_queues(self):
+        self.probe.side_effect = ValueError('silent probe')
+        self.prepare(ready=False)
+        self.assertFalse(self.bridge.busy('A'))
+
     def test_config_pin(self):
         data = json.dumps(self.plan).encode()
         (self.rt/'reply-plan.json').write_bytes(data)
         self.assertIsNone(load_bridge(self.rt,self.stop,self.monitor,'bad'))
         self.assertIsNotNone(load_bridge(self.rt,self.stop,self.monitor,hashlib.sha256(data).hexdigest()))
 
-    def prepare(self):
+    def prepare(self, ready=True):
         with patch('commvm.live_reply.rollout',return_value=self.path):
             self.bridge.begin('A',('A','sid',0))
         with self.path.open('a') as f:
@@ -65,7 +83,7 @@ class LiveTests(unittest.TestCase):
         with patch('commvm.live_reply.render',return_value=b'\x10\x27'*1600):
             self.bridge.submitted(digest('测试'))
             self.bridge.worker.join(2)
-        self.assertIsNotNone(self.bridge.ready)
+        self.assertEqual(self.bridge.ready is not None, ready)
 
     def test_cancel_before_send(self):
         self.prepare()
@@ -81,7 +99,8 @@ class LiveTests(unittest.TestCase):
     def test_half_duplex(self):
         self.prepare()
         entered = threading.Event()
-        def mock_send(rt,group,pcm,valid):
+        def mock_send(rt,group,pcm,valid,*,prepared):
+            self.assertIs(prepared, self.probe.return_value)
             self.assertEqual(group,'A')
             self.assertTrue(valid())
             self.assertEqual(int.from_bytes(pcm[:2],'little'),7079)
@@ -100,8 +119,8 @@ class LiveTests(unittest.TestCase):
     def test_single_attempt_even_after_timeout(self):
         (self.rt/'reply-once').touch()
         with patch('commvm.live_reply.transmit',side_effect=TimeoutError) as send:
-            for _ in range(2):
-                self.prepare()
+            for i in range(2):
+                self.prepare(ready=i == 0)
                 self.bridge.busy('A')
                 self.bridge.worker.join(2)
             send.assert_called_once()

@@ -96,3 +96,26 @@ class RadioTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'silent probe'):
                 radio_tx.transmit(MagicMock(),'A',bytes(1600),lambda:True)
             hold.assert_not_called()
+
+    def test_prepared_turn_is_scoped_and_expires(self):
+        from unittest.mock import patch, MagicMock
+        import radio_tx as tx
+        import time
+        valid = lambda: True
+        rt = MagicMock()
+        adb = MagicMock(return_value=b'com.ifengyu.intercom.ui.talk.TalkActivity')
+        with patch.object(tx,'transport') as transport, patch.object(tx,'button',return_value=(10,20)), \
+                patch.object(tx,'isolated_music',return_value=True), patch.object(tx,'hold') as hold, \
+                patch.object(tx,'preflight') as probe, patch.object(tx,'new_clip',side_effect=ValueError):
+            transport.return_value.__enter__.return_value = (None,None,adb,None,None,None,None)
+            ticket = (rt,'A',valid,(10,20),time.monotonic())
+            with self.assertRaises(RuntimeError):
+                tx.transmit(rt,'A',bytes(1600),lambda:True,prepared=ticket)
+            hold.assert_not_called()
+            tx.transmit(rt,'A',bytes(1600),valid,prepared=ticket)
+            probe.assert_not_called()
+            hold.assert_called_once()
+            expired = ticket[:-1]+(time.monotonic()-9,)
+            tx.transmit(rt,'A',bytes(1600),valid,prepared=expired)
+            probe.assert_called_once()
+            self.assertEqual(hold.call_count,2)

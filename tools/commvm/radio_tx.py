@@ -177,11 +177,28 @@ def transport(rt, valid):
         yield profile, command, adb, inject, idle, stub, pb
 
 
-def transmit(rt, group, pcm, valid):
+def prepare_turn(rt, group, valid):
+    """Run only the local capture while Codex is generating this turn."""
+    with transport(rt, valid) as (profile, command, adb, inject, idle, _, _):
+        xy = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
+        if not valid():
+            raise RuntimeError('cancelled')
+        preflight(profile, command, adb, inject, idle)
+        return (rt, group, valid, xy, time.monotonic())
+
+
+def transmit(rt, group, pcm, valid, *, prepared=None):
     if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
         raise ValueError('invalid PCM')
     with transport(rt, valid) as (profile, command, adb, inject, idle, stub, pb):
-        x,y = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
+        if prepared is not None:
+            root, channel, owner, (x,y), finished = prepared
+            if root != rt or channel != group or owner is not valid or not valid():
+                raise RuntimeError('different turn')
+            if not 0 <= time.monotonic()-finished <= 8:
+                prepared = None
+        if prepared is None:
+            x,y = button(adb('exec-out','uiautomator','dump','/dev/tty'), group)
         if b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus'):
             raise ValueError('wrong activity')
         def touch(pressure):
@@ -194,7 +211,8 @@ def transmit(rt, group, pcm, valid):
         if not isolated_music(adb('shell','dumpsys audio')):
             raise ValueError('audio route changed')
         try:
-            preflight(profile, command, adb, inject, idle)
+            if prepared is None:
+                preflight(profile, command, adb, inject, idle)
         except Exception as exc:
             reason = {'silent probe': '录音静音', 'weak or mismatched probe': '录音偏弱或不匹配',
                       'unknown probe': '探针校验失败', 'incomplete probe': '录音不完整'}
@@ -261,8 +279,12 @@ def check_clip(rt, pcm, raw):
     if np.abs(np.frombuffer(audio, '<i2').astype(int)).max() < 330:
         return '小米录音近静音'
     try:
-        score = compare_audio(pcm, audio)
+        report = {}
+        score = compare_audio(pcm, audio, report)
     except ValueError:
+        if (report.get('correlation', 0) >= .85 and report['gain'] >= .1
+                and report['head_ratio'] < .7):
+            return f"小米录音匹配原句，但句首偏弱（相对增益 {report['head_ratio']:.2f}）"
         return '小米录音与原句匹配不足'
     return f'小米录音匹配原句（相关系数 {score:.3f}）'
 
