@@ -3,6 +3,7 @@ import argparse
 import array
 import base64
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,7 +29,7 @@ VOLCENGINE_RESOURCE_ID = "seed-tts-2.0"
 DEFAULT_KEY_FILE = Path(__file__).resolve().parent.parent.parent / ".ptt-runtime" / "volcengine-api-key.private.txt"
 
 
-def _normalize_pcm(raw):
+def _normalize_pcm(raw, *, compress=False):
     if not raw or len(raw) % 2 != 0:
         raise ValueError('short conversion')
     frames = len(raw) // 2
@@ -38,7 +39,14 @@ def _normalize_pcm(raw):
     peak = max(map(abs, samples))
     if peak < 100:
         raise ValueError('silent output')
-    if peak > 14000:
+    if compress:
+        # Gentle radio speech DRC: lift soft consonants/breaths above Xiaomi AMR-NB VAD/DTX threshold
+        # while strictly capping peak at 14000 (zero clipping).
+        drive = 2.0
+        norm = 14000.0 / math.tanh(drive)
+        inv_peak = drive / peak
+        raw = array.array('h', (round(math.tanh(v * inv_peak) * norm) for v in samples)).tobytes()
+    elif peak > 14000:
         raw = array.array('h', (round(v * 14000 / peak) for v in samples)).tobytes()
     return bytes(3200) + raw + bytes(4000)
 
@@ -100,7 +108,7 @@ def render_volcengine(text, speaker, api_key, *, timeout=20, opener=None):
                 break
     if not completed or not audio:
         raise RuntimeError("incomplete volcengine stream")
-    return _normalize_pcm(bytes(audio))
+    return _normalize_pcm(bytes(audio), compress=True)
 
 
 def render_local(text, voice="Tingting", rate=180):

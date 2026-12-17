@@ -70,10 +70,10 @@ class ManualDotTests(unittest.TestCase):
 
     def test_long_reply_splits_and_transmits_sequentially(self):
         from commvm.manual_dot import split_for_ptt
-        long_text = ('第一段测试新闻内容。' * 4) + ('第二段测试新闻内容。' * 4)  # 80 chars
+        long_text = ('第一段测试新闻内容。' * 20) + ('第二段测试新闻内容。' * 20)  # 400 chars
         chunks = split_for_ptt(long_text)
         self.assertEqual(len(chunks), 2)
-        self.assertTrue(all(len(c) <= 45 and c.endswith('。') for c in chunks))
+        self.assertTrue(all(len(c) <= 260 and c.endswith('。') for c in chunks))
         nonce = self.begin()
         self.ack(nonce)
         self.send(nonce, text=long_text)

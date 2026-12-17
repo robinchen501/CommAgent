@@ -18,7 +18,7 @@ from .reply_queue import ALL_VOICES, render
 
 REVIEW_SECONDS = 90
 MAX_PLAIN_TEXT = 1000
-PTT_CHUNK_CHARS = 45
+PTT_CHUNK_CHARS = 260
 
 
 def group_name(value):
