@@ -1267,12 +1267,14 @@ final class TestSession: ObservableObject {
         let mode = dotMode
         dotReader = Task { @MainActor [weak self] in
             var gate = DotFinalGate(question)
+            var budget = DotRenderBudget()
+            var reportedWait = false
             while !Task.isCancelled, Date() < ticket.until {
                 try? await Task.sleep(for: .milliseconds(550))
                 guard !Task.isCancelled, let self, self.manualDotTurn == ticket,
                       self.manualDotRunning, !self.stopping, self.dotMode == mode else { return }
                 do {
-                    guard target.isFocused, target.app.isActive else { throw DotSurface.Failure.moved }
+                    guard target.isFocused, target.app.isActive else { throw DotSurface.Failure.focus }
                     let row = try surface.read(target.field)
                     if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil) {
                         guard target.isFocused, target.app.isActive, self.manualDotTurn == ticket,
@@ -1285,11 +1287,21 @@ final class TestSession: ObservableObject {
                         }
                         return
                     }
-                    if let row, row.0 != gate.question || ManualDotText.selected(row.1) == nil {
-                        throw DotSurface.Failure.ambiguous
+                    if let row {
+                        guard row.0 == gate.question else { throw DotSurface.Failure.mismatch }
+                        guard ManualDotText.selected(row.1) != nil else { throw DotSurface.Failure.unsupported }
                     }
                 } catch {
-                    self.manualDotStatus = "窗口或回复无法核对，已停止提取。可手动粘贴确认"
+                    let failure = error as? DotSurface.Failure ?? .ambiguous
+                    if budget.retry(failure) {
+                        gate = DotFinalGate(question)
+                        if !reportedWait {
+                            self.log("Dot 消息区域更新中 · 等待结构稳定")
+                            reportedWait = true
+                        }
+                        continue
+                    }
+                    self.manualDotStatus = "Dot 已停止提取 · " + failure.rawValue + "。可手动粘贴确认"
                     self.log(self.manualDotStatus)
                     return
                 }

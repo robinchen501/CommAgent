@@ -4,6 +4,12 @@ import ApplicationServices
 @main
 struct ManualDotTests {
     @MainActor static func main() {
+        var budget = DotRenderBudget()
+        for reason: DotSurface.Failure in [.sender, .extra, .focus, .mismatch, .anchorLost, .ambiguous, .moved, .unsupported] {
+            precondition(!budget.retry(reason))
+        }
+        for _ in 0..<10 { precondition(budget.retry(.rendering)) }
+        precondition(!budget.retry(.rendering))
         let unrelated = AXUIElementCreateSystemWide()
         do {
             let empty = try DotSurface.dotPair([])

@@ -194,6 +194,15 @@ enum DotReplyMode: String, CaseIterable {
     case automatic = "自动提取并回传"
 }
 
+struct DotRenderBudget {
+    private var remaining = 10
+    mutating func retry(_ failure: DotSurface.Failure) -> Bool {
+        guard failure == .rendering, remaining > 0 else { return false }
+        remaining -= 1
+        return true
+    }
+}
+
 struct DotFinalGate {
     let question: String
     private var previous: String?
@@ -297,8 +306,10 @@ struct DotSurface {
         guard isRow(node), has(node, "self") == user, wrap.count == 1,
               has(wrap[0], "message-bubble-wrap") else { throw Failure.ambiguous }
         let pair = kids(wrap[0])
-        guard pair.count == 2, has(pair[1], "message-content-stack"),
-              (user ? ["你","You"] : ["dot"]).contains(heading(pair[0])) else { throw Failure.ambiguous }
+        guard pair.count == 2, has(pair[1], "message-content-stack") else { throw Failure.ambiguous }
+        let sender = heading(pair[0])
+        guard !sender.isEmpty else { throw Failure.rendering }
+        guard (user ? ["你","You"] : ["dot"]).contains(sender) else { throw Failure.sender }
         var body = pair[1]
         for name in ["message-content", "message-body"] {
             let children = kids(body)
@@ -325,17 +336,29 @@ struct DotSurface {
     func readDot(_ editor: AXUIElement) throws -> (String,String)? {
         guard let (list, footer) = Self.dotList(editor), CFEqual(list, stream) else { throw Failure.moved }
         let all = Self.kids(list)
-        guard let i = all.lastIndex(where: { CFEqual($0, anchor) }) else { throw Failure.moved }
+        guard let i = all.lastIndex(where: { CFEqual($0, anchor) }) else { throw Failure.anchorLost }
         if Self.busy(footer) { return nil }
         var rows = [AXUIElement]()
+        var rendering = false
         for node in all[(i+1)...] {
             let kind = Self.str(node, "AXSubrole")
             if kind == "AXTimeGroup" { continue }
             if kind == "AXApplicationStatus" && Self.kids(node).isEmpty { continue }
-            guard Self.isRow(node) else { throw Failure.ambiguous }
+            guard Self.isRow(node) else {
+                rendering = true
+                continue
+            }
             rows.append(node)
+            guard rows.count <= 2 else { throw Failure.extra }
+            guard Self.has(node, "self") == (rows.count == 1) else { throw Failure.ambiguous }
         }
-        return try Self.dotPair(rows)
+        if rendering { throw Failure.rendering }
+        do {
+            return try Self.dotPair(rows)
+        } catch Failure.ambiguous {
+            // A streaming bubble can acquire its heading and actions in separate AX updates.
+            throw Failure.rendering
+        }
     }
 
     enum CaptureFailure: String, Error {
@@ -374,7 +397,17 @@ struct DotSurface {
         }
         return text
     }
-    enum Failure: Error { case moved, ambiguous }
+    enum Failure: String, Error {
+        case moved = "对话区域已变化"
+        case anchorLost = "上一轮消息定位已失效"
+        case ambiguous = "消息结构或身份无法核对"
+        case rendering = "消息或操作栏尚未稳定"
+        case sender = "消息发送者不符"
+        case extra = "出现额外消息"
+        case focus = "原输入框失焦"
+        case mismatch = "提问与本轮提交不符"
+        case unsupported = "回复为空、超长或包含不支持的字符"
+    }
     func read(_ editor: AXUIElement) throws -> (String,String)? {
         if Self.has(stream, "message-list") { return try readDot(editor) }
         guard let current = Self.region(editor, checkIdle: false), CFEqual(current,stream) else { throw Failure.moved }
