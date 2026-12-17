@@ -3,7 +3,7 @@ import base64
 import hashlib
 import json
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import secrets
 import threading
@@ -71,6 +71,8 @@ class Review:
     valid: Callable[[], bool]
     submitted: bool = False
     probe: Future = None
+    sent_texts: set = field(default_factory=set)
+    followup_count: int = 0
 
 
 class ManualDotBridge(Bridge):
@@ -185,10 +187,19 @@ class ManualDotBridge(Bridge):
         parts = message.split(':', 3)
         if not turn or len(parts) != 4 or parts[1] != turn.nonce:
             return
-        # Consume at most once before synthesis; no retry after any result.
-        self.review = None
-        self.announced = False
-        if not turn.submitted or parts[2] != 'final' or group != turn.group or not turn.valid():
+        kind = parts[2]
+        if kind not in ('final', 'followup'):
+            self.cancel()
+            return
+        if kind == 'final':
+            # Final is single-use; followup may append subsequent Dot bubbles for the same verified turn.
+            if turn.sent_texts:
+                return
+            self.announced = False
+        else:
+            if not turn.sent_texts or turn.followup_count >= 3:
+                return
+        if not turn.submitted or group != turn.group or not turn.valid():
             self.cancel()
             return
         try:
@@ -199,8 +210,15 @@ class ManualDotBridge(Bridge):
                 raise ValueError('invalid selected text')
         except (ValueError, UnicodeError):
             print('Dot 回传已跳过 · 文本无效，不重发', flush=True)
-            self.cancel()
+            if kind == 'final':
+                self.cancel()
             return
+        if text in turn.sent_texts:
+            return
+        turn.sent_texts.add(text)
+        if kind == 'followup':
+            turn.followup_count += 1
+            self.deadline = max(self.deadline, time.monotonic() + 45)
 
         valid = turn.valid
 
@@ -219,8 +237,10 @@ class ManualDotBridge(Bridge):
             stage = '开麦前：复核本轮来源'
             try:
                 check_source()
-                if turn.probe is not None:
+                if kind == 'final' and turn.probe is not None:
                     print(f'Dot 收到最终回复 · 按键后 {time.monotonic()-valid.dot_started:.2f} 秒', flush=True)
+                elif kind == 'followup':
+                    print(f'Dot 收到第 {turn.followup_count + 1} 条后续回复 · 正在合成', flush=True)
                 stage = '开麦前：本机合成'
                 chunks = split_for_ptt(text)
                 pcms = [synth(c) for c in chunks]
@@ -228,10 +248,23 @@ class ManualDotBridge(Bridge):
                     print(f'Dot 长回复已分为 {len(pcms)} 段连续播报（共 {len(text)} 字）', flush=True)
                 stage = '开麦前：复核本轮来源'
                 check_source()
+                # If this is a follow-up bubble and a previous bubble is still transmitting or queued,
+                # append directly to pending_chunks so it plays seamlessly right after.
+                if kind == 'followup':
+                    with self.lock:
+                        still_playing = (
+                            self.ready is not None
+                            or bool(self.pending_chunks)
+                            or self.until == float('inf')
+                            or (self.chunk_worker is not None and self.chunk_worker.is_alive())
+                        )
+                        if valid() and still_playing:
+                            self.pending_chunks.extend((valid, check_source, p, turn.group) for p in pcms)
+                            return
                 # Same preflight and exclusive local capture as existing replies.
                 # Never hold PTT or silence incoming events while just preparing.
                 stage = '开麦前：本地录音自检'
-                if turn.probe is None:
+                if kind == 'followup' or turn.probe is None:
                     prepared = prepare_turn(self.rt, turn.group, valid)
                 else:
                     prepared = turn.probe.result(timeout=15)
@@ -239,8 +272,11 @@ class ManualDotBridge(Bridge):
                     print(f'Dot 合成和自检完成 · 按键后 {time.monotonic()-valid.dot_started:.2f} 秒', flush=True)
                 with self.lock:
                     if valid():
-                        self.pending_chunks = [(valid, check_source, p, turn.group) for p in pcms[1:]]
-                        self.ready = valid, check_source, pcms[0], prepared
+                        if kind == 'followup' and (self.ready is not None or self.pending_chunks or self.until == float('inf')):
+                            self.pending_chunks.extend((valid, check_source, p, turn.group) for p in pcms)
+                        else:
+                            self.pending_chunks = [(valid, check_source, p, turn.group) for p in pcms[1:]]
+                            self.ready = valid, check_source, pcms[0], prepared
             except Exception as exc:
                 print(f'Dot 回传已跳过 · {stage} · 未请求按键 · {error_detail(exc)} · 不重发', flush=True)
 

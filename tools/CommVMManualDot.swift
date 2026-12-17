@@ -73,6 +73,11 @@ struct ManualDotTicket: Equatable {
         guard confirmed, at < until, let value = ManualDotText.selected(draft) else { return nil }
         return "DOT_SEND:\(nonce):final:\(Data(value.utf8).base64EncodedString())\n"
     }
+
+    func followUpCommand(_ draft: String, confirmed: Bool, at: Date = Date()) -> String? {
+        guard confirmed, at < until, let value = ManualDotText.selected(draft) else { return nil }
+        return "DOT_SEND:\(nonce):followup:\(Data(value.utf8).base64EncodedString())\n"
+    }
 }
 
 /// One application-owned AXStringForRange read bracketed by coherent metadata.
@@ -228,6 +233,9 @@ struct DotFinalGate {
     private var previous: String?
     private var interimSeenAt: Date?
     private(set) var waitingAfterInterim = false
+    private var emittedCount = 0
+    private var lastEmitted: String?
+    var emittedAny: Bool { emittedCount > 0 }
     init(_ question: String) { self.question = question.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     static func isInterim(_ raw: String) -> Bool {
@@ -240,14 +248,15 @@ struct DotFinalGate {
             "我看看", "来看看", "去看看", "看一下", "看下", "先看看", "先看",
             "我来查", "我去查", "来查", "去查", "先查", "查一下", "查一查", "查下", "查查看",
             "帮你查", "给你查", "为你查", "马上查", "马上看", "马上帮",
+            "再试", "试一下", "试试", "先试", "测一下", "连接一下", "重连",
             "正在查", "正在搜", "正在看", "正在找", "正在获取", "正在处理", "正在整理", "正在检索",
             "查询中", "搜索中", "搜一下", "搜一搜", "搜下", "来搜", "去搜", "找一下", "找一找",
-            "let me check", "let me look", "let me search", "one moment",
-            "checking", "searching", "looking up", "hold on", "just a moment",
+            "let me check", "let me look", "let me search", "let me try", "one moment",
+            "checking", "searching", "looking up", "trying again", "hold on", "just a moment",
         ]
         if markers.contains(where: { lower.contains($0) }) { return true }
         let starts = ["我先", "先按", "先帮", "先给", "先为你"]
-        let ends = ["查。", "查", "看。", "看", "搜。", "搜", "找。", "找"]
+        let ends = ["查。", "查", "看。", "看", "搜。", "搜", "找。", "找", "试。", "试"]
         return starts.contains(where: { text.hasPrefix($0) }) && ends.contains(where: { text.hasSuffix($0) })
     }
 
@@ -271,6 +280,21 @@ struct DotFinalGate {
             previous = nil
             return nil
         }
+        if emittedCount > 0 {
+            waitingAfterInterim = false
+            guard assistantCount > emittedCount, text != lastEmitted else {
+                previous = nil
+                return nil
+            }
+            if previous == text {
+                emittedCount = assistantCount
+                lastEmitted = text
+                previous = nil
+                return text
+            }
+            previous = text
+            return nil
+        }
         if assistantCount <= 1, Self.isInterim(text) {
             if interimSeenAt == nil { interimSeenAt = now }
             if now.timeIntervalSince(interimSeenAt!) < 30.0 {
@@ -281,8 +305,14 @@ struct DotFinalGate {
         } else {
             waitingAfterInterim = false
         }
-        defer { previous = text }
-        return previous == text ? text : nil
+        if previous == text {
+            emittedCount = max(1, assistantCount)
+            lastEmitted = text
+            previous = nil
+            return text
+        }
+        previous = text
+        return nil
     }
 }
 

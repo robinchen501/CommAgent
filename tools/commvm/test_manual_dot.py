@@ -220,6 +220,31 @@ class ManualDotTests(unittest.TestCase):
         self.assertFalse(self.bridge.busy('A'))
         self.tx.assert_called_once()
 
+    def test_followup_bubble_plays_after_final_and_rejects_duplicates(self):
+        nonce = self.begin(701)
+        self.ack(nonce)
+        # Followup before final is ignored.
+        self.send(nonce, '提前后续', phase='followup')
+        self.assertIsNone(self.bridge.worker)
+        # Send first bubble (final).
+        self.send(nonce, '第一条回复。')
+        self.join_worker()
+        self.assertTrue(self.bridge.busy('A'))
+        self.join_worker()
+        self.assertEqual(self.tx.call_count, 1)
+        # Duplicate followup with same text is ignored.
+        self.bridge.until = 0
+        self.send(nonce, '第一条回复。', phase='followup')
+        self.assertFalse(self.bridge.busy('A'))
+        self.assertEqual(self.tx.call_count, 1)
+        # New second bubble (followup) plays cleanly.
+        self.send(nonce, '第二条详细结果。', phase='followup')
+        self.join_worker()
+        self.assertTrue(self.bridge.busy('A'))
+        self.join_worker()
+        self.assertEqual(self.tx.call_count, 2)
+        self.assertEqual(self.render.call_args_list[-1].args[0], '第二条详细结果。')
+
     def test_no_press_no_submit_wrong_group_or_automatic_fallback(self):
         self.bridge.begin('A', None)
         self.ack('0'*32)

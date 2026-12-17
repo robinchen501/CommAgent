@@ -210,6 +210,7 @@ struct ManualDotTests {
     private static func testInterimGate() {
         precondition(DotFinalGate.isInterim("稍等，我看看今天有哪些值得关注的新闻。"))
         precondition(DotFinalGate.isInterim("我先按你之前问过的广州来查。"))
+        precondition(DotFinalGate.isInterim("好，我再试一次。"))
         precondition(DotFinalGate.isInterim("好的，马上帮你查一下。"))
         precondition(!DotFinalGate.isInterim("今天广州阴，约十四度，傍晚可能有阵雨。"))
         precondition(!DotFinalGate.isInterim("好的，已经记下了。"))
@@ -229,5 +230,17 @@ struct ManualDotTests {
         precondition(!gate.waitingAfterInterim)
         precondition(gate.observe(user: "给我播放一下今天的天气吧。", answer: weather,
                                   complete: true, assistantCount: 2, maxChars: 300, now: t0.addingTimeInterval(4)) == weather)
+        // Follow-up bubble even after an emitted first bubble: emit once stable when assistantCount increases.
+        var multi = DotFinalGate("你看看能连吗?")
+        let b1 = "收到，开始执行。"
+        let b2 = "刚试了，Mac mini 在我这边仍显示离线，可以在设备里点重试连接。"
+        precondition(multi.observe(user: "你看看能连吗?", answer: b1, complete: true, assistantCount: 1, maxChars: 300, now: t0) == nil)
+        precondition(multi.observe(user: "你看看能连吗?", answer: b1, complete: true, assistantCount: 1, maxChars: 300, now: t0.addingTimeInterval(1)) == b1)
+        precondition(multi.emittedAny)
+        // Same bubble must not emit again.
+        precondition(multi.observe(user: "你看看能连吗?", answer: b1, complete: true, assistantCount: 1, maxChars: 300, now: t0.addingTimeInterval(2)) == nil)
+        // New second bubble arrives: stabilizes and emits!
+        precondition(multi.observe(user: "你看看能连吗?", answer: b2, complete: true, assistantCount: 2, maxChars: 300, now: t0.addingTimeInterval(4)) == nil)
+        precondition(multi.observe(user: "你看看能连吗?", answer: b2, complete: true, assistantCount: 2, maxChars: 300, now: t0.addingTimeInterval(5)) == b2)
     }
 }

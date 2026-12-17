@@ -1302,24 +1302,28 @@ final class TestSession: ObservableObject {
             var budget = DotRenderBudget(remaining: 25)
             var reportedWait = false
             var reportedInterim = false
-            while !Task.isCancelled, Date() < ticket.until {
+            var followUpUntil = ticket.until
+            while !Task.isCancelled, Date() < min(ticket.until, followUpUntil) {
                 try? await Task.sleep(for: .milliseconds(550))
                 guard !Task.isCancelled, let self, self.manualDotTurn == ticket,
                       self.manualDotRunning, !self.stopping, self.effectiveDotMode == mode else { return }
                 do {
-                    guard target.isFocused, target.app.isActive else { throw DotSurface.Failure.focus }
+                    guard self.matchesDotList(target) else { throw DotSurface.Failure.moved }
                     let row = try surface.readWithCount(target.field)
+                    let wasEmitted = gate.emittedAny
                     if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil,
                                                assistantCount: row?.2 ?? 1, maxChars: maxChars) {
-                        guard target.isFocused, target.app.isActive, self.manualDotTurn == ticket,
+                        guard self.matchesDotList(target), self.manualDotTurn == ticket,
                               Date() < ticket.until, !Task.isCancelled else { return }
                         if mode == .automatic {
-                            self.returnDotReply(text, confirmed: true)
+                            self.returnDotReply(text, confirmed: true, keepWatching: true, followUp: wasEmitted)
+                            followUpUntil = min(ticket.until, Date().addingTimeInterval(wasEmitted ? 35 : 45))
+                            continue
                         } else {
                             self.extractedDotReply = text
                             self.manualDotStatus = "已提取本轮回复，请核对群名和全文后确认"
+                            return
                         }
-                        return
                     }
                     if gate.waitingAfterInterim && !reportedInterim {
                         reportedInterim = true
@@ -1333,17 +1337,25 @@ final class TestSession: ObservableObject {
                 } catch {
                     let failure = error as? DotSurface.Failure ?? .ambiguous
                     if budget.retry(failure) {
-                        gate = DotFinalGate(question)
+                        if !gate.emittedAny {
+                            gate = DotFinalGate(question)
+                        }
                         if !reportedWait {
                             self.log("Dot 消息区域更新中 · 等待结构稳定")
                             reportedWait = true
                         }
                         continue
                     }
+                    if gate.emittedAny {
+                        return
+                    }
                     self.manualDotStatus = "Dot 已停止提取 · " + failure.rawValue + "。可手动粘贴确认"
                     self.log(self.manualDotStatus)
                     return
                 }
+            }
+            if !Task.isCancelled, let self, self.manualDotTurn == ticket, gate.emittedAny {
+                self.manualDotTurn = nil
             }
         }
     }
@@ -2007,17 +2019,25 @@ final class TestSession: ObservableObject {
         manualDotStatus = "本轮已放弃"
     }
 
-    func returnDotReply(_ draft: String, confirmed: Bool) {
+    func returnDotReply(_ draft: String, confirmed: Bool, keepWatching: Bool = false, followUp: Bool = false) {
         guard manualDotRunning, running, !stopping, !handsFreeActive, !preparingDoubao,
               let directInput, let turn = manualDotTurn, turn.group == activeDotGroup,
-              let command = turn.command(draft, confirmed: confirmed) else {
-            manualDotStatus = "没有可回传的已确认轮次，可仅试听"
+              let command = (followUp
+                             ? turn.followUpCommand(draft, confirmed: confirmed)
+                             : turn.command(draft, confirmed: confirmed)) else {
+            if !followUp {
+                manualDotStatus = "没有可回传的已确认轮次，可仅试听"
+            }
             return
         }
-        clearManualDotReview()  // Cannot requeue on click, error, or uncertain send.
+        if !keepWatching {
+            clearManualDotReview()  // Cannot requeue on click, error, or uncertain send.
+        }
         do {
             try directInput.write(contentsOf: Data(command.utf8))
-            manualDotStatus = "已交给 CommVM 自检；不是实体机接收确认。失败不重发。"
+            manualDotStatus = followUp
+                ? "Dot 收到后续回复 · 已加入播报队列"
+                : "已交给 CommVM 自检；不是实体机接收确认。失败不重发。"
         } catch {
             manualDotStatus = "回传请求未能写入，已取消"
         }
@@ -2161,8 +2181,28 @@ final class TestSession: ObservableObject {
                 }
             }
             let focused: Bool
-            if self.manualDotRunning { focused = target.isFocused && self.matchesDotList(target) }
-            else { focused = await target.activate() }
+            if self.manualDotRunning {
+                var ok = target.isFocused && self.matchesDotList(target)
+                if !ok {
+                    let activated = await target.activate()
+                    ok = activated && target.isFocused && self.matchesDotList(target)
+                }
+                if !ok, self.dotList != nil, !Task.isCancelled, !self.stopping,
+                   let reopened = await TypingTarget.openDot(),
+                   let (newList, _) = DotSurface.dotList(reopened.field) {
+                    target = reopened
+                    self.typingTarget = reopened
+                    self.dotList = newList
+                    self.nativeSegments.removeAll()
+                    self.lastNativeEdit = nil
+                    self.handsFreeRetryText = nil
+                    self.log("已自动切回 Dot 输入框")
+                    ok = reopened.isFocused
+                }
+                focused = ok
+            } else {
+                focused = await target.activate()
+            }
             if !self.manualDotRunning, !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping {
                 if let recovered = await target.recoverComposer(), recovered.isFocused,
                    !Task.isCancelled, !self.stopping {
