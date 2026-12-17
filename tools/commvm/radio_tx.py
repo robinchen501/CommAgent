@@ -132,6 +132,8 @@ def button(xml, group, *, local_check=False):
 
 # AppOps can become active before the microphone actually consumes PCM.
 CAPTURE_WARMUP = .30
+# Keep a passed local loopback probe valid across Dot tool calls + cloud TTS.
+PREPARED_TTL = 45
 
 
 def hold(touch, recording, inject, valid, timeout=2, *, trace=None, arm_floor=None, verify_floor=None):
@@ -390,7 +392,7 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
             root, channel, owner, (x,y), finished = prepared
             if root != rt or channel != group or owner is not valid or not valid():
                 raise RuntimeError('different turn')
-            if not 0 <= time.monotonic()-finished <= 8:
+            if not 0 <= time.monotonic()-finished <= PREPARED_TTL:
                 prepared = None
         if trace:
             trace.stage = TxStage.TARGET

@@ -178,7 +178,7 @@ class RadioTests(unittest.TestCase):
             tx.transmit(rt,'A',bytes(1600),valid,prepared=ticket)
             probe.assert_not_called()
             hold.assert_called_once()
-            expired = ticket[:-1]+(time.monotonic()-9,)
+            expired = ticket[:-1]+(time.monotonic()-(tx.PREPARED_TTL+1),)
             tx.transmit(rt,'A',bytes(1600),valid,prepared=expired)
             probe.assert_called_once()
             self.assertEqual(hold.call_count,2)
