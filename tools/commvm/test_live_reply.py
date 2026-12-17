@@ -92,6 +92,15 @@ class LiveTests(unittest.TestCase):
             self.assertFalse(send.call_args.args[-1]())
             send.assert_called_once()
 
+    def test_single_attempt_even_after_timeout(self):
+        (self.rt/'reply-once').touch()
+        with patch('commvm.live_reply.transmit',side_effect=TimeoutError) as send:
+            for _ in range(2):
+                self.prepare()
+                self.bridge.busy('A')
+                self.bridge.worker.join(2)
+            send.assert_called_once()
+
     def test_stop_after_render(self):
         self.prepare()
         self.stop.set()

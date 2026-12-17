@@ -74,16 +74,22 @@ REFERENCE_SHA = '5ad312029a30f0a52192ee8af68009338fa7ddcd377bd53e0be2b3a71ffbdf9
 
 
 def verify_capture(reference, capture, report=None):
-    import numpy as np
     if len(capture) != 8100 + 96000:
         raise ValueError('incomplete probe')
+    return compare_audio(reference, capture[8100:], report)
+
+
+def compare_audio(reference, audio, report=None):
+    import numpy as np
+    if len(audio) < len(reference):
+        raise ValueError('short clip')
     def envelope(data):
         samples = np.frombuffer(data, '<i2').astype(float)
         return samples[:len(samples)//160*160].reshape(-1,160).std(axis=1)
     ref = envelope(reference)
-    actual = envelope(capture[8100:])
+    actual = envelope(audio)
     if report is not None:
-        report['peak'] = int(np.abs(np.frombuffer(capture[8100:], '<i2').astype(int)).max())
+        report['peak'] = int(np.abs(np.frombuffer(audio, '<i2').astype(int)).max())
     if actual.max() < 330 or ref.max() < 330:
         raise ValueError('silent probe')
     windows = np.lib.stride_tricks.sliding_window_view(actual, len(ref))
@@ -127,7 +133,7 @@ def preflight(profile, command, adb, send, valid, report=None):
 
 
 @contextmanager
-def transport(rt, valid):
+def controller(rt):
     import grpc
     sys.path.insert(0, str(rt/'grpc_gen'))
     try:
@@ -135,6 +141,17 @@ def transport(rt, valid):
         import emulator_controller_pb2_grpc as rpc
     finally:
         sys.path.pop(0)
+    profile = rt/'voice-lab/tx-profile'
+    cert = (profile/'cert').read_bytes()
+    creds = grpc.ssl_channel_credentials(cert, (profile/'key').read_bytes(), cert)
+    with grpc.secure_channel('127.0.0.1:8568', creds, options=[('grpc.enable_retries',0)]) as ch:
+        grpc.channel_ready_future(ch).result(timeout=3)
+        stub = rpc.EmulatorControllerStub(ch)
+        yield stub, pb
+
+
+@contextmanager
+def transport(rt, valid):
     lab = rt/'voice-lab'
     # Bind the exact isolated instance, never auto-pick the first connected device.
     profile = lab/'tx-profile'
@@ -145,11 +162,7 @@ def transport(rt, valid):
         raise ValueError('wrong AVD')
     if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
-    cert = (profile/'cert').read_bytes()
-    creds = grpc.ssl_channel_credentials(cert, (profile/'key').read_bytes(), cert)
-    with grpc.secure_channel('127.0.0.1:8568', creds, options=[('grpc.enable_retries',0)]) as ch:
-        grpc.channel_ready_future(ch).result(timeout=3)
-        stub = rpc.EmulatorControllerStub(ch)
+    with controller(rt) as (stub, pb):
         def inject(pcm):
             data = bytes(11200)+pcm+bytes(4800)
             data += bytes(-len(data)%320)
@@ -191,7 +204,68 @@ def transmit(rt, group, pcm, valid):
                 or not isolated_music(adb('shell','dumpsys audio'))
                 or b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus')):
             raise ValueError('target changed')
-        hold(touch, recording, lambda: inject(pcm), valid)
+        before = cache_files(adb)
+        try:
+            hold(touch, recording, lambda: inject(pcm), valid)
+        finally:
+            if valid():
+                try:
+                    raw = new_clip(adb, before)
+                    result = check_clip(rt, pcm, raw)
+                except Exception:
+                    result = '缓存无法确认'
+                print('CommVM 回传 · '+result+' · 未验证实体接收', flush=True)
+
+
+CACHE = '/sdcard/Android/data/com.ifengyu.intercom/cache/speech'
+
+
+def cache_files(adb):
+    return set(adb('shell', 'ls', '-1', CACHE).splitlines())
+
+
+def new_clip(adb, before):
+    for _ in range(5):
+        time.sleep(.25)
+        added = cache_files(adb) - before
+        if added:
+            break
+    name, = added
+    if not re.fullmatch(rb'[0-9]+', name):
+        raise ValueError('unexpected cache name')
+    def read():
+        return adb('exec-out', 'cat', CACHE+'/'+name.decode('ascii'))
+    raw = read()
+    time.sleep(.5)
+    if not raw or raw != read() or cache_files(adb)-before != added:
+        raise ValueError('unstable cache')
+    return raw
+
+
+def check_clip(rt, pcm, raw):
+    import tempfile
+    import wave
+    from pathlib import Path
+    import numpy as np
+    with tempfile.TemporaryDirectory() as folder:
+        src, dst = Path(folder)/'clip.amr', Path(folder)/'clip.wav'
+        header = b'#!AMR\n'
+        src.write_bytes(raw if raw.startswith(header) else header+raw)
+        subprocess.run([sys.executable, '-B', rt.parent/'evidence-stage1/decode_opencore.py',
+                        rt/'lib/libopencore-amrnb.0.dylib', src, dst],
+                       check=True, timeout=4, capture_output=True)
+        with wave.open(str(dst)) as f:
+            audio = f.readframes(f.getnframes())
+    if not audio:
+        raise ValueError('empty clip')
+    if np.abs(np.frombuffer(audio, '<i2').astype(int)).max() < 330:
+        return '小米录音近静音'
+    try:
+        score = compare_audio(pcm, audio)
+    except ValueError:
+        return '小米录音与原句匹配不足'
+    return f'小米录音匹配原句（相关系数 {score:.3f}）'
+
 
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""

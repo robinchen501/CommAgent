@@ -313,6 +313,11 @@ def submix_volume():
     if not section:
         return None
     block = section.group(1)
+    if not (re.search(r"(?m)^\s*Devices: remote_submix\(8000\)\s*$", block)
+            and re.search(r"(?m)^\s*Current:.*?\b2 \(speaker\): 0(?:,|$)", block)):
+        return None
+    if re.search(r"(?m)^\s*Muted(?: Internally)?: true\s*$", block):
+        return 0
     match = re.search(r"8000\s*\(remote_submix\):\s*(\d+)", block)
     if match:
         return int(match.group(1))
@@ -323,12 +328,12 @@ def submix_volume():
 def ensure_submix_volume(min_level=13):
     """Ensure Android 35 remote_submix media volume is high enough for clean PCM capture."""
     current = submix_volume()
-    if current is not None and current >= min_level:
+    if current is None or current == 0 or current >= min_level:
         return current
     for _ in range(10):
         lab_adb("shell", "input", "keyevent", "24", timeout=5)
         updated = submix_volume()
-        if updated is not None and updated >= min_level:
+        if updated is None or updated == 0 or updated >= min_level:
             return updated
         if updated is not None and current is not None and updated == current:
             break
@@ -486,17 +491,21 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     cert = RUNTIME / "voice-lab/tx-profile/cert"
                     subprocess.run(["/usr/bin/openssl","x509","-checkend","60","-noout","-in",str(cert)],
                                    check=True,timeout=2,capture_output=True)
-                    with socket.create_connection(("127.0.0.1",8568),timeout=.3):
-                        print("CommVM 已绑定 · 发射前将复核设备与群名",flush=True)
-                except (OSError, subprocess.SubprocessError):
-                    print("CommVM 发射端未连接或证书失效 · 仅保留入站，准备好后重启监听",flush=True)
+                    from commvm.radio_tx import controller, CAPTURE_WARMUP
+                    from commvm.live_reply import rollout
+                    rollout(bridge.chat).stat()
+                    with controller(RUNTIME):
+                        print(f"CommVM 已绑定 · 双向 TLS 已连接 · 录音等待 {CAPTURE_WARMUP*1000:.0f} 毫秒",flush=True)
+                except Exception as exc:
+                    print(f"CommVM 聊天或连接检查失败 · {type(exc).__name__} · 仅保留入站",flush=True)
                     bridge = None
         current_group = read_lab_channel().get("name")
         monitor.set_active_group(current_group)
         with scrcpy_raw_pcm_stream() as (stream, raw_pending), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             level = ensure_submix_volume()
-            if level is not None:
-                print(f"Android 35 remote_submix 媒体音量：{level}/15", flush=True)
+            if not level:
+                raise RuntimeError("CommVM 入站静音或路由异常，请检查媒体静音与扬声器隔离")
+            print(f"Android 35 remote_submix 媒体音量：{level}/15", flush=True)
             udp.connect(("127.0.0.1", 47811))
             pre_roll = deque(maxlen=PRE_ROLL_FRAMES)
             active_streak = 0

@@ -145,8 +145,15 @@ class Bridge:
                 return False
             def send():
                 try:
+                    # A local acceptance run may cap the session at one attempt,
+                    # including across scrcpy reconnects and worker restarts.
+                    if (self.rt/'reply-once').exists():
+                        try:
+                            (self.rt/'reply-once.used').touch(exist_ok=False)
+                        except FileExistsError:
+                            print('单次回传已用完 · 不再发射', flush=True)
+                            return
                     transmit(self.rt,group,pcm,valid)
-                    print('回传注入结束 · 未验证实体接收',flush=True)
                 except Exception as exc:
                     print('回传中止 · 不重发 · '+type(exc).__name__,flush=True)
                 finally:
