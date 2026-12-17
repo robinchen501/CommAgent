@@ -374,7 +374,22 @@ def prepare_turn(rt, group, valid):
                 raise
         if not valid():
             raise RuntimeError('cancelled')
-        preflight(profile, command, adb, inject, idle)
+        for attempt in range(2):
+            report = {}
+            try:
+                preflight(profile, command, adb, inject, idle, report=report)
+                break
+            except ValueError as exc:
+                if (attempt == 0 and str(exc) == 'weak or mismatched probe'
+                        and valid()):
+                    print(
+                        f"Dot 本地自检波动（corr={report.get('correlation', 0):.2f} "
+                        f"head={report.get('head_ratio', 0):.2f} tail={report.get('tail_ratio', 0):.2f}）· 重测一次",
+                        flush=True,
+                    )
+                    time.sleep(0.5)
+                    continue
+                raise
         return (rt, group, valid, xy, time.monotonic())
 
 
