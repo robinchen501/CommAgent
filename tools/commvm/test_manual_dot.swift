@@ -86,6 +86,7 @@ struct ManualDotTests {
         testPinnedEditor()
         testPublicPromptProjection()
         testPickerPhases()
+        testInterimGate()
         print("PASS: manual reply, exact range, two-step picker, and strict prompt/attachment negatives")
     }
 
@@ -204,5 +205,29 @@ struct ManualDotTests {
         precondition(cancelled.lock(true))
         cancelled.finish()
         precondition(cancelled.stage == .finished && !cancelled.requestStart())
+    }
+
+    private static func testInterimGate() {
+        precondition(DotFinalGate.isInterim("稍等，我看看今天有哪些值得关注的新闻。"))
+        precondition(DotFinalGate.isInterim("我先按你之前问过的广州来查。"))
+        precondition(DotFinalGate.isInterim("好的，马上帮你查一下。"))
+        precondition(!DotFinalGate.isInterim("今天广州阴，约十四度，傍晚可能有阵雨。"))
+        precondition(!DotFinalGate.isInterim("好的，已经记下了。"))
+
+        var gate = DotFinalGate("给我播放一下今天的天气吧。")
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        // First bubble is an interim ack: must keep waiting and NOT emit.
+        precondition(gate.observe(user: "给我播放一下今天的天气吧。", answer: "我先按你之前问过的广州来查。",
+                                  complete: true, assistantCount: 1, maxChars: 300, now: t0) == nil)
+        precondition(gate.waitingAfterInterim)
+        precondition(gate.observe(user: "给我播放一下今天的天气吧。", answer: "我先按你之前问过的广州来查。",
+                                  complete: true, assistantCount: 1, maxChars: 300, now: t0.addingTimeInterval(1)) == nil)
+        // Second bubble arrives with actual weather answer: emit once stable.
+        let weather = "十二月十七日天气。加州库卡蒙格牧场今天晴，早晨约八度，午后约二十四度。广州现在阴，约十四度。"
+        precondition(gate.observe(user: "给我播放一下今天的天气吧。", answer: weather,
+                                  complete: true, assistantCount: 2, maxChars: 300, now: t0.addingTimeInterval(3)) == nil)
+        precondition(!gate.waitingAfterInterim)
+        precondition(gate.observe(user: "给我播放一下今天的天气吧。", answer: weather,
+                                  complete: true, assistantCount: 2, maxChars: 300, now: t0.addingTimeInterval(4)) == weather)
     }
 }

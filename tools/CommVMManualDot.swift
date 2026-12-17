@@ -236,11 +236,19 @@ struct DotFinalGate {
               !text.contains("\n"), !text.contains("："), !text.contains(":") else { return false }
         let lower = text.lowercased()
         let markers = [
-            "稍等", "稍候", "等一下", "我看看", "我来查", "我去查", "正在查", "帮你查",
-            "查一下", "搜一下", "看一下", "先看看", "正在搜索", "正在查询",
-            "let me check", "one moment", "checking", "searching", "hold on",
+            "稍等", "稍候", "等一下", "等我",
+            "我看看", "来看看", "去看看", "看一下", "看下", "先看看", "先看",
+            "我来查", "我去查", "来查", "去查", "先查", "查一下", "查一查", "查下", "查查看",
+            "帮你查", "给你查", "为你查", "马上查", "马上看", "马上帮",
+            "正在查", "正在搜", "正在看", "正在找", "正在获取", "正在处理", "正在整理", "正在检索",
+            "查询中", "搜索中", "搜一下", "搜一搜", "搜下", "来搜", "去搜", "找一下", "找一找",
+            "let me check", "let me look", "let me search", "one moment",
+            "checking", "searching", "looking up", "hold on", "just a moment",
         ]
-        return markers.contains { lower.contains($0) }
+        if markers.contains(where: { lower.contains($0) }) { return true }
+        let starts = ["我先", "先按", "先帮", "先给", "先为你"]
+        let ends = ["查。", "查", "看。", "看", "搜。", "搜", "找。", "找"]
+        return starts.contains(where: { text.hasPrefix($0) }) && ends.contains(where: { text.hasSuffix($0) })
     }
 
     mutating func observe(user: String?, answer: String?, complete: Bool) -> String? {
