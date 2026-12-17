@@ -104,16 +104,28 @@ def app_message(timeout):
     return message
 
 
+def app_reply(message, bridge):
+    """Only final capture passes a bridge. PREPARE never counts as capture OK."""
+    if message and message.startswith("REPLY_PREPARE:"):
+        if bridge:
+            bridge.prepare(message[len("REPLY_PREPARE:"):])
+        return None
+    if message and message.startswith("OK:"):
+        if bridge:
+            bridge.submitted(message[3:])
+        return True
+    if message in ("OK", "SKIP", "NO_TEXT"):
+        if bridge:
+            bridge.cancel()
+        return message == "OK"
+
+
 def wait_for_app(stopping, seconds, bridge=None):
     deadline = time.monotonic() + seconds
     while not stopping.is_set() and time.monotonic() < deadline:
-        message = app_message(0.2)
-        if message and message.startswith("OK:"):
-            if bridge:
-                bridge.submitted(message[3:])
-            return True
-        if message in ("OK", "SKIP", "NO_TEXT"):
-            return message == "OK"
+        result = app_reply(app_message(0.2), bridge)
+        if result is not None:
+            return result
     return False
 
 

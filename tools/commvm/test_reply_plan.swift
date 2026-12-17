@@ -29,6 +29,16 @@ struct PlanTests {
         oneShot["persistentReplies"] = nil
         let legacy = try reopen(load(oneShot))
         precondition(!legacy.armed && !legacy["codex"].enabled)
+        precondition(plan["codex"].followActive == nil)
+        var follow = plan
+        follow["codex"].followActive = true
+        follow["codex"].chat = ""
+        let follows = try reopen(follow)
+        precondition(follows.armed && follows["codex"].followActive == true)
+        follow["codex"].followActive = false
+        precondition(follow.error != nil)
+        follow["codex"].chat = id
+        precondition(try! reopen(follow).armed)
         plan["antigravity"].enabled = true
         plan.groups["antigravity"] = "B"
         precondition(plan.error != nil && !plan.armed)

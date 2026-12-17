@@ -1,14 +1,16 @@
 """Opt-in group replies. Bind a fresh press, client, chat and final answer; never persist text."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 import time
-from typing import NamedTuple
+from typing import Callable, NamedTuple, Optional
 from uuid import UUID
 
 from .radio_tx import transmit, prepare_turn
@@ -20,7 +22,18 @@ def digest(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def follow(rows, expected):
+CONFIRM_WINDOW = 5  # seconds to see the submitted input; long replies may still finish later
+
+
+def fresh(row, submitted_at):
+    raw = row.get('timestamp')
+    if not isinstance(raw, str) or not raw.endswith('Z'):
+        return False
+    now = datetime.fromisoformat(raw[:-1] + '+00:00').timestamp()
+    return submitted_at <= now <= submitted_at + CONFIRM_WINDOW
+
+
+def follow(rows, expected, *, submitted_at=None, accepted=lambda: None):
     turn = final = None
     matched = False
     for row in rows:
@@ -31,10 +44,19 @@ def follow(rows, expected):
                 if turn or not p.get('turn_id'):
                     return
                 turn = p['turn_id']
-            elif kind == 'turn_aborted':
+                if submitted_at is not None:
+                    at = p.get('turn_attribution')
+                    if (not fresh(row, submitted_at) or not isinstance(at, dict)
+                            or at.get('turn_trigger') != 'composer' or at.get('turn_id') != turn
+                            or at.get('root_turn_id') != turn or p.get('root_turn_id') != turn
+                            or at.get('parent_turn_id') is not None or at.get('initiating_agent_path') is not None):
+                        return
+            elif kind in ('turn_aborted', 'error', 'task_failed', 'task_cancelled'):
                 return
             elif kind == 'task_complete':
-                if matched and final and turn == p.get('turn_id') and p.get('last_agent_message') == final:
+                if (matched and final and turn == p.get('turn_id') and p.get('last_agent_message') == final
+                        and (submitted_at is None or p.get('root_turn_id') == turn
+                             and p.get('status', 'completed') == 'completed' and not p.get('error'))):
                     return final
                 return
         elif row['type'] == 'response_item' and kind == 'message':
@@ -42,12 +64,14 @@ def follow(rows, expected):
                 if not turn:
                     print('回传跳过 · 未见新一轮开始，请等绑定聊天空闲后再提问', flush=True)
                     return
-                if matched or len(p['content']) != 1:
+                if (matched or len(p['content']) != 1 or
+                        (submitted_at is not None and not fresh(row, submitted_at))):
                     return
                 item = p['content'][0]
                 if item['type'] != 'input_text' or digest(item['text']) != expected:
                     return
                 matched = True
+                accepted()
             elif p['role'] == 'assistant' and p.get('phase') == 'final_answer':
                 if not matched or final or len(p['content']) != 1:
                     return
@@ -66,30 +90,39 @@ class Cursor(NamedTuple):
     @classmethod
     def at_end(cls, path):
         with path.open('rb') as f:
-            st = os.fstat(f.fileno())
-            f.seek(max(0, st.st_size - 128))
-            last = f.read(128)
-            if f.tell() != st.st_size or (last and not last.endswith(b'\n')):
-                raise ValueError('chat update in progress')
-            return cls(st.st_size, st.st_dev, st.st_ino, last)
+            return cls.mark(f)
+
+    @classmethod
+    def mark(cls, f):
+        st = os.fstat(f.fileno())
+        f.seek(max(0, st.st_size - 128))
+        last = f.read(128)
+        if f.tell() != st.st_size or (last and not last.endswith(b'\n')):
+            raise ValueError('chat update in progress')
+        return cls(st.st_size, st.st_dev, st.st_ino, last)
+
+    def verify_file(self, f):
+        st = os.fstat(f.fileno())
+        if (st.st_dev, st.st_ino) != (self.device, self.inode) or st.st_size < self.position:
+            raise ValueError('chat replaced')
+        f.seek(self.position - len(self.anchor))
+        if f.read(len(self.anchor)) != self.anchor:
+            raise ValueError('chat rewritten')
 
     def verify(self, path):
         with path.open('rb') as f:
-            st = os.fstat(f.fileno())
-            if (st.st_dev, st.st_ino) != (self.device, self.inode) or st.st_size < self.position:
-                raise ValueError('chat replaced')
-            f.seek(self.position - len(self.anchor))
-            if f.read(len(self.anchor)) != self.anchor:
-                raise ValueError('chat rewritten')
+            self.verify_file(f)
 
 
-def tail(path, cursor, valid):
+def tail(path, cursor, valid, startup_deadline=lambda: float("inf")):
     mark = cursor.position
-    cursor.verify(path)
     with path.open('rb') as f:
+        cursor.verify_file(f)
         f.seek(mark)
         warn_at = time.monotonic()+8
         while valid():
+            if time.monotonic() >= startup_deadline():
+                return
             if f.tell() == mark and time.monotonic() >= warn_at:
                 print('回传等待 · 绑定聊天没有新增记录，请核对当前聊天与双向语音设置', flush=True)
                 warn_at = float('inf')
@@ -169,7 +202,45 @@ def follow_antigravity(path, cursor, valid, expected):
 
 class Route(NamedTuple):
     client: str
-    chat: str
+    chat: Optional[str]  # None = follow active Codex chat, never a wildcard on the wire
+
+
+class Source(NamedTuple):
+    path: Path
+    cursor: Cursor
+
+
+class Pending(NamedTuple):
+    route: Route
+    epoch: int
+    valid: Callable[[], bool]
+    probe: Future
+    nonce: Optional[str]
+    source: Optional[Source] = None
+    marked_at: Optional[float] = None
+
+
+def canonical_uuid(value):
+    if not isinstance(value, str) or not re.fullmatch('[0-9a-fA-F-]{36}', value):
+        return
+    try:
+        normalized = str(UUID(value))
+    except ValueError:
+        return
+    if normalized == value.lower():
+        return normalized
+
+
+def codex_source(chat):
+    path = rollout(chat)
+    with path.open('rb') as f:
+        raw = f.readline(2**21)
+        if not raw.endswith(b'\n'):
+            raise ValueError('missing chat identity')
+        metadata = json.loads(raw)
+        if metadata['type'] != 'session_meta' or metadata['payload'].get('id') != chat:
+            raise ValueError('unverified chat identity')
+        return Source(path, Cursor.mark(f))
 
 
 def routes(plan):
@@ -183,15 +254,10 @@ def routes(plan):
         if (not group or names.count(group.casefold()) != 1 or not isinstance(config, dict)
                 or config.get('enabled') is not True):
             continue
-        chat = config.get('chat')
-        if not isinstance(chat, str) or not re.fullmatch('[0-9a-fA-F-]{36}', chat):
-            continue
-        try:
-            normalized = str(UUID(chat))
-        except ValueError:
-            continue
-        if normalized == chat.lower():
-            result[group] = Route(client, normalized)
+        if client == 'codex' and config.get('followActive') is True:
+            result[group] = Route(client, None)
+        elif chat := canonical_uuid(config.get('chat')):
+            result[group] = Route(client, chat)
     return result
 
 
@@ -210,8 +276,12 @@ class Bridge:
     def check_sources(self):
         for group, route in list(self.routes.items()):
             try:
-                transcript(*route).stat()
-            except (OSError, ValueError, TypeError, sqlite3.Error):
+                if route.client == 'codex':
+                    if route.chat:
+                        codex_source(route.chat)
+                else:
+                    transcript(*route).stat()
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
                 print(f'{route.client} 回传跳过 · 请检查绑定聊天', flush=True)
                 del self.routes[group]
         if not self.routes:
@@ -227,7 +297,7 @@ class Bridge:
         with self.lock:
             self.generation += 1
             if self.pending:
-                self.pending[-1].cancel()
+                self.pending.probe.cancel()
             self.group = self.pending = self.ready = None
 
     def begin(self, group, press):
@@ -240,8 +310,10 @@ class Bridge:
             return
         try:
             self.check_plan()
-            path = transcript(*route)
-            cursor = Cursor.at_end(path)
+            source = None
+            if route.client != 'codex':
+                path = transcript(*route)
+                source = Source(path, Cursor.at_end(path))
             epoch, sid = self.generation, press[1]
             self.group = group
             started = time.monotonic()
@@ -258,29 +330,71 @@ class Bridge:
                 print(f'回传自检通过 · 按键后 {time.monotonic()-started:.2f} 秒', flush=True)
                 return result
 
-            self.pending = route, path, cursor, epoch, valid, self.probes.submit(check)
+            nonce = secrets.token_hex(16) if route.client == 'codex' else None
+            self.pending = Pending(route, epoch, valid, self.probes.submit(check), nonce, source)
+            if nonce:
+                print(f'PTT_REPLY_SOURCE:{nonce}', flush=True)
         except Exception:
             print('回传跳过 · 无法定位指定聊天或设置已更改', flush=True)
+
+    def prepare(self, request):
+        """Pin an exact chat/file before the App is allowed to arm the Enter."""
+        nonce, _, chat = request.partition(':')
+        if not re.fullmatch('[0-9a-f]{32}', nonce):
+            return
+        ticket = self.pending
+        ready = False
+        if (ticket and ticket.nonce == nonce and ticket.source is None
+                and ticket.valid() and canonical_uuid(chat) == chat
+                and ticket.route.chat in (None, chat)):
+            try:
+                self.check_plan()
+                source = codex_source(chat)
+                if ticket.valid():
+                    self.pending = ticket._replace(route=Route('codex', chat),
+                                                   source=source, marked_at=time.time())
+                    ready = True
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                pass
+        status = 'PREPARED' if ready else 'UNAVAILABLE'
+        print(f'PTT_REPLY_{status}:{nonce}', flush=True)
 
     def submitted(self, acknowledgment):
         ticket, self.pending = self.pending, None
         if not ticket:
             return
-        route, path, cursor, epoch, valid, probe = ticket
-        client, _, fingerprint = acknowledgment.partition(':')
-        if client != route.client or not re.fullmatch('[a-f0-9]{64}', fingerprint) or not valid():
+        route, epoch, valid, probe, nonce, source, marked = ticket
+        parts = acknowledgment.split(':')
+        client, fingerprint = parts[0], parts[-1]
+        sent_at = None
+        if client == 'codex' and len(parts) == 4 and parts[1] == nonce and re.fullmatch('[0-9]{13}', parts[2]):
+            sent_at = int(parts[2]) / 1000
+        now = time.time()
+        verified = (len(parts) == 2 if route.client != 'codex' else
+                    sent_at is not None and marked is not None
+                    and marked - .001 <= sent_at <= now + .001
+                    and now - sent_at < 2 and sent_at - marked < 3)
+        if (not source or client != route.client or not re.fullmatch('[a-f0-9]{64}', fingerprint)
+                or not verified or not valid()):
             probe.cancel()
             self.cancel()
             return
-        print(f'回传等待 · {client} 聊天尾号 {route.chat[-6:]}', flush=True)
+        path, cursor = source
+        print(f'回传等待 · {client} 已锁定本轮聊天', flush=True)
         submitted = time.monotonic()
         self.deadline = submitted + 180
+        confirmation_deadline = submitted + CONFIRM_WINDOW
+
+        def confirmed():
+            nonlocal confirmation_deadline
+            confirmation_deadline = float('inf')
 
         def wait():
             try:
                 snapshot = None
                 if client == 'codex':
-                    answer = follow(tail(path, cursor, valid), fingerprint)
+                    answer = follow(tail(path, cursor, valid, lambda: confirmation_deadline),
+                                    fingerprint, submitted_at=sent_at, accepted=confirmed)
                 else:
                     answer, snapshot = follow_antigravity(path, cursor, valid, fingerprint) or (None, None)
                 if not answer or not valid():

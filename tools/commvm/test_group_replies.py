@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -17,11 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ptt_android_live as live
 import ptt_telemic as cached
 from commvm.live_reply import digest, load_bridge, routes
-from test_live_reply import events
+from test_live_reply import events, native_rows, codex_ack, session_meta, C
 
 
-C = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
 A = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+D = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
 
 
 def antigravity():
@@ -57,7 +58,7 @@ class GroupReplies(unittest.TestCase):
         self.a = self.rt/'.gemini'/'antigravity'/'brain'/A/'.system_generated'/'logs'/'transcript.jsonl'
         for f in self.c, self.a:
             f.parent.mkdir(parents=True)
-            f.write_bytes(b'old\n')
+            f.write_text(session_meta(C) if f == self.c else 'old\n')
         with sqlite3.connect(self.rt/'.codex'/'state_5.sqlite') as db:
             db.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT)')
             db.execute('INSERT INTO threads VALUES (?,?,0)', (C, str(self.c)))
@@ -81,29 +82,62 @@ class GroupReplies(unittest.TestCase):
         self.monitor._proc = Mock(stdout=list(lines))
         self.monitor._run()
 
-    def start(self, group):
+    def start(self, group, *, prepare=True):
         self.sid += 1
         self.monitor.set_active_group(group)
         self.lines(f"onSpeakEvent :SpeakEvent{{_groupName='{group}', sid={self.sid}, _speakType=MEMBER_STARTED")
         self.monitor.pop_switch_request(group)
         self.bridge.begin(group, self.monitor.pop_same_group_press(group))
+        ticket = self.bridge.pending
+        self.nonce = ticket.nonce if ticket else None
+        if prepare and self.nonce:
+            self.prepare(C)
+        self.sent_at = time.time()
 
-    def append(self, path, rows):
+    def prepare(self, chat, cached_clip=False):
+        self.control('REPLY_PREPARE:'+self.nonce+':'+chat+'\nKEEP_WAITING\n', cached_clip, prepared=True)
+
+    def append(self, path, rows, *, at=None):
+        if path != self.a:
+            rows = native_rows(rows, self.sent_at if at is None else at)
         with path.open('a') as f:
             for row in rows:
                 f.write(json.dumps(row)+'\n')
 
-    def ack(self, client='codex', text='测试', cached_clip=False):
+    def control(self, text, cached_clip=False, *, prepared=False):
         read, write = os.pipe()
         with os.fdopen(read) as pipe, patch.object(sys, 'stdin', pipe):
             with os.fdopen(write, 'w') as writer:
-                writer.write(f'OK:{client}:{digest(text)}\n')
-            if cached_clip:
-                self.assertTrue(cached.wait_for_app(self.stop, 1, bridge=self.bridge))
+                writer.write(text)
+            # End this otherwise unchanged final-capture reader only after its
+            # first parsed Prepare; no fake OK is allowed to approve a turn.
+            if prepared:
+                def stop_after_prepare(original):
+                    def read_line(timeout):
+                        message = original(timeout)
+                        if message == 'KEEP_WAITING':
+                            raise EOFError('pipe fixture ended')
+                        return message
+                    return read_line
+                mod = cached if cached_clip else live
+                with patch.object(mod, 'app_message', side_effect=stop_after_prepare(mod.app_message)), \
+                        self.assertRaises(EOFError):
+                    self.read_control(cached_clip)
             else:
-                with patch.object(live, 'drain_raw_frames', return_value=[]):
-                    self.assertTrue(live.wait_for_app_draining(None, None, self.stop, 1,
-                                                               bridge=self.bridge))
+                self.read_control(cached_clip)
+
+    def read_control(self, cached_clip):
+        if cached_clip:
+            self.assertTrue(cached.wait_for_app(self.stop, 1, bridge=self.bridge))
+        else:
+            with patch.object(live, 'drain_raw_frames', return_value=[]):
+                self.assertTrue(live.wait_for_app_draining(None, None, self.stop, 1,
+                                                           bridge=self.bridge))
+
+    def ack(self, client='codex', text='测试', cached_clip=False, nonce=None, at=None):
+        tag = (codex_ack(nonce or self.nonce or '-', text, self.sent_at if at is None else at)
+               if client == 'codex' else f'{client}:{digest(text)}')
+        self.control(f'OK:{tag}\n', cached_clip)
 
     def join(self, worker=None):
         thread = worker or self.bridge.worker
@@ -257,12 +291,188 @@ class GroupReplies(unittest.TestCase):
         self.append(self.c, events())
         self.ack()
         self.join()
-        self.c.write_bytes(b'different\n')
+        self.c.write_text(session_meta(C)+'different\n')
+        self.c.write_bytes(self.c.read_bytes().replace(b'"payload"', b'"changed"'))
         self.send('A')
+        self.c.write_text(session_meta(C))
         self.start('A')
         self.append(self.c, events())
         self.ack()
         self.join()
         self.config.write_bytes(b'{}')
         self.send('A')
+        self.tx.assert_not_called()
+
+    def follow_active(self):
+        self.plan['clients']['codex']['followActive'] = True
+        # A prior UUID is retained but must never be the fallback.
+        self.load()
+        self.d = self.c.with_name('rollout-second-'+D+'.jsonl')
+        self.d.write_text(session_meta(D))
+        with sqlite3.connect(self.rt/'.codex'/'state_5.sqlite') as db:
+            db.execute('INSERT INTO threads VALUES (?,?,0)', (D, str(self.d)))
+
+    def from_chat(self, chat, text, *, cached_clip=False):
+        self.start('A', prepare=False)
+        self.prepare(chat, cached_clip)
+        self.sent_at = time.time()
+        path = self.c if chat == C else self.d
+        other = self.d if chat == C else self.c
+        # The same user question in two projects, with different final replies.
+        self.append(other, events('另一个项目'))
+        self.append(path, events(text))
+        self.ack(cached_clip=cached_clip)
+        self.send('A')
+
+    def test_follow_active_without_rebinding_same_and_different_project(self):
+        self.follow_active()
+        for id, text in ((C, '第一条'), (C, '同聊天第二条'), (D, '另一个项目第三条'), (C, '返回第一聊天')):
+            self.from_chat(id, text, cached_clip=id == D)
+        self.assertEqual([x.args[0] for x in self.render.call_args_list],
+                         ['第一条', '同聊天第二条', '另一个项目第三条', '返回第一聊天'])
+        self.assertEqual([c.args[1] for c in self.tx.call_args_list], ['A'] * 4)
+
+    def test_chat_changes_after_enter_never_redirect_the_ticket(self):
+        self.follow_active()
+        self.start('A', prepare=False)
+        self.prepare(D)
+        self.sent_at = time.time()
+        self.ack()
+        original = self.bridge.worker
+        # A stale PREPARE for a new visible UI location is not accepted after
+        # Enter. The original path must receive its own final answer.
+        self.bridge.prepare(self.nonce + ':' + C)
+        self.append(self.c, events('换项目后的回复'))
+        self.append(self.d, events('已提交的原聊天'))
+        self.join(original)
+        self.send('A')
+        self.render.assert_called_once()
+        self.assertEqual(self.render.call_args.args[0], '已提交的原聊天')
+        self.tx.assert_called_once()
+
+    def test_new_unknown_or_archived_chat_cannot_fall_back(self):
+        self.follow_active()
+        invalid = '99999999-9999-9999-9999-999999999999'
+        for bad in ('new', invalid, D+'?hostId=remote', 'https://chatgpt.com/c/'+D, ''):
+            self.start('A', prepare=False)
+            self.prepare(bad)
+            self.assertIsNone(self.bridge.pending.source)
+            self.append(self.c, events('旧绑定不能接管'))
+            self.ack()
+            self.assertIsNone(self.bridge.worker)
+        with sqlite3.connect(self.rt/'.codex'/'state_5.sqlite') as db:
+            db.execute('UPDATE threads SET archived=1 WHERE id=?', (D,))
+        self.start('A', prepare=False)
+        self.prepare(D)
+        self.assertIsNone(self.bridge.pending.source)
+        self.ack()
+        self.tx.assert_not_called()
+
+    def test_wrong_file_session_meta_rejected(self):
+        self.follow_active()
+        self.d.write_text(session_meta(C))
+        self.start('A', prepare=False)
+        self.prepare(D)
+        self.assertIsNone(self.bridge.pending.source)
+        self.ack()
+        self.tx.assert_not_called()
+
+    def test_explicit_legacy_binding_must_match_current_chat(self):
+        self.plan['clients']['codex'].pop('followActive', None)
+        self.load()
+        self.start('A', prepare=False)
+        self.prepare(D)
+        self.assertIsNone(self.bridge.pending.source)
+        self.append(self.c, events())
+        self.ack()
+        self.tx.assert_not_called()
+        self.start('A')
+        self.append(self.c, events('固定模式仍可用'))
+        self.ack()
+        self.send('A')
+        self.tx.assert_called_once()
+        self.assertEqual(self.render.call_args.args[0], '固定模式仍可用')
+
+    def test_codex_ack_without_current_prompt_challenge_ignored(self):
+        self.follow_active()
+        self.start('A', prepare=False)
+        self.prepare(D)
+        self.sent_at = time.time()
+        self.append(self.d, events())
+        self.control('OK:codex:'+digest('测试')+'\n')
+        self.assertIsNone(self.bridge.worker)
+        self.start('A', prepare=False)
+        self.prepare(D)
+        self.sent_at = time.time()
+        self.append(self.d, events())
+        self.ack(nonce='f'*32)
+        self.assertIsNone(self.bridge.worker)
+        self.tx.assert_not_called()
+
+    def test_rate_limit_unfinished_or_other_trigger_is_silent(self):
+        self.follow_active()
+        quota = dict(type='event_msg', payload=dict(type='error', codex_error_info='usage_limit'))
+        tests = (events()[:2]+[quota]+events()[2:], events()[:3]+[quota], events()[:2]+[
+            dict(type='event_msg', payload=dict(type='turn_aborted'))], events()[:3]+[events()[-1]])
+        for rows in tests:
+            self.start('A', prepare=False)
+            self.prepare(D)
+            self.sent_at = time.time()
+            self.append(self.d, rows)
+            self.ack()
+            self.join()
+            self.assertFalse(self.bridge.busy('A'))
+        for trigger in ('automation', 'subagent', 'interrupt'):
+            self.start('A', prepare=False)
+            self.prepare(D)
+            self.sent_at = time.time()
+            rows = list(native_rows(events(), self.sent_at))
+            rows[0]['payload']['turn_attribution']['turn_trigger'] = trigger
+            with self.d.open('a') as f:
+                for row in rows: f.write(json.dumps(row)+'\n')
+            self.ack()
+            self.join()
+            self.assertFalse(self.bridge.busy('A'))
+        self.tx.assert_not_called()
+
+    def test_no_start_before_deadline_is_silent(self):
+        from commvm import live_reply
+        self.follow_active()
+        self.start('A', prepare=False)
+        self.prepare(D)
+        self.sent_at = time.time()
+        with patch.object(live_reply, 'CONFIRM_WINDOW', .05):
+            self.ack()
+            self.join()
+        self.assertFalse(self.bridge.busy('A'))
+        self.tx.assert_not_called()
+
+    def test_pre_enter_log_same_digest_does_not_match(self):
+        self.follow_active()
+        self.start('A', prepare=False)
+        self.prepare(D)
+        self.sent_at = time.time()
+        self.append(self.d, events('早于回车的相同正文'), at=self.sent_at - 1.0)
+        self.ack()
+        self.join()
+        self.assertFalse(self.bridge.busy('A'))
+        self.tx.assert_not_called()
+
+    def test_switch_after_prepare_before_enter_or_reply_cancels(self):
+        self.follow_active()
+        for before_enter in (True, False):
+            self.start('A', prepare=False)
+            self.prepare(D)
+            self.sent_at = time.time()
+            if not before_enter:
+                self.ack()
+                old = self.bridge.worker
+            self.lines("GroupHelper onGroupEvent: GroupEvent{group=Group{name='B'}, type=CURRENT",
+                       "GroupHelper onGroupEvent: GroupEvent{group=Group{name='A'}, type=CURRENT")
+            self.append(self.d, events())
+            if before_enter:
+                self.ack()
+            else:
+                self.join(old)
+            self.assertFalse(self.bridge.busy('A'))
         self.tx.assert_not_called()

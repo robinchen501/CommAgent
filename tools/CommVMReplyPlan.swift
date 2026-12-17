@@ -5,6 +5,9 @@ struct ReplyPlan: Codable, Equatable {
     struct Client: Codable, Equatable {
         var enabled = false
         var chat = ""
+        // Missing in old setups. Keep the explicitly bound chat until the
+        // user selects current-chat mode; never widen a previous permission.
+        var followActive: Bool?
     }
 
     static let supported = ["codex", "antigravity"]
@@ -50,8 +53,9 @@ struct ReplyPlan: Codable, Equatable {
         if Set(names).count != names.count { return "一个群只能绑定一个客户端，请检查重复群名。" }
         for id in active {
             if (groups[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                UUID(uuidString: self[id].chat.trimmingCharacters(in: .whitespacesAndNewlines)) == nil {
-                return "请给 \(id) 填写完整群名和有效的聊天 UUID，或关闭此客户端回传。"
+                (id != "codex" || self[id].followActive != true) &&
+                    UUID(uuidString: self[id].chat.trimmingCharacters(in: .whitespacesAndNewlines)) == nil {
+                return "请给 \(id) 填写完整群名，并选择当前聊天或填写有效聊天 UUID。"
             }
         }
         return nil

@@ -15,7 +15,7 @@ import time
 import numpy as np
 
 from ptt_group_channel import read_lab_channel, switch_lab_group
-from ptt_telemic import CACHE, PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, decode_clip, dictate, wait_for_app
+from ptt_telemic import CACHE, PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, app_reply, decode_clip, dictate, wait_for_app
 from ptt_to_codex import PTTChime, PTT_RELEASE_GUARD_FRAMES
 
 import os
@@ -453,13 +453,9 @@ def wait_for_app_draining(stream, raw_pending, stopping, seconds, capture_frames
             if capture_frames is not None:
                 mono, pcm, rms = s16_stereo_to_f32_mono(raw)
                 capture_frames.append((mono, pcm, rms))
-        message = app_message(0)
-        if message and message.startswith("OK:"):
-            if bridge:
-                bridge.submitted(message[3:])
-            return True
-        if message in ("OK", "SKIP", "NO_TEXT"):
-            return message == "OK"
+        result = app_reply(app_message(0), bridge)
+        if result is not None:
+            return result
     return False
 
 

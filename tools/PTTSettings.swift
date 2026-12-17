@@ -927,6 +927,9 @@ final class TestSession: ObservableObject {
     @Published var armReplies = false
     var savedReplyHash: String?
     private var replyDigest: String?
+    private var advertisedCodexReply: String?
+    private var captureCodexReply: String?
+    private var preparedCodexReply: Bool?
     private var directInput: FileHandle?
     private var typingTask: Task<Void, Never>?
     private var draftSnapshot: DraftSnapshot?
@@ -1074,6 +1077,9 @@ final class TestSession: ObservableObject {
         let task = Process()
         let pipe = Pipe()
         replyDigest = nil
+        advertisedCodexReply = nil
+        captureCodexReply = nil
+        preparedCodexReply = nil
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "COMMVM_ARMED")
         if armReplies && typing != nil && handsFree {
@@ -1274,13 +1280,31 @@ final class TestSession: ObservableObject {
                 case "PTT_DIRECT_RETRY_BEGIN": startNativeDictation(isRetry: true)
                 case "PTT_DIRECT_RETRY_CHECK": confirmRetryDraft()
                 case "PTT_HANDSFREE_BEGIN":
+                    captureCodexReply = advertisedCodexReply
+                    advertisedCodexReply = nil
+                    preparedCodexReply = nil
                     loggedFirstText = false
                     startNativeDictation(handsFree: true)
                 case "PTT_DIRECT_END": finishNativeDictation(allowEnding: true)
                 case "PTT_DIRECT_END_MORE": finishNativeDictation(allowEnding: false)
                 case "PTT_DIRECT_END_EMPTY": finishNativeDictation(allowEnding: false, fastEmptyExit: true)
                 default:
+                    if line.hasPrefix("PTT_REPLY_SOURCE:") {
+                        let nonce = String(line.dropFirst("PTT_REPLY_SOURCE:".count))
+                        advertisedCodexReply = CodexReplyWire.validNonce(nonce) ? nonce : nil
+                        return nil
+                    }
+                    if line.hasPrefix("PTT_REPLY_PREPARED:") || line.hasPrefix("PTT_REPLY_UNAVAILABLE:") {
+                        if let nonce = captureCodexReply {
+                            if line == "PTT_REPLY_PREPARED:" + nonce { preparedCodexReply = true }
+                            if line == "PTT_REPLY_UNAVAILABLE:" + nonce { preparedCodexReply = false }
+                        }
+                        return nil
+                    }
                     if line.hasPrefix("PTT_SWITCH_GROUP:") {
+                        advertisedCodexReply = nil
+                        captureCodexReply = nil
+                        preparedCodexReply = nil
                         let groupName = String(line.dropFirst("PTT_SWITCH_GROUP:".count))
                         switchTypingTarget(forChannel: groupName)
                         return nil
@@ -1594,7 +1618,11 @@ final class TestSession: ObservableObject {
         typingTask = Task { @MainActor in
             var textReceived = false
             var unchanged = false
-            defer { self.replyToCapture(textReceived, unchanged: unchanged) }
+            defer {
+                self.replyToCapture(textReceived, unchanged: unchanged)
+                self.captureCodexReply = nil
+                self.preparedCodexReply = nil
+            }
             guard !self.stopping, await self.endNativeInput() else {
                 if !self.stopping {
                     self.status = "输入框已失焦 · 无法结束豆包免按听写"
@@ -1913,6 +1941,51 @@ final class TestSession: ObservableObject {
         return !trailing.isEmpty && trailing.allSatisfy { $0 == "\n" || $0 == "\u{200B}" }
     }
 
+    private func verifyCurrentCodexChat(_ nonce: String, draft: String,
+                                        target: TypingTarget) async -> (armed: Bool, moved: Bool) {
+        func current() -> Bool {
+            !Task.isCancelled && !stopping && captureCodexReply == nonce && target.isFocused &&
+                editorTextMatches(target.liveText, expected: draft, target: target)
+        }
+        func copyThread() async -> CodexReplyClipboard.Identity? {
+            // The documented "Copy chat deep link" action targets this window.
+            // It does not open, share, or send anything to the linked chat.
+            await CodexReplyClipboard.current(stillInTarget: current) {
+                target.press(CGKeyCode(kVK_ANSI_L), flags: [.maskCommand, .maskAlternate])
+            }
+        }
+        let initial = await copyThread()
+        if initial == .notLocal {
+            log("不是本地 Codex 聊天 · 草稿保留，未按回车")
+            return (false, true)
+        }
+        guard case .local(let thread) = initial, current(), let directInput else {
+            log("回传未启用 · 未取到当前本地 Codex 聊天链接；请检查默认的 ⌘⌥L 和剪贴板")
+            return (false, false)
+        }
+        preparedCodexReply = nil
+        do {
+            try directInput.write(contentsOf: Data("REPLY_PREPARE:\(nonce):\(thread)\n".utf8))
+        } catch { return (false, false) }
+        let limit = ProcessInfo.processInfo.systemUptime + 0.9
+        while current() && preparedCodexReply == nil && ProcessInfo.processInfo.systemUptime < limit {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard current(), preparedCodexReply == true else {
+            log("回传未启用 · 当前聊天不存在于本地、未绑定或本轮已取消")
+            return (false, false)
+        }
+        // Do not hold a UI identity across an async backend check. Retake the
+        // link, then verify window/focus/draft again immediately before Enter.
+        let beforeReturn = await copyThread()
+        if let beforeReturn, beforeReturn != .local(thread) {
+            log("回传中止 · 提交前切换了 Codex 聊天，未按回车")
+            return (false, true)
+        }
+        if beforeReturn == nil { log("回传未启用 · 未能复核提交前的聊天链接") }
+        return (beforeReturn == .local(thread) && current(), false)
+    }
+
     private func handleNativeEnding(_ added: String, at offset: Int, original: String,
                                     target: TypingTarget) async {
         let spoken = withoutTrailingPunctuation(added)
@@ -1950,13 +2023,29 @@ final class TestSession: ObservableObject {
         }()
         guard !Task.isCancelled, !stopping, target.isFocused, verifiedAfterRemoval else { return }
         if bodyExists {
+            var codexNonce: String?
+            if armReplies, let nonce = captureCodexReply,
+               target.targetApp?.id == TypingApp.codex.id,
+               target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier {
+                let proof = await verifyCurrentCodexChat(nonce, draft: expected, target: target)
+                guard !proof.moved, !Task.isCancelled, !stopping, target.isFocused,
+                      editorTextMatches(target.liveText, expected: expected, target: target) else {
+                    status = "聊天或草稿已变化 · 未按回车"
+                    return
+                }
+                if proof.armed { codexNonce = nonce }
+            }
+            let sentAt = Date()
             let pressed = target.press(36)
-            if pressed && armReplies, let source = target.targetApp,
-               TypingApp.defaults.contains(where: {
-                   $0.id == source.id && $0.bundleIdentifier == target.app.bundleIdentifier
-               }) {
+            if pressed && armReplies {
                 let message = expected.trimmingCharacters(in: .whitespacesAndNewlines)
-                replyDigest = source.id + ":" + SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+                if let codexNonce {
+                    replyDigest = CodexReplyWire.answerTag(nonce: codexNonce, at: sentAt, message: message)
+                } else if target.targetApp?.id == TypingApp.antigravity.id,
+                          target.app.bundleIdentifier == TypingApp.antigravity.bundleIdentifier {
+                    let hash = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+                    replyDigest = "antigravity:" + hash
+                }
             }
             status = pressed ? "已清除结束词并按回车" : "未能按回车"
             if pressed {
@@ -3105,7 +3194,7 @@ struct SettingsView: View {
                     Spacer()
                     Label("−3 dB", systemImage: "waveform").foregroundStyle(.secondary)
                 }
-                Text("总开关和对应客户端都开启后才会回传。只读指定聊天中本次提问的最终回复，等待期间切群即取消。")
+                Text("总开关和对应客户端都开启后才会回传。只读本次提交的聊天和最终回复，等待期间切对讲群即取消。")
                     .font(.caption).foregroundStyle(.secondary)
                 if plan.enabled {
                     Toggle("轻柔降低停顿底噪（实验）", isOn: Binding(
@@ -3126,7 +3215,7 @@ struct SettingsView: View {
                 Text("超过上限时停止本批生成，避免截断回复。").font(.caption).foregroundStyle(.secondary)
             }
             card("按来源群回传", icon: "person.2") {
-                Text("群名须与对讲机完全一致。聊天 UUID 在各客户端单独保存，留空时关闭回传。")
+                Text("群名须与对讲机完全一致。Codex 可跟随当前本地聊天；固定绑定需要聊天 UUID。")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(targets) { item in
                     VStack(alignment: .leading, spacing: 6) {
@@ -3141,7 +3230,18 @@ struct SettingsView: View {
                                 Text("仅听写").foregroundStyle(.secondary)
                             }
                         }
-                        if ReplyPlan.supported.contains(item.id) {
+                        if item.id == TypingApp.codex.id {
+                            Picker("Codex 回传来源", selection: Binding(
+                                get: { plan[item.id].followActive == true },
+                                set: { plan[item.id].followActive = $0 })) {
+                                Text("固定绑定（旧方式）").tag(false)
+                                Text("跟随当前 Codex 聊天").tag(true)
+                            }
+                            Text("按回车前用 Codex 默认 ⌘⌥L 核对聊天，并恢复普通文字剪贴板。若剪贴板含文件、富文本，或没有本地聊天链接，本次不回传。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if ReplyPlan.supported.contains(item.id)
+                            && (item.id != TypingApp.codex.id || plan[item.id].followActive != true) {
                             TextField("\(item.label) 聊天 UUID", text: Binding(get: { plan[item.id].chat },
                                 set: { plan[item.id].chat = $0 }))
                         }
