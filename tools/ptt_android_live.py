@@ -1,5 +1,10 @@
 """Stream real-time PCM from the Android 35 lab emulator (scrcpy raw) into Telemic."""
 
+import os
+
+os.environ.setdefault("GRPC_VERBOSITY", "ERROR")
+os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
+
 from collections import deque
 from contextlib import contextmanager
 import json

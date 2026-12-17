@@ -264,7 +264,16 @@ class ManualDotBridge(Bridge):
                 # Same preflight and exclusive local capture as existing replies.
                 # Never hold PTT or silence incoming events while just preparing.
                 stage = '开麦前：本地录音自检'
-                if kind == 'followup' or turn.probe is None:
+                if kind == 'followup':
+                    prepared = None
+                    if turn.probe is not None and turn.probe.done() and not turn.probe.cancelled():
+                        try:
+                            prepared = turn.probe.result(timeout=0)
+                        except Exception:
+                            prepared = None
+                    if prepared is None:
+                        prepared = prepare_turn(self.rt, turn.group, valid)
+                elif turn.probe is None:
                     prepared = prepare_turn(self.rt, turn.group, valid)
                 else:
                     prepared = turn.probe.result(timeout=15)
