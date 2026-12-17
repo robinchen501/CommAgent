@@ -1271,6 +1271,7 @@ final class TestSession: ObservableObject {
     var savedDotReplies = false
     var savedDotProactive = false
     var savedDotLimit = 300
+    var savedReplyPlan = ReplyPlan()
     private var dotList: AXUIElement?
     private var dotProactiveWatcher: Task<Void, Never>?
     private var lastProactiveDotRow: AXUIElement?
@@ -2861,8 +2862,16 @@ final class TestSession: ObservableObject {
         guard !Task.isCancelled, !stopping, target.isFocused, verifiedAfterRemoval else { return }
         if manualDotRunning { manualDotConfirmedDraft = expected }
         if bodyExists {
+            let normalClientId = target.targetApp?.id
+            let voiceTriggerMatch: String? = (!manualDotRunning && armReplies && normalClientId != nil)
+                ? savedReplyPlan.matchedVoiceTrigger(for: normalClientId!, in: expected)
+                : nil
+            let shouldReplyThisTurn = voiceTriggerMatch != nil
+            if let phrase = voiceTriggerMatch, !phrase.isEmpty {
+                log("检测到语音回复口令「\(phrase)」· 本轮将语音回传")
+            }
             var codexNonce: String?
-            if !manualDotRunning, armReplies, let nonce = captureCodexReply,
+            if !manualDotRunning, armReplies, shouldReplyThisTurn, let nonce = captureCodexReply,
                target.targetApp?.id == TypingApp.codex.id,
                target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier {
                 let proof = await verifyCurrentCodexChat(nonce, draft: expected, target: target)
@@ -2903,7 +2912,7 @@ final class TestSession: ObservableObject {
                     awaitingDotNonce = nonce
                     replyDigest = "dot-manual:" + nonce
                 }
-            } else if pressed && armReplies && !manualDotRunning {
+            } else if pressed && armReplies && !manualDotRunning && shouldReplyThisTurn {
                 let message = expected.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let codexNonce {
                     replyDigest = CodexReplyWire.answerTag(nonce: codexNonce, at: sentAt, message: message)
@@ -4135,6 +4144,7 @@ struct SettingsView: View {
                 session.savedDotReplies = saved.dotReplies
                 session.savedDotProactive = saved.dotProactive
                 session.savedDotLimit = saved.limit
+                session.savedReplyPlan = saved
                 session.armReplies = saved.armed
                 session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             }
@@ -4158,6 +4168,7 @@ struct SettingsView: View {
             session.savedDotReplies = saved.dotReplies
             session.savedDotProactive = saved.dotProactive
             session.savedDotLimit = saved.limit
+            session.savedReplyPlan = saved
             session.armReplies = saved.armed
             session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             plan = saved
@@ -4325,7 +4336,13 @@ struct SettingsView: View {
                             }
                             if ReplyPlan.supported.contains(item.id) {
                                 Toggle("回传", isOn: Binding(get: { plan[item.id].enabled },
-                                    set: { plan[item.id].enabled = $0 }))
+                                    set: { newVal in
+                                        plan[item.id].enabled = newVal
+                                        if newVal && plan[item.id].voiceTriggerOnly == nil
+                                            && !(item.id == TypingApp.codex.id && plan[item.id].dotMode == true) {
+                                            plan[item.id].voiceTriggerOnly = true
+                                        }
+                                    }))
                             } else {
                                 Text("仅听写").foregroundStyle(.secondary)
                             }
@@ -4351,10 +4368,36 @@ struct SettingsView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         if ReplyPlan.supported.contains(item.id)
+                            && plan.enabled && plan[item.id].enabled
+                            && !(item.id == TypingApp.codex.id && plan[item.id].dotMode == true) {
+                            Picker("回传方式", selection: Binding(
+                                get: { plan[item.id].voiceTriggerOnly == true },
+                                set: { plan[item.id].voiceTriggerOnly = $0 })) {
+                                Text("按语音口令触发（推荐 · Vibe Coding）").tag(true)
+                                Text("每轮自动语音回复").tag(false)
+                            }
+                            if plan[item.id].voiceTriggerOnly == true {
+                                Text("平时保持单向听写；仅在话里说出触发词（如「请给我语音回复一下当前进度」）时，本轮才语音播报回复。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        if ReplyPlan.supported.contains(item.id)
                             && (item.id != TypingApp.codex.id || (plan[item.id].followActive != true && plan[item.id].dotMode != true)) {
                             TextField("\(item.label) 聊天 UUID", text: Binding(get: { plan[item.id].chat },
                                 set: { plan[item.id].chat = $0 }))
                         }
+                    }
+                }
+                if ReplyPlan.supported.contains(where: {
+                    plan.enabled && plan[$0].enabled && plan[$0].voiceTriggerOnly == true
+                        && !($0 == TypingApp.codex.id && plan[$0].dotMode == true)
+                }) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("语音触发词（逗号分隔，留空使用默认）", text: Binding(
+                            get: { plan.voiceTriggers ?? "" },
+                            set: { plan.voiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                        Text("默认触发词：\(ReplyPlan.defaultVoiceTriggers.joined(separator: "、"))")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if let reason = validatedPlan.error {

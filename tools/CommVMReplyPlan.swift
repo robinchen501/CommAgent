@@ -10,9 +10,11 @@ struct ReplyPlan: Codable, Equatable {
         var followActive: Bool?
         var dotMode: Bool?
         var dotProactive: Bool?
+        var voiceTriggerOnly: Bool?
     }
 
     static let supported = ["codex", "antigravity"]
+    static let defaultVoiceTriggers = ["语音回复", "语音播报", "读给我听", "念给我听", "播报一下", "用语音说"]
     var enabled = false
     var voice = "Tingting"
     var rate = 180
@@ -21,6 +23,7 @@ struct ReplyPlan: Codable, Equatable {
     var persistentReplies: Bool?
     private var chat: String?  // Legacy Codex binding only.
     var soften: Bool?
+    var voiceTriggers: String?
     var groups: [String: String] = [:]
     private var clients: [String: Client]?
 
@@ -57,6 +60,27 @@ struct ReplyPlan: Codable, Equatable {
 
     var dotReplies: Bool { dotGroup != nil && armed && self["codex"].enabled }
     var dotProactive: Bool { dotReplies && self["codex"].dotProactive == true }
+
+    var effectiveVoiceTriggers: [String] {
+        let raw = (voiceTriggers ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return Self.defaultVoiceTriggers }
+        let seps = CharacterSet(charactersIn: ",，、;；\n")
+        let items = raw.components(separatedBy: seps)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return items.isEmpty ? Self.defaultVoiceTriggers : items
+    }
+
+    /// Returns "" when the client replies on every turn, the matched trigger phrase when
+    /// voice-triggered mode matches `message`, or nil when this turn should stay one-way.
+    func matchedVoiceTrigger(for clientId: String, in message: String) -> String? {
+        guard self[clientId].enabled else { return nil }
+        if clientId == "codex" && self["codex"].dotMode == true { return "" }
+        guard self[clientId].voiceTriggerOnly == true else { return "" }
+        let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        return effectiveVoiceTriggers.first { normalized.contains($0) }
+    }
 
     var error: String? {
         if self["codex"].dotMode == true && (groups["codex"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
