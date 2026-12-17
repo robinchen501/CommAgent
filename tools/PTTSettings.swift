@@ -4388,18 +4388,6 @@ struct SettingsView: View {
                         }
                     }
                 }
-                if ReplyPlan.supported.contains(where: {
-                    plan.enabled && plan[$0].enabled && plan[$0].voiceTriggerOnly == true
-                        && !($0 == TypingApp.codex.id && plan[$0].dotMode == true)
-                }) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        TextField("语音触发词（逗号分隔，留空使用默认）", text: Binding(
-                            get: { plan.voiceTriggers ?? "" },
-                            set: { plan.voiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
-                        Text("默认触发词：\(ReplyPlan.defaultVoiceTriggers.joined(separator: "、"))")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
                 if let reason = validatedPlan.error {
                     Text(reason).foregroundStyle(.orange)
                 }
