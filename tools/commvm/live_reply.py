@@ -14,7 +14,7 @@ import time
 from typing import Callable, NamedTuple, Optional
 from uuid import UUID
 
-from .radio_tx import transmit, prepare_turn
+from .radio_tx import error_detail, transmit, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
 from .reply_queue import ALL_VOICES, replies, render
 
@@ -560,9 +560,12 @@ class Bridge:
                     return
                 event = dict(agent=client, turn_id=str(epoch), role='assistant',
                              phase='final_answer', text=answer)
-                text, = replies([json.dumps(event)])
-                if len(text) > self.plan['limit']:
-                    raise ValueError('too long')
+                cap = self.plan['limit']
+                text, = replies([json.dumps(event)], max_chars=None)
+                if len(text) > cap:
+                    window = text[:cap]
+                    cut = max((window.rfind(ch) for ch in '。！？；\n'), default=-1)
+                    text = (text[:cut + 1] if cut >= max(12, cap // 3) else window).strip()
                 raw = render(text, self.plan['voice'], self.plan['rate'])
                 if self.plan.get('soften') is True:
                     raw = soften_pauses(raw)
@@ -572,9 +575,10 @@ class Bridge:
 
                 def verify_source():
                     self.check_plan()
-                    cursor.verify(path)
-                    if snapshot and Cursor.at_end(path) != snapshot:
-                        raise ValueError('ambiguous reply')
+                    if path is not None:
+                        cursor.verify(path)
+                        if snapshot and Cursor.at_end(path) != snapshot:
+                            raise ValueError('ambiguous reply')
 
                 with self.lock:
                     if valid():
@@ -582,7 +586,7 @@ class Bridge:
                         now = time.monotonic()
                         print(f'回传准备完成 · 提交到合成 {rendered-submitted:.2f} 秒 · 额外等待自检 {now-rendered:.2f} 秒', flush=True)
             except Exception as exc:
-                print('回传已跳过 · '+type(exc).__name__, flush=True)
+                print('回传已跳过 · ' + error_detail(exc), flush=True)
 
         # Cancelled workers can finish cleanup without suppressing the next group's reply.
         self.worker = threading.Thread(target=wait, daemon=True)

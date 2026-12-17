@@ -128,7 +128,7 @@ def render_local(text, voice="Tingting", rate=180):
         return _normalize_pcm(raw)
 
 
-def replies(lines):
+def replies(lines, *, max_chars=180):
     seen = set()
     for line in lines:
         event = json.loads(line)
@@ -148,7 +148,7 @@ def replies(lines):
         text = ' '.join(text.replace('**', '').split())
         if not text:
             continue
-        if len(text) > 180 or '[[' in text or len(seen) >= 16:
+        if (max_chars is not None and len(text) > max_chars) or '[[' in text or len(seen) >= 16:
             raise ValueError('unsafe markup or batch limit exceeded')
         seen.add(key)
         yield text
