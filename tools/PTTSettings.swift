@@ -1191,6 +1191,7 @@ final class TestSession: ObservableObject {
     @Published private(set) var doubaoFocusRequest = 0
 
     private var process: Process?
+    private var keepAwakeActivity: NSObjectProtocol?
     private var transcriptInput: FileHandle?
     @Published private(set) var stopping = false
     private var formal = false
@@ -1855,6 +1856,7 @@ final class TestSession: ObservableObject {
         if savedDot && savedDotReplies && savedDotProactive {
             startDotProactiveWatcher()
         }
+        beginKeepAwake()
 
         // Read on a single worker to preserve log order and split UTF-8 only at line boundaries.
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -1911,6 +1913,7 @@ final class TestSession: ObservableObject {
                 try? self.transcriptInput?.close()
                 self.transcriptInput = nil
                 self.process = nil
+                self.endKeepAwake()
                 self.running = false
                 self.inputMode = nil
             }
@@ -1925,9 +1928,24 @@ final class TestSession: ObservableObject {
         }
     }
 
+    private func beginKeepAwake() {
+        guard keepAwakeActivity == nil else { return }
+        keepAwakeActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
+            reason: "CommAgent listening for PTT voice"
+        )
+    }
+
+    private func endKeepAwake() {
+        guard let activity = keepAwakeActivity else { return }
+        ProcessInfo.processInfo.endActivity(activity)
+        keepAwakeActivity = nil
+    }
+
     func stop() {
         guard !stopping, let process, process.isRunning else { return }
         stopping = true
+        endKeepAwake()
         clearManualDotReview()
         let pendingTyping = typingTask
         pendingTyping?.cancel()
