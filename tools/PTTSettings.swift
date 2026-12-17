@@ -4338,9 +4338,13 @@ struct SettingsView: View {
                                 Toggle("回传", isOn: Binding(get: { plan[item.id].enabled },
                                     set: { newVal in
                                         plan[item.id].enabled = newVal
-                                        if newVal && plan[item.id].voiceTriggerOnly == nil
-                                            && !(item.id == TypingApp.codex.id && plan[item.id].dotMode == true) {
-                                            plan[item.id].voiceTriggerOnly = true
+                                        if newVal && !(item.id == TypingApp.codex.id && plan[item.id].dotMode == true) {
+                                            if plan[item.id].voiceTriggerOnly == nil {
+                                                plan[item.id].voiceTriggerOnly = true
+                                            }
+                                            if item.id == TypingApp.antigravity.id && plan[item.id].followActive == nil && plan[item.id].chat.isEmpty {
+                                                plan[item.id].followActive = true
+                                            }
                                         }
                                     }))
                             } else {
@@ -4366,6 +4370,17 @@ struct SettingsView: View {
                             }
                             Text("按回车前用 Codex 默认 ⌘⌥L 核对聊天，并恢复普通文字剪贴板。若剪贴板含文件、富文本，或没有本地聊天链接，本次不回传。")
                                 .font(.caption).foregroundStyle(.secondary)
+                        } else if item.id == TypingApp.antigravity.id && plan[item.id].enabled {
+                            Picker("Antigravity 回传来源", selection: Binding(
+                                get: { plan[item.id].followActive == true },
+                                set: { plan[item.id].followActive = $0 })) {
+                                Text("跟随当前 Antigravity 聊天（免填 UUID）").tag(true)
+                                Text("固定绑定（填聊天 UUID）").tag(false)
+                            }
+                            if plan[item.id].followActive == true {
+                                Text("自动按本次发送内容的摘要匹配当前 Antigravity 对话，无需手动填写 UUID。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         if ReplyPlan.supported.contains(item.id)
                             && plan.enabled && plan[item.id].enabled
@@ -4382,7 +4397,8 @@ struct SettingsView: View {
                             }
                         }
                         if ReplyPlan.supported.contains(item.id)
-                            && (item.id != TypingApp.codex.id || (plan[item.id].followActive != true && plan[item.id].dotMode != true)) {
+                            && plan[item.id].followActive != true
+                            && (item.id != TypingApp.codex.id || plan[item.id].dotMode != true) {
                             TextField("\(item.label) 聊天 UUID", text: Binding(get: { plan[item.id].chat },
                                 set: { plan[item.id].chat = $0 }))
                         }

@@ -91,7 +91,7 @@ struct ReplyPlan: Codable, Equatable {
         if Set(names).count != names.count { return "一个群只能绑定一个客户端，请检查重复群名。" }
         for id in active {
             if (groups[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                (id != "codex" || (self[id].followActive != true && self[id].dotMode != true)) &&
+                (self[id].followActive != true && (id != "codex" || self[id].dotMode != true)) &&
                     UUID(uuidString: self[id].chat.trimmingCharacters(in: .whitespacesAndNewlines)) == nil {
                 return "请给 \(id) 填写完整群名，并选择当前聊天或填写有效聊天 UUID。"
             }

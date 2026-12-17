@@ -159,6 +159,71 @@ def transcript(client, chat):
     raise ValueError('unverified chat')
 
 
+def recent_antigravity_sources(limit=8):
+    root = Path.home()/'.gemini'/'antigravity'/'brain'
+    if not root.is_dir():
+        return {}
+    candidates = []
+    for p in root.glob('*/.system_generated/logs/transcript.jsonl'):
+        try:
+            st = p.stat()
+            if p.resolve() == p and p.is_file():
+                candidates.append((st.st_mtime, p))
+        except OSError:
+            continue
+    candidates.sort(reverse=True)
+    result = {}
+    for _, p in candidates[:limit]:
+        try:
+            result[p] = Cursor.at_end(p)
+        except OSError:
+            continue
+    return result
+
+
+def follow_antigravity_auto(cursors, valid, expected, deadline):
+    """Locate whichever local Antigravity transcript receives the exact submitted USER_INPUT."""
+    root = Path.home()/'.gemini'/'antigravity'/'brain'
+    tracked = dict(cursors)
+    while valid() and time.monotonic() < deadline:
+        if root.is_dir():
+            for p in root.glob('*/.system_generated/logs/transcript.jsonl'):
+                if p not in tracked:
+                    try:
+                        if p.resolve() == p and p.is_file() and time.time() - p.stat().st_mtime < 30:
+                            tracked[p] = Cursor(0, 0)
+                    except OSError:
+                        pass
+        for path, cur in list(tracked.items()):
+            try:
+                with path.open('rb') as f:
+                    st = os.fstat(f.fileno())
+                    if st.st_size <= cur.offset:
+                        continue
+                    f.seek(cur.offset)
+                    while True:
+                        row_offset = f.tell()
+                        raw = f.readline(2**21)
+                        if not raw or not raw.endswith(b'\n'):
+                            break
+                        tracked[path] = Cursor(st.st_ino, f.tell())
+                        try:
+                            row = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if (row.get('type') == 'USER_INPUT' and row.get('source') == 'USER_EXPLICIT'
+                                and row.get('status') == 'DONE' and type(row.get('step_index')) is int):
+                            match = re.fullmatch(
+                                r'<USER_REQUEST>(.*?)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>)?\s*',
+                                row.get('content', ''), re.DOTALL)
+                            if match and digest(match[1]) == expected:
+                                return follow_antigravity(path, Cursor(st.st_ino, row_offset), valid, expected)
+            except OSError:
+                continue
+        time.sleep(.2)
+    return None
+
+
 def follow_antigravity(path, cursor, valid, expected):
     """Only an explicit request followed by one completed, tool-free model answer.
 
@@ -256,7 +321,7 @@ def routes(plan):
             continue
         if client == 'codex' and config.get('dotMode') is True:
             continue  # Native Dot is handled exclusively by the dedicated App session.
-        if client == 'codex' and config.get('followActive') is True:
+        if client in ('codex', 'antigravity') and config.get('followActive') is True:
             result[group] = Route(client, None)
         elif chat := canonical_uuid(config.get('chat')):
             result[group] = Route(client, chat)
@@ -314,8 +379,11 @@ class Bridge:
             self.check_plan()
             source = None
             if route.client != 'codex':
-                path = transcript(*route)
-                source = Source(path, Cursor.at_end(path))
+                if route.chat is None and route.client == 'antigravity':
+                    source = Source(None, recent_antigravity_sources())
+                else:
+                    path = transcript(*route)
+                    source = Source(path, Cursor.at_end(path))
             epoch, sid = self.generation, press[1]
             self.group = group
             started = time.monotonic()
@@ -398,7 +466,10 @@ class Bridge:
                     answer = follow(tail(path, cursor, valid, lambda: confirmation_deadline),
                                     fingerprint, submitted_at=sent_at, accepted=confirmed)
                 else:
-                    answer, snapshot = follow_antigravity(path, cursor, valid, fingerprint) or (None, None)
+                    if path is None:
+                        answer, snapshot = follow_antigravity_auto(cursor, valid, fingerprint, confirmation_deadline) or (None, None)
+                    else:
+                        answer, snapshot = follow_antigravity(path, cursor, valid, fingerprint) or (None, None)
                 if not answer or not valid():
                     print('回传跳过 · 对话未匹配或已取消', flush=True)
                     return

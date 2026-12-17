@@ -88,6 +88,15 @@ struct PlanTests {
         // Dot mode always replies regardless of voiceTriggerOnly.
         vibe["codex"].dotMode = true
         precondition(vibe.matchedVoiceTrigger(for: "codex", in: "今天天气怎么样") == "")
+        // Antigravity followActive does not require a manual UUID.
+        var ag = try load(fixture)
+        ag["codex"].enabled = false
+        ag["antigravity"].enabled = true
+        ag["antigravity"].followActive = true
+        ag["antigravity"].chat = ""
+        ag.groups["antigravity"] = "Antigravity"
+        let agSaved = try reopen(ag)
+        precondition(ag.error == nil && agSaved.armed)
         print("PASS: old settings, one-shot opt-out, separate bindings, master switch, restart, duplicate group")
     }
 }
