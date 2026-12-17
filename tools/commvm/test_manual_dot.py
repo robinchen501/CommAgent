@@ -68,6 +68,63 @@ class ManualDotTests(unittest.TestCase):
             work.join(2)
             self.assertFalse(work.is_alive())
 
+    def test_inbound_mode_never_synthesizes_or_sends(self):
+        self.bridge.close()
+        self.bridge = ManualDotBridge(Path('/no-device-test'), self.stop, self.monitor, 'A',
+                                      inbound=True, early_check=True)
+        self.addCleanup(self.bridge.close)
+        nonce = self.begin()
+        self.assertTrue(nonce)
+        self.ack(nonce)
+        self.send(nonce)
+        self.assertFalse(self.bridge.busy('A'))
+        self.render.assert_not_called()
+        self.probe.assert_not_called()
+        self.tx.assert_not_called()
+
+    def test_saved_dot_settings_and_return_to_normal(self):
+        import tempfile, json, hashlib
+        from commvm.live_reply import routes
+        with tempfile.TemporaryDirectory() as root:
+            self.bridge.rt = Path(root)
+            path = Path(root)/'reply-plan.json'
+            client = dict(enabled=True, dotMode=True, followActive=True)
+            plan = dict(enabled=True, live=True, persistentReplies=True, groups={'codex':'A'},
+                        clients={'codex':client}, voice='Tingting', rate=210, limit=25)
+            def write():
+                data = json.dumps(plan).encode()
+                path.write_bytes(data)
+                self.bridge.fingerprint = hashlib.sha256(data).hexdigest()
+            write()
+            self.assertNotIn('A', routes(plan))
+            self.bridge.check_sources()
+            for sid in (101,102):
+                self.bridge.until = 0
+                nonce = self.begin(sid)
+                self.ack(nonce)
+                self.send(nonce)
+                self.join_worker()
+                self.assertTrue(self.bridge.busy('A'))
+                self.join_worker()
+            self.assertEqual(self.tx.call_count, 2)
+            self.assertEqual(self.render.call_args.args[2], 210)
+            self.bridge.until = 0
+            nonce = self.begin(103)
+            self.ack(nonce)
+            path.write_bytes(b'{}')
+            self.send(nonce)
+            self.join_worker()
+            self.assertFalse(self.bridge.busy('A'))
+            self.assertEqual(self.tx.call_count, 2)
+            for flag in ('enabled', 'dotMode'):
+                client[flag] = False
+                write()
+                with self.assertRaises(ValueError):
+                    self.bridge.check_sources()
+                client[flag] = True
+            client['dotMode'] = False
+            self.assertIn('A', routes(plan))
+
     def test_early_probe_overlaps_reply_but_cannot_send_alone(self):
         self.bridge.early_check = True
         release = threading.Event()

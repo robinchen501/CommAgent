@@ -198,6 +198,28 @@ struct TypingTarget {
         }
     }
 
+    static func openDot() async -> Self? {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: TypingApp.codex.bundleIdentifier)
+            .first(where: { !$0.isTerminated }), await bringToFront(app, window: nil) else { return nil }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        enableWebAccessibility(for: ax)
+        guard let window = element(ax, kAXFocusedWindowAttribute) else { return nil }
+        if DotSurface.composer(window) == nil, let button = DotSurface.sidebarButton(window) {
+            guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return nil }
+        }
+        for _ in 0..<16 {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard app.isActive, !Task.isCancelled, let current = element(ax, kAXFocusedWindowAttribute),
+                  CFEqual(current, window) else { return nil }
+            if let field = DotSurface.composer(window) {
+                _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if case .success(let pinned) = pickDotEditor(), CFEqual(pinned.field, field),
+                   DotSurface.dotList(field) != nil { return pinned }
+            }
+        }
+        return nil
+    }
+
     static func pickDotEditor() -> Result<Self, DotPickFailure> {
         guard AXIsProcessTrusted() else { return .failure(.permission) }
         guard let app = NSWorkspace.shared.frontmostApplication,
@@ -1245,6 +1267,14 @@ final class TestSession: ObservableObject {
     var savedReplyHash: String?
     private var replyDigest: String?
     @Published var manualDotEnabled = false
+    var savedDotGroup: String?
+    var savedDotReplies = false
+    private var dotList: AXUIElement?
+    private var effectiveDotMode: DotReplyMode { dotList == nil ? dotMode : (savedDotReplies ? .automatic : .manual) }
+    private func matchesDotList(_ target: TypingTarget) -> Bool {
+        guard let dotList else { return true }
+        return DotSurface.dotList(target.field).map { CFEqual($0.0, dotList) } == true
+    }
     @Published var dotSingleTurn = true
     private var dotTurnUsed = false
     @Published var dotMode = DotReplyMode.manual
@@ -1253,9 +1283,9 @@ final class TestSession: ObservableObject {
     private var dotBaseline: (String, DotSurface, String)?
 
     private func watchDotReply(_ ticket: ManualDotTicket) {
-        guard dotMode != .manual, let (nonce, surface, question) = dotBaseline,
+        guard effectiveDotMode != .manual, let (nonce, surface, question) = dotBaseline,
               nonce == ticket.nonce, let target = typingTarget else {
-            if dotMode != .manual {
+            if effectiveDotMode != .manual {
                 manualDotStatus = "未能核对提交前的对话，请手动粘贴"
                 log("Dot 未启动自动提取 · 本轮无有效对话定位")
             }
@@ -1264,7 +1294,7 @@ final class TestSession: ObservableObject {
         dotBaseline = nil
         manualDotStatus = "正在等待本轮短回复，请保持原窗口和输入框聚焦"
         log("Dot 已核对来源群和轮次 · 等待回复")
-        let mode = dotMode
+        let mode = effectiveDotMode
         dotReader = Task { @MainActor [weak self] in
             var gate = DotFinalGate(question)
             var budget = DotRenderBudget()
@@ -1272,7 +1302,7 @@ final class TestSession: ObservableObject {
             while !Task.isCancelled, Date() < ticket.until {
                 try? await Task.sleep(for: .milliseconds(550))
                 guard !Task.isCancelled, let self, self.manualDotTurn == ticket,
-                      self.manualDotRunning, !self.stopping, self.dotMode == mode else { return }
+                      self.manualDotRunning, !self.stopping, self.effectiveDotMode == mode else { return }
                 do {
                     guard target.isFocused, target.app.isActive else { throw DotSurface.Failure.focus }
                     let row = try surface.read(target.field)
@@ -1374,9 +1404,11 @@ final class TestSession: ObservableObject {
         let label = TypingApp.selectionLabel(for: selectionID)
         status = selectionID == "auto" ? "正在读取当前群名并定位目标输入框" : "正在定位当前 \(label) 聊天的输入框"
         Task { @MainActor in
+            var resolvedChannel: String?
             var resolvedApp = TypingApp.resolve(selectionID: selectionID, channelName: nil)
             if selectionID == "auto" {
                 let channel = await Task.detached(priority: .utility) { GroupChannel.read(from: root) }.value
+                resolvedChannel = channel.name
                 onChannelResolved(channel)
                 resolvedApp = TypingApp.resolve(selectionID: selectionID, channelName: channel.name)
                 if let app = resolvedApp, let channelName = channel.name {
@@ -1402,10 +1434,33 @@ final class TestSession: ObservableObject {
                 return
             }
             status = "正在定位当前 \(app.label) 聊天的输入框"
+            if app.id == TypingApp.codex.id, let group = savedDotGroup {
+                if selectionID != "auto" {
+                    let channel = await Task.detached(priority: .utility) { GroupChannel.read(from: root) }.value
+                    resolvedChannel = channel.name
+                    onChannelResolved(channel)
+                }
+                guard resolvedChannel == group, let pinned = await TypingTarget.openDot() else {
+                    selectingTypingTarget = false
+                    status = resolvedChannel == group ? "Dot 未启动 · 请打开 Dot 并确认输入框为空" : "Dot 未启动 · 当前群与 Codex 设置不符"
+                    log(status)
+                    release(.direct)
+                    return
+                }
+                selectingTypingTarget = false
+                onReady(pinned)
+                return
+            }
             let result = await TypingTarget.currentComposer(for: app)
             selectingTypingTarget = false
             switch result {
             case .ready(let target):
+                if app.id == TypingApp.codex.id && DotSurface.dotList(target.field) != nil {
+                    status = "普通 Codex 模式 · 请先选择普通聊天，或在双向语音中勾选 Dot 模式"
+                    log(status)
+                    release(.direct)
+                    return
+                }
                 if target.clipboardCompat {
                     self.log("\(app.label) 未暴露标准输入框，已启用兼容模式（请确保光标停留在聊天输入框内）")
                 }
@@ -1545,18 +1600,22 @@ final class TestSession: ObservableObject {
         env.removeValue(forKey: "COMMVM_ARMED")
         env.removeValue(forKey: "COMMVM_MANUAL_DOT")
         env.removeValue(forKey: "COMMVM_DOT_EARLY_CHECK")
+        env.removeValue(forKey: "COMMVM_DOT_PLAN")
+        env.removeValue(forKey: "COMMVM_DOT_INBOUND")
+        dotList = nil
         manualDotRunning = false
         activeDotGroup = ""
         advertisedDotNonce = nil
         clearManualDotReview()
         manualDotConfirmedDraft = ""
-        if manualDotEnabled {
-            guard let group = ManualDotText.group(manualDotGroup),
+        let savedDot = !manualDotEnabled && typing?.pinnedManualDotEditor == true
+        if manualDotEnabled || savedDot {
+            guard let group = ManualDotText.group(savedDot ? (savedDotGroup ?? "") : manualDotGroup),
                   let typing, handsFree, automaticDictation, !manualDictation, typing.pinnedManualDotEditor,
                   typing.app.bundleIdentifier == TypingApp.codex.bundleIdentifier,
                   !typing.clipboardCompat,
                   FileManager.default.fileExists(atPath: root.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path) else {
-                status = "Dot 手动回传需要桌面 Dot 输入框、CommVM 实时取音和测试群全名；未启动"
+                status = "Dot 模式需要桌面 Dot 输入框、CommVM 实时取音和完整群名；未启动"
                 manualDotStatus = status
                 return
             }
@@ -1564,8 +1623,22 @@ final class TestSession: ObservableObject {
                 reportDotPicker(why.message)
                 return
             }
+            if savedDot {
+                guard let (list, _) = DotSurface.dotList(typing.field) else {
+                    status = "Dot 窗口已变化，请重新启动"
+                    return
+                }
+                if savedDotReplies {
+                    guard armReplies, let savedReplyHash else { status = "请重新保存双向语音设置"; return }
+                    env["COMMVM_DOT_PLAN"] = savedReplyHash
+                } else {
+                    env["COMMVM_DOT_INBOUND"] = "1"
+                }
+                dotList = list
+                log(savedDotReplies ? "Dot 模式 · 连续双向语音" : "Dot 模式 · 单向听写，不回传")
+            }
             env["COMMVM_MANUAL_DOT"] = group
-            if dotMode == .automatic { env["COMMVM_DOT_EARLY_CHECK"] = "1" }
+            if effectiveDotMode == .automatic { env["COMMVM_DOT_EARLY_CHECK"] = "1" }
             activeDotGroup = group
             dotTurnUsed = false
             manualDotRunning = true
@@ -1776,7 +1849,11 @@ final class TestSession: ObservableObject {
                 case "PTT_DIRECT_RETRY_BEGIN": startNativeDictation(isRetry: true)
                 case "PTT_DIRECT_RETRY_CHECK": confirmRetryDraft()
                 case "PTT_HANDSFREE_BEGIN":
-                    if manualDotRunning && dotSingleTurn {
+                    if manualDotRunning && dotList != nil && advertisedDotNonce == nil {
+                        skipNativeDictation("Dot 未确认来源群或本轮按键 · 已跳过")
+                        return nil
+                    }
+                    if manualDotRunning && dotList == nil && dotSingleTurn {
                         guard !dotTurnUsed, advertisedDotNonce != nil else {
                             stop()
                             return nil
@@ -1975,7 +2052,7 @@ final class TestSession: ObservableObject {
         activeChannelName = channelName
         if manualDotRunning {
             let allowed = channelName == activeDotGroup && typingTarget?.pinnedManualDotEditor == true
-            if !allowed { log("Dot 手动模式不切换输入框：已跳过其他群") }
+            if !allowed { log("Dot 模式不切换输入框：已跳过其他群") }
             replyToCapture(allowed)
             return
         }
@@ -1988,6 +2065,12 @@ final class TestSession: ObservableObject {
         guard let nextApp = TypingApp.matching(channelName: channelName) else {
             log("群「\(channelName)」未匹配任何已配置目标，保持原上屏目标")
             replyToCapture(false)
+            return
+        }
+        if nextApp.id == TypingApp.codex.id && savedDotGroup != nil {
+            log("已切到 Dot 群，请重新启动 Dot 模式")
+            replyToCapture(false)
+            stop()
             return
         }
         desiredTargetApp = nextApp
@@ -2069,7 +2152,7 @@ final class TestSession: ObservableObject {
                 }
             }
             let focused: Bool
-            if self.manualDotRunning { focused = target.isFocused }
+            if self.manualDotRunning { focused = target.isFocused && self.matchesDotList(target) }
             else { focused = await target.activate() }
             if !self.manualDotRunning, !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping {
                 if let recovered = await target.recoverComposer(), recovered.isFocused,
@@ -2096,7 +2179,8 @@ final class TestSession: ObservableObject {
                 self.replyToCapture(false)
                 return
             }
-            guard target.isFocused else {
+            guard target.isFocused, self.matchesDotList(target),
+                  self.manualDotRunning || target.targetApp?.id != TypingApp.codex.id || DotSurface.dotList(target.field) == nil else {
                 self.skipNativeDictation(self.manualDotRunning
                     ? "原 Dot 输入框不再聚焦 · 跳过；请回到所选输入框，不会自动重绑"
                     : "未能恢复或重新定位原窗口的输入框 · 本段已跳过")
@@ -2621,7 +2705,7 @@ final class TestSession: ObservableObject {
         let expected = (original as NSString).replacingCharacters(in: range, with: "")
         let bodyExists = !expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let dotSource = captureDotNonce
-        if manualDotRunning, !target.pinnedManualDotEditor || dotSource == nil {
+        if manualDotRunning, !matchesDotList(target) || !target.pinnedManualDotEditor || dotSource == nil {
             status = "已识别结束词，但原 Dot 输入框或来源群未确认 · 草稿保留，未按回车"
             return
         }
@@ -2667,13 +2751,13 @@ final class TestSession: ObservableObject {
                 }
                 if proof.armed { codexNonce = nonce }
             }
-            if manualDotRunning, dotSource == nil || captureDotNonce != dotSource
+            if manualDotRunning, !matchesDotList(target) || dotSource == nil || captureDotNonce != dotSource
                 || !target.dotComposerAttachmentsClear(expectedDraft: expected)
                 || target.readPinnedDotEditor()?.equals(expected, caretAt: range.location) != true {
                 status = "Dot 来源、附件、文字或光标未通过末次复核 · 未按回车"
                 return
             }
-            if manualDotRunning, dotMode != .manual, let nonce = dotSource {
+            if manualDotRunning, effectiveDotMode != .manual, let nonce = dotSource {
                 dotBaseline = nil
                 do {
                     let surface = try DotSurface.capture(target.field)
@@ -2692,9 +2776,11 @@ final class TestSession: ObservableObject {
                !Task.isCancelled, !stopping, captureDotNonce == nonce {
                 // The existing Return was issued, and the same focused editor
                 // then cleared. This does NOT read or certify a Dot message.
-                awaitingDotNonce = nonce
                 manualDotConfirmedDraft = ""
-                replyDigest = "dot-manual:" + nonce
+                if dotList == nil || savedDotReplies {
+                    awaitingDotNonce = nonce
+                    replyDigest = "dot-manual:" + nonce
+                }
             } else if pressed && armReplies && !manualDotRunning {
                 let message = expected.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let codexNonce {
@@ -2944,7 +3030,7 @@ struct SettingsView: View {
         case parameters = "转写参数"
         case shortcuts = "语音快捷指令"
         case replies = "双向语音"
-        case manualDot = "Dot 回传"
+        case manualDot = "Dot 手动测试"
         case log = "测试日志"
 
         var icon: String {
@@ -3339,7 +3425,10 @@ struct SettingsView: View {
                     }
                     Divider().frame(height: 18).padding(.horizontal, 4)
                     Text(session.manualDotEnabled ? session.dotMode.rawValue
-                         : repliesChanged ? "请保存双向语音设置" : session.armReplies ? "自动回传已开启" : "自动回传已关闭")
+                         : repliesChanged ? "请保存双向语音设置"
+                         : savedPlan.dotGroup != nil && (targetSelectionID == "codex" || (targetSelectionID == "auto" && groupChannel.name == savedPlan.dotGroup))
+                            ? (savedPlan.dotReplies ? "Dot 双向语音" : "Dot 单向听写")
+                            : session.armReplies ? "自动回传已开启" : "自动回传已关闭")
                         .font(.caption).foregroundStyle(.secondary)
                     Button(session.manualDotEnabled ? "选择 Dot 输入框" : "启动") {
                         page = .log
@@ -3876,6 +3965,8 @@ struct SettingsView: View {
                 let saved = try ReplyPlan.load(data)
                 savedPlan = saved
                 plan = saved
+                session.savedDotGroup = saved.dotGroup
+                session.savedDotReplies = saved.dotReplies
                 session.armReplies = saved.armed
                 session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             }
@@ -3894,6 +3985,9 @@ struct SettingsView: View {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(saved)
             try data.write(to: url, options: .atomic)
+            session.manualDotEnabled = false
+            session.savedDotGroup = saved.dotGroup
+            session.savedDotReplies = saved.dotReplies
             session.armReplies = saved.armed
             session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             plan = saved
@@ -3911,8 +4005,10 @@ struct SettingsView: View {
     private var manualDotSettings: some View {
         VStack(spacing: 14) {
             card("同一个 Dot 聊天", icon: "mic") {
-                Toggle("本次监听启用 Dot 回传", isOn: $session.manualDotEnabled)
-                    .disabled(session.running || session.selectingTypingTarget)
+                Toggle("手动测试（仅本次监听）", isOn: $session.manualDotEnabled)
+                    .disabled(session.running || session.selectingTypingTarget || savedPlan.dotGroup != nil)
+                Text("日常使用请在「双向语音 → Codex」勾选 Dot 模式。手动测试需要先关闭已保存的 Dot 模式。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("仅允许首轮提问，下一轮开始前停止", isOn: $session.dotSingleTurn)
                     .disabled(!session.manualDotEnabled || session.running || session.selectingTypingTarget)
                 Picker("本次回复方式", selection: $session.dotMode) {
@@ -4002,7 +4098,7 @@ struct SettingsView: View {
                 Text("超过上限时停止本批生成，避免截断回复。").font(.caption).foregroundStyle(.secondary)
             }
             card("按来源群回传", icon: "person.2") {
-                Text("群名须与对讲机完全一致。Codex 可跟随当前本地聊天；固定绑定需要聊天 UUID。")
+                Text("群名须与对讲机完全一致。勾选 Dot 模式使用 Dot，取消后使用普通 Codex 聊天。")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(targets) { item in
                     VStack(alignment: .leading, spacing: 6) {
@@ -4010,6 +4106,11 @@ struct SettingsView: View {
                             Text(item.label).frame(width: 110, alignment: .leading)
                             TextField("完整群名", text: Binding(get: { plan.groups[item.id] ?? "" },
                                 set: { plan.groups[item.id] = $0 }))
+                            if item.id == TypingApp.codex.id {
+                                Toggle("Dot 模式", isOn: Binding(get: { plan[item.id].dotMode == true },
+                                    set: { plan[item.id].dotMode = $0 ? true : nil }))
+                                    .disabled(session.running || session.selectingTypingTarget)
+                            }
                             if ReplyPlan.supported.contains(item.id) {
                                 Toggle("回传", isOn: Binding(get: { plan[item.id].enabled },
                                     set: { plan[item.id].enabled = $0 }))
@@ -4017,7 +4118,12 @@ struct SettingsView: View {
                                 Text("仅听写").foregroundStyle(.secondary)
                             }
                         }
-                        if item.id == TypingApp.codex.id {
+                        if item.id == TypingApp.codex.id && plan[item.id].dotMode == true {
+                            Text(plan.enabled && plan[item.id].enabled
+                                 ? "启动时打开 Dot，连续回传短回复到上方群（最多 160 字）。取消勾选可恢复普通 Codex 设置。"
+                                 : "启动时打开 Dot，只提交听写。开启总开关和 Codex 回传后可双向对讲。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else if item.id == TypingApp.codex.id {
                             Picker("Codex 回传来源", selection: Binding(
                                 get: { plan[item.id].followActive == true },
                                 set: { plan[item.id].followActive = $0 })) {
@@ -4028,7 +4134,7 @@ struct SettingsView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         if ReplyPlan.supported.contains(item.id)
-                            && (item.id != TypingApp.codex.id || plan[item.id].followActive != true) {
+                            && (item.id != TypingApp.codex.id || (plan[item.id].followActive != true && plan[item.id].dotMode != true)) {
                             TextField("\(item.label) 聊天 UUID", text: Binding(get: { plan[item.id].chat },
                                 set: { plan[item.id].chat = $0 }))
                         }

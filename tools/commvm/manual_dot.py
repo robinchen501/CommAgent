@@ -1,5 +1,7 @@
 """Single explicitly approved, user-selected Dot reply. No chat or clipboard access."""
 import base64
+import hashlib
+import json
 from concurrent.futures import Future
 from dataclasses import dataclass
 import re
@@ -11,7 +13,7 @@ import unicodedata
 
 from .live_reply import Bridge
 from .radio_tx import TxTrace, error_class, prepare_turn
-from .reply_gain import prepare_pcm
+from .reply_gain import prepare_pcm, soften_pauses
 from .reply_queue import render
 
 REVIEW_SECONDS = 90
@@ -49,18 +51,34 @@ class Review:
 class ManualDotBridge(Bridge):
     """Never call native-chat sources. Final content is asserted by the operator."""
 
-    def __init__(self, rt, stop, monitor, group, *, early_check=False):
+    def __init__(self, rt, stop, monitor, group, *, early_check=False, inbound=False, plan_hash=None):
         if not group_name(group):
             raise ValueError('missing unique Dot test group')
         super().__init__(rt, stop, monitor, dict(groups={}))
-        self.early_check = early_check
+        self.inbound = inbound
+        self.early_check = early_check and not inbound
+        self.fingerprint = plan_hash
         self.allowed_group = group
         self.review = None
         self.announced = False
 
     def check_sources(self):
-        # Submitted input is verified by the supervised App pipe. No log tails.
-        pass
+        if self.inbound or not self.fingerprint:
+            return
+        data = (self.rt / "reply-plan.json").read_bytes()
+        if hashlib.sha256(data).hexdigest() != self.fingerprint:
+            raise ValueError("binding changed")
+        plan = json.loads(data)
+        client = plan["clients"]["codex"]
+        if not (all(plan.get(key) is True for key in ("enabled", "live", "persistentReplies"))
+                and client.get("enabled") is True and client.get("dotMode") is True
+                and plan["groups"]["codex"] == self.allowed_group
+                and sum(g.strip().casefold() == self.allowed_group.casefold()
+                        for g in plan["groups"].values()) == 1
+                and plan["voice"] in ("Tingting", "Eddy (中文（中国大陆）)")
+                and 120 <= plan["rate"] <= 240 and 20 <= plan["limit"] <= 180):
+            raise ValueError("invalid Dot settings")
+        self.plan = plan
 
     def cancel(self):
         if self.review and self.review.probe:
@@ -115,7 +133,7 @@ class ManualDotBridge(Bridge):
 
     def submitted(self, acknowledgment):
         turn = self.review
-        if (not turn or turn.submitted or not turn.valid()
+        if (self.inbound or not turn or turn.submitted or not turn.valid()
                 or acknowledgment != 'dot-manual:'+turn.nonce):
             self.cancel()
             return
@@ -126,7 +144,7 @@ class ManualDotBridge(Bridge):
 
     def command(self, message, group):
         """Called only from the live listener's idle App control path."""
-        if not message:
+        if self.inbound or not message:
             return
         if message.startswith('DOT_CANCEL:'):
             if self.review and message == 'DOT_CANCEL:'+self.review.nonce:
@@ -148,7 +166,7 @@ class ManualDotBridge(Bridge):
             if len(parts[3]) > 1024:
                 raise ValueError('too long')
             text = plain_text(base64.b64decode(parts[3], validate=True).decode('utf-8'))
-            if text is None:
+            if text is None or len(text) > self.plan.get('limit', MAX_PLAIN_TEXT):
                 raise ValueError('invalid selected text')
         except (ValueError, UnicodeError):
             print('Dot 回传已跳过 · 文本无效，不重发', flush=True)
@@ -158,6 +176,7 @@ class ManualDotBridge(Bridge):
         valid = turn.valid
 
         def check_source():
+            self.check_plan()
             if not valid() or turn.group != self.allowed_group:
                 raise ValueError('Dot 来源群或本轮已经变化')
 
@@ -168,7 +187,10 @@ class ManualDotBridge(Bridge):
                 if turn.probe is not None:
                     print(f'Dot 收到最终回复 · 按键后 {time.monotonic()-valid.dot_started:.2f} 秒', flush=True)
                 stage = '开麦前：本机合成'
-                pcm = prepare_pcm(render(text, 'Tingting', 180))
+                raw = render(text, self.plan.get('voice', 'Tingting'), self.plan.get('rate', 180))
+                if self.plan.get('soften') is True:
+                    raw = soften_pauses(raw)
+                pcm = prepare_pcm(raw)
                 stage = '开麦前：复核本轮来源'
                 check_source()
                 # Same preflight and exclusive local capture as existing replies.

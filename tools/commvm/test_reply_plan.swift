@@ -30,6 +30,27 @@ struct PlanTests {
         let legacy = try reopen(load(oneShot))
         precondition(!legacy.armed && !legacy["codex"].enabled)
         precondition(plan["codex"].followActive == nil)
+        precondition(plan.dotGroup == nil && !plan.dotReplies)
+        var dot = plan
+        dot["codex"].dotMode = true
+        dot = try reopen(dot)
+        precondition(dot.dotGroup == "A" && dot.dotReplies)
+        dot.enabled = false
+        dot = try reopen(dot)
+        precondition(dot.dotGroup == "A" && !dot.dotReplies)
+        dot.enabled = true
+        dot["codex"].enabled = false
+        dot = try reopen(dot)
+        precondition(dot.dotGroup == "A" && !dot.dotReplies)
+        dot["codex"].enabled = true
+        dot["codex"].dotMode = false
+        dot = try reopen(dot)
+        precondition(dot.dotGroup == nil && dot.armed && dot["codex"].chat == id)
+        dot["codex"].dotMode = true
+        dot["codex"].chat = ""
+        precondition(dot.error == nil)
+        dot.groups["codex"] = ""
+        precondition(dot.error != nil)
         var follow = plan
         follow["codex"].followActive = true
         follow["codex"].chat = ""

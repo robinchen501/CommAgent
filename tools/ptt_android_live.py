@@ -583,7 +583,8 @@ def dictation_end_event(voiced_frames):
 
 def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_frames_limit, max_frames_limit):
     dot_group = os.environ.get("COMMVM_MANUAL_DOT")
-    monitor = GroupFollowMonitor(strict_manual=bool(dot_group)).start()
+    inbound_dot = bool(dot_group) and os.environ.get("COMMVM_DOT_INBOUND") == "1"
+    monitor = GroupFollowMonitor(strict_manual=bool(dot_group) and not inbound_dot).start()
     bridge = None
     try:
         auto_binding = os.environ.get("COMMVM_ARMED")
@@ -592,11 +593,12 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             # Do not fall back to any automatic route when manual mode was selected.
             if group_name(dot_group) and not auto_binding:
                 bridge = ManualDotBridge(RUNTIME, stopping, monitor, dot_group,
-                                         early_check=os.environ.get("COMMVM_DOT_EARLY_CHECK") == "1")
+                                         early_check=os.environ.get("COMMVM_DOT_EARLY_CHECK") == "1",
+                                         inbound=inbound_dot, plan_hash=os.environ.get("COMMVM_DOT_PLAN"))
         elif auto_binding:
             from commvm.live_reply import load_bridge
             bridge = load_bridge(RUNTIME, stopping, monitor, auto_binding)
-        if bridge:
+        if bridge and not inbound_dot:
             try:
                 cert = RUNTIME / "voice-lab/tx-profile/cert"
                 subprocess.run(["/usr/bin/openssl","x509","-checkend","60","-noout","-in",str(cert)],

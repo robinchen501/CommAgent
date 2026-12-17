@@ -270,6 +270,43 @@ struct DotSurface {
         guard role(node) == "AXHeading", let child = kids(node).first else { return "" }
         return str(child,"AXValue")
     }
+    // Search only navigation labels or editor roles. Never read a draft or a message body.
+    static func sidebarButton(_ window: AXUIElement) -> AXUIElement? {
+        locate(window, navigation: true)
+    }
+
+    static func composer(_ window: AXUIElement) -> AXUIElement? {
+        locate(window, navigation: false)
+    }
+
+    private static func locate(_ root: AXUIElement, navigation: Bool) -> AXUIElement? {
+        var found = [AXUIElement]()
+        var budget = 2400
+        func visit(_ node: AXUIElement, _ depth: Int, _ inNav: Bool) {
+            guard budget > 0, depth < 44, found.count < 2 else { return }
+            budget -= 1
+            let kind = role(node)
+            if kind == "AXTextArea" {
+                if !navigation && dotList(node) != nil { found.append(node) }
+                return
+            }
+            if kind == "AXStaticText" || kind == "AXTextField" { return }
+            if kind == "AXButton" {
+                if navigation && inNav && ["AXTitle","AXDescription"].contains(where: {
+                    str(node, $0).lowercased() == "dot"
+                }) { found.append(node) }
+                return
+            }
+            let sub = str(node, "AXSubrole")
+            if sub == "AXDocumentArticle" || sub == "AXLandmarkRegion" || has(node, "message-list") { return }
+            if navigation && sub == "AXLandmarkMain" { return }
+            if !navigation && sub == "AXLandmarkNavigation" { return }
+            for child in kids(node) { visit(child, depth + 1, inNav || sub == "AXLandmarkNavigation") }
+        }
+        visit(root, 0, false)
+        return budget > 0 && found.count == 1 ? found[0] : nil
+    }
+
     static func has(_ node: AXUIElement, _ name: String) -> Bool {
         (attr(node, "AXDOMClassList") as? [String])?.contains(name) == true
     }

@@ -8,6 +8,7 @@ struct ReplyPlan: Codable, Equatable {
         // Missing in old setups. Keep the explicitly bound chat until the
         // user selects current-chat mode; never widen a previous permission.
         var followActive: Bool?
+        var dotMode: Bool?
     }
 
     static let supported = ["codex", "antigravity"]
@@ -47,13 +48,24 @@ struct ReplyPlan: Codable, Equatable {
         enabled && live == true && persistentReplies == true && !active.isEmpty && error == nil
     }
 
+    // Selecting the page never enables transmission.
+    var dotGroup: String? {
+        guard self["codex"].dotMode == true else { return nil }
+        return groups["codex"]
+    }
+
+    var dotReplies: Bool { dotGroup != nil && armed && self["codex"].enabled }
+
     var error: String? {
+        if self["codex"].dotMode == true && (groups["codex"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "请填写 Dot 使用的 Codex 完整群名。"
+        }
         let names = groups.values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
         if Set(names).count != names.count { return "一个群只能绑定一个客户端，请检查重复群名。" }
         for id in active {
             if (groups[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                (id != "codex" || self[id].followActive != true) &&
+                (id != "codex" || (self[id].followActive != true && self[id].dotMode != true)) &&
                     UUID(uuidString: self[id].chat.trimmingCharacters(in: .whitespacesAndNewlines)) == nil {
                 return "请给 \(id) 填写完整群名，并选择当前聊天或填写有效聊天 UUID。"
             }

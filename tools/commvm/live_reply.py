@@ -254,6 +254,8 @@ def routes(plan):
         if (not group or names.count(group.casefold()) != 1 or not isinstance(config, dict)
                 or config.get('enabled') is not True):
             continue
+        if client == 'codex' and config.get('dotMode') is True:
+            continue  # Native Dot is handled exclusively by the dedicated App session.
         if client == 'codex' and config.get('followActive') is True:
             result[group] = Route(client, None)
         elif chat := canonical_uuid(config.get('chat')):
