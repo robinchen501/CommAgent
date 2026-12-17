@@ -68,6 +68,27 @@ class ManualDotTests(unittest.TestCase):
             work.join(2)
             self.assertFalse(work.is_alive())
 
+    def test_long_reply_splits_and_transmits_sequentially(self):
+        from commvm.manual_dot import split_for_ptt
+        long_text = ('第一段测试新闻内容。' * 15) + ('第二段测试新闻内容。' * 15)  # 300 chars
+        chunks = split_for_ptt(long_text)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(all(len(c) <= 180 and c.endswith('。') for c in chunks))
+        nonce = self.begin()
+        self.ack(nonce)
+        self.send(nonce, text=long_text)
+        self.join_worker()
+        self.assertTrue(self.bridge.busy('A'))
+        self.join_worker()
+        self.bridge.until = 0
+        self.assertTrue(self.bridge.busy('A'))
+        if self.bridge.chunk_worker:
+            self.bridge.chunk_worker.join(2)
+        self.assertTrue(self.bridge.busy('A'))
+        self.join_worker()
+        self.assertEqual(self.tx.call_count, 2)
+        self.assertEqual(self.render.call_count, 2)
+
     def test_inbound_mode_never_synthesizes_or_sends(self):
         self.bridge.close()
         self.bridge = ManualDotBridge(Path('/no-device-test'), self.stop, self.monitor, 'A',
@@ -220,7 +241,7 @@ class ManualDotTests(unittest.TestCase):
 
     def test_unconfirmed_progress_and_invalid_text_never_acknowledges_tx(self):
         for n, (phase, words) in enumerate([('progress','进度：处理中'), ('final', '   '),
-                                            ('final','新一条\u0000'), ('final','长'*161)]):
+                                            ('final','新一条\u0000'), ('final','长'*1001)]):
             nonce = self.begin(301+n)
             self.ack(nonce)
             self.send(nonce, words, phase=phase)

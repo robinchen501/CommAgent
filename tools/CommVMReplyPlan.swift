@@ -15,7 +15,7 @@ struct ReplyPlan: Codable, Equatable {
     var enabled = false
     var voice = "Tingting"
     var rate = 180
-    var limit = 100
+    var limit = 300
     var live: Bool?
     var persistentReplies: Bool?
     private var chat: String?  // Legacy Codex binding only.

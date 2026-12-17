@@ -487,7 +487,7 @@ def load_bridge(rt, stop, monitor, fingerprint):
         p = json.loads(data)
         if (p.get('persistentReplies') is True and p.get('live') is True and p['enabled'] is True
                 and routes(p) and p['voice'] in ('Tingting','Eddy (中文（中国大陆）)')
-                and 120 <= p['rate'] <= 240 and 20 <= p['limit'] <= 180):
+                and 120 <= p['rate'] <= 240 and 20 <= p['limit'] <= 1000):
             return Bridge(rt, stop, monitor, p, fingerprint)
     except Exception:
         pass

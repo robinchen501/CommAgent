@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 enum ManualDotText {
-    static let limit = 160
+    static let limit = 1000
 
     static func group(_ raw: String) -> String? {
         guard raw.unicodeScalars.allSatisfy({ allowed($0) && (!$0.properties.isWhitespace || $0 == " ") }) else { return nil }

@@ -1269,7 +1269,7 @@ final class TestSession: ObservableObject {
     @Published var manualDotEnabled = false
     var savedDotGroup: String?
     var savedDotReplies = false
-    var savedDotLimit = ManualDotText.limit
+    var savedDotLimit = 300
     private var dotList: AXUIElement?
     private var effectiveDotMode: DotReplyMode { dotList == nil ? dotMode : (savedDotReplies ? .automatic : .manual) }
     private func matchesDotList(_ target: TypingTarget) -> Bool {
@@ -4105,8 +4105,25 @@ struct SettingsView: View {
                            in: 120...240, step: 10)
                     Text("\(plan.rate) 词/分").monospacedDigit()
                 }
-                Stepper("回复上限  \(plan.limit) 字", value: $plan.limit, in: 20...180, step: 10)
-                Text("超过上限时停止本批生成，避免截断回复。").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text("回复上限")
+                    TextField("300", value: Binding(
+                        get: { plan.limit },
+                        set: { plan.limit = min(1000, max(20, $0)) }
+                    ), format: .number)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 68)
+                    Text("字")
+                    Stepper("", value: $plan.limit, in: 20...1000, step: 20).labelsHidden()
+                    Spacer()
+                    ForEach([160, 300, 500, 1000], id: \.self) { preset in
+                        Button("\(preset)") { plan.limit = preset }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                Text("默认 300 字，可自定义 20～1000 字；超过单次对讲时长时自动按句分段连续播报。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             card("按来源群回传", icon: "person.2") {
                 Text("群名须与对讲机完全一致。勾选 Dot 模式使用 Dot，取消后使用普通 Codex 聊天。")
@@ -4131,7 +4148,7 @@ struct SettingsView: View {
                         }
                         if item.id == TypingApp.codex.id && plan[item.id].dotMode == true {
                             Text(plan.enabled && plan[item.id].enabled
-                                 ? "启动时打开 Dot，连续回传短回复到上方群（最多 160 字）。取消勾选可恢复普通 Codex 设置。"
+                                 ? "启动时打开 Dot，连续回传回复到上方群（按上方字数上限，最高 1000 字）。取消勾选可恢复普通 Codex 设置。"
                                  : "启动时打开 Dot，只提交听写。开启总开关和 Codex 回传后可双向对讲。")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else if item.id == TypingApp.codex.id {

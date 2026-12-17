@@ -17,7 +17,8 @@ from .reply_gain import prepare_pcm, soften_pauses
 from .reply_queue import render
 
 REVIEW_SECONDS = 90
-MAX_PLAIN_TEXT = 160
+MAX_PLAIN_TEXT = 1000
+PTT_CHUNK_CHARS = 180
 
 
 def group_name(value):
@@ -33,6 +34,30 @@ def plain_text(value):
     """No generated edits: the preview and TTS must use the same selected words."""
     return (value if value == value.strip() and 1 <= len(value) <= MAX_PLAIN_TEXT
             and all(c == '\n' or unicodedata.category(c)[0] != 'C' for c in value) else None)
+
+
+def split_for_ptt(text, chunk_chars=PTT_CHUNK_CHARS):
+    """Split long replies into sentence-aligned chunks safe for Xiaomi's 60s single-PTT cap."""
+    text = text.strip()
+    if len(text) <= chunk_chars:
+        return [text]
+    chunks = []
+    rest = text
+    breaks = '。！？；\n'
+    while len(rest) > chunk_chars:
+        window = rest[:chunk_chars]
+        cut = max((window.rfind(ch) for ch in breaks), default=-1)
+        if cut >= max(12, chunk_chars // 3):
+            piece = rest[:cut + 1].strip()
+            rest = rest[cut + 1:].strip()
+        else:
+            piece = window.strip()
+            rest = rest[chunk_chars:].strip()
+        if piece:
+            chunks.append(piece)
+    if rest:
+        chunks.append(rest)
+    return chunks or [text]
 
 
 def encoded(value):
@@ -61,6 +86,8 @@ class ManualDotBridge(Bridge):
         self.allowed_group = group
         self.review = None
         self.announced = False
+        self.pending_chunks = []
+        self.chunk_worker = None
 
     def check_sources(self):
         if self.inbound or not self.fingerprint:
@@ -76,7 +103,7 @@ class ManualDotBridge(Bridge):
                 and sum(g.strip().casefold() == self.allowed_group.casefold()
                         for g in plan["groups"].values()) == 1
                 and plan["voice"] in ("Tingting", "Eddy (中文（中国大陆）)")
-                and 120 <= plan["rate"] <= 240 and 20 <= plan["limit"] <= 180):
+                and 120 <= plan["rate"] <= 240 and 20 <= plan["limit"] <= 1000):
             raise ValueError("invalid Dot settings")
         self.plan = plan
 
@@ -87,6 +114,8 @@ class ManualDotBridge(Bridge):
             print('PTT_DOT_RESET:'+self.review.nonce, flush=True)
         self.review = None
         self.announced = False
+        with self.lock:
+            self.pending_chunks = []
         super().cancel()
 
     def begin(self, group, press):
@@ -163,7 +192,7 @@ class ManualDotBridge(Bridge):
             self.cancel()
             return
         try:
-            if len(parts[3]) > 1024:
+            if len(parts[3]) > 8192:
                 raise ValueError('too long')
             text = plain_text(base64.b64decode(parts[3], validate=True).decode('utf-8'))
             if text is None or len(text) > self.plan.get('limit', MAX_PLAIN_TEXT):
@@ -180,6 +209,12 @@ class ManualDotBridge(Bridge):
             if not valid() or turn.group != self.allowed_group:
                 raise ValueError('Dot 来源群或本轮已经变化')
 
+        def synth(chunk_text):
+            raw = render(chunk_text, self.plan.get('voice', 'Tingting'), self.plan.get('rate', 180))
+            if self.plan.get('soften') is True:
+                raw = soften_pauses(raw)
+            return prepare_pcm(raw)
+
         def work():
             stage = '开麦前：复核本轮来源'
             try:
@@ -187,10 +222,10 @@ class ManualDotBridge(Bridge):
                 if turn.probe is not None:
                     print(f'Dot 收到最终回复 · 按键后 {time.monotonic()-valid.dot_started:.2f} 秒', flush=True)
                 stage = '开麦前：本机合成'
-                raw = render(text, self.plan.get('voice', 'Tingting'), self.plan.get('rate', 180))
-                if self.plan.get('soften') is True:
-                    raw = soften_pauses(raw)
-                pcm = prepare_pcm(raw)
+                chunks = split_for_ptt(text)
+                pcms = [synth(c) for c in chunks]
+                if len(pcms) > 1:
+                    print(f'Dot 长回复已分为 {len(pcms)} 段连续播报（共 {len(text)} 字）', flush=True)
                 stage = '开麦前：复核本轮来源'
                 check_source()
                 # Same preflight and exclusive local capture as existing replies.
@@ -204,7 +239,8 @@ class ManualDotBridge(Bridge):
                     print(f'Dot 合成和自检完成 · 按键后 {time.monotonic()-valid.dot_started:.2f} 秒', flush=True)
                 with self.lock:
                     if valid():
-                        self.ready = valid, check_source, pcm, prepared
+                        self.pending_chunks = [(valid, check_source, p, turn.group) for p in pcms[1:]]
+                        self.ready = valid, check_source, pcms[0], prepared
             except Exception as exc:
                 print(f'Dot 回传已跳过 · {stage} · 未请求按键 · {error_class(exc)} · 不重发', flush=True)
 
@@ -217,4 +253,33 @@ class ManualDotBridge(Bridge):
     def busy(self, group):
         if self.review and not self.review.valid():
             self.cancel()
-        return super().busy(group)
+        if super().busy(group):
+            return True
+        if self.chunk_worker and self.chunk_worker.is_alive():
+            return True
+        with self.lock:
+            next_item = self.pending_chunks.pop(0) if self.pending_chunks else None
+        if not next_item:
+            return False
+        valid, check_source, pcm, target_group = next_item
+        if group != target_group or not valid():
+            with self.lock:
+                self.pending_chunks = []
+            return False
+
+        def prep_next():
+            try:
+                check_source()
+                prepared = prepare_turn(self.rt, target_group, valid)
+                check_source()
+                with self.lock:
+                    if valid():
+                        self.ready = valid, check_source, pcm, prepared
+            except Exception as exc:
+                with self.lock:
+                    self.pending_chunks = []
+                print(f'Dot 后续分段回传已跳过 · {error_class(exc)} · 不重发', flush=True)
+
+        self.chunk_worker = threading.Thread(target=prep_next, daemon=True)
+        self.chunk_worker.start()
+        return True

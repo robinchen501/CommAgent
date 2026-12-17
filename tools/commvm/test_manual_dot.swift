@@ -36,7 +36,7 @@ struct ManualDotTests {
         precondition(gate.observe(user: "提问", answer: "二", complete: true) == nil)
         precondition(gate.observe(user: "提问", answer: "二", complete: true) == "二")
         for _ in 0..<2 {
-            precondition(gate.observe(user: "提问", answer: String(repeating: "字", count: 161), complete: true) == nil)
+            precondition(gate.observe(user: "提问", answer: String(repeating: "字", count: 1001), complete: true) == nil)
         }
         // Interim ack bubble must wait for the real second bubble, then cleanly fit maxChars.
         let t0 = Date(timeIntervalSince1970: 1_798_000_100)
@@ -75,7 +75,9 @@ struct ManualDotTests {
         precondition(next.approvalKey(for: "") == nil)
         precondition(ticket.command("处理中", confirmed: false, at: base) == nil)
         precondition(ticket.command("过期回复", confirmed: true, at: base.addingTimeInterval(90)) == nil)
-        precondition(ticket.command("长"+String(repeating: "字", count: 160), confirmed: true, at: base) == nil)
+        precondition(ticket.command("长"+String(repeating: "字", count: 1000), confirmed: true, at: base) == nil)
+        precondition(ticket.command(String(repeating: "字", count: 500), confirmed: true, at: base) != nil)
+        precondition(ticket.command(String(repeating: "字", count: 1000), confirmed: true, at: base) != nil)
         precondition(ticket.command("不可见\u{200B}", confirmed: true, at: base) == nil)
         let expected = Data("这是完整的回复。\n第二句话也保留。".utf8).base64EncodedString()
         precondition(ticket.command("这是完整的回复。\n第二句话也保留。", confirmed: true, at: base)
