@@ -131,7 +131,7 @@ def button(xml, group, *, local_check=False):
 
 
 # AppOps can become active before the microphone actually consumes PCM.
-CAPTURE_WARMUP = .30
+CAPTURE_WARMUP = .20
 # Keep a passed local loopback probe valid across Dot tool calls + cloud TTS.
 PREPARED_TTL = 45
 
@@ -181,7 +181,7 @@ def hold(touch, recording, inject, valid, timeout=2, *, trace=None, arm_floor=No
                     inject()
                     return
                 break
-            time.sleep(.06)
+            time.sleep(.03)
         raise RuntimeError('recording not confirmed')
     finally:
         if trace:
@@ -320,8 +320,9 @@ def controller(rt):
 def padded_audio(pcm, *, local_capture=False):
     # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
     # reference. Reserve margin for capture warmup, state checks and gRPC drain.
-    # Keep the live radio lead-in and tail exactly as before.
-    before, after = (6400, 3200) if local_capture else (11200, 4800)
+    # Live radio uses 300ms lead-in (on top of 200ms CAPTURE_WARMUP + 240ms prefill)
+    # and 200ms tail to minimize end-to-end reply latency without clipping.
+    before, after = (6400, 3200) if local_capture else (4800, 3200)
     data = bytes(before)+pcm+bytes(after)
     return data + bytes(-len(data)%320)
 
@@ -435,7 +436,7 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
                 raise
         if trace:
             trace.stage = TxStage.BASELINE
-        if (button(adb('exec-out','uiautomator','dump','/dev/tty'), group) != (x,y)
+        if ((prepared is None and button(adb('exec-out','uiautomator','dump','/dev/tty'), group) != (x,y))
                 or not isolated_music(adb('shell','dumpsys audio'))
                 or b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus')):
             raise ValueError('target changed')
