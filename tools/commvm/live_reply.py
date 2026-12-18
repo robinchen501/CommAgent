@@ -402,7 +402,8 @@ def routes(plan):
     return result
 
 
-PTT_PIPELINE_CHARS = 200
+# Keep each streamed PTT chunk <= ~18s (inside CommVMInputV1's zero-xrun clock-drift window).
+PTT_PIPELINE_CHARS = 110
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
