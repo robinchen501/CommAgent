@@ -4512,17 +4512,38 @@ struct SettingsView: View {
                 Text("普通 Codex / Antigravity 聊天选择「按语音口令触发」时，平时保持单向听写；仅在话里包含下方任意触发词时，本轮才会把回复语音播报到对讲机。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("逗号分隔，留空使用默认触发词", text: Binding(
-                    get: { plan.voiceTriggers ?? "" },
-                    set: { plan.voiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
-                    .textFieldStyle(.roundedBorder)
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("启用默认触发词", isOn: Binding(
+                        get: { plan.useDefaultVoiceTriggers != false },
+                        set: { plan.useDefaultVoiceTriggers = $0 ? nil : false }))
+                    Text("默认：\(ReplyPlan.defaultVoiceTriggers.joined(separator: "、"))")
+                        .font(.caption)
+                        .foregroundStyle(plan.useDefaultVoiceTriggers == false ? .tertiary : .secondary)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("自定义触发词")
+                        .font(.subheadline.weight(.medium))
+                    TextField("逗号或顿号分隔，例如：告诉我、汇报进度（可与默认叠加）", text: Binding(
+                        get: { plan.voiceTriggers ?? "" },
+                        set: { plan.voiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                        .textFieldStyle(.roundedBorder)
+                    if plan.useDefaultVoiceTriggers == false && plan.customVoiceTriggers.isEmpty {
+                        Text("未填写自定义触发词，已自动回退使用默认触发词。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
                 Text("当前生效：\(plan.effectiveVoiceTriggers.joined(separator: "、"))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack {
-                    Button("恢复默认") { plan.voiceTriggers = nil }
-                        .buttonStyle(.bordered)
-                        .disabled(plan.voiceTriggers == nil)
+                    Button("恢复默认") {
+                        plan.useDefaultVoiceTriggers = nil
+                        plan.voiceTriggers = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(plan.useDefaultVoiceTriggers == nil && plan.voiceTriggers == nil)
                     Spacer()
                     Text(repliesChanged && planStatus != "保存失败，请检查目录权限" ? "请保存更改" : planStatus)
                         .font(.caption)

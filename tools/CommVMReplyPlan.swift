@@ -23,6 +23,7 @@ struct ReplyPlan: Codable, Equatable {
     var persistentReplies: Bool?
     private var chat: String?  // Legacy Codex binding only.
     var soften: Bool?
+    var useDefaultVoiceTriggers: Bool?
     var voiceTriggers: String?
     var groups: [String: String] = [:]
     private var clients: [String: Client]?
@@ -61,14 +62,32 @@ struct ReplyPlan: Codable, Equatable {
     var dotReplies: Bool { dotGroup != nil && armed && self["codex"].enabled }
     var dotProactive: Bool { dotReplies && self["codex"].dotProactive == true }
 
-    var effectiveVoiceTriggers: [String] {
+    var customVoiceTriggers: [String] {
         let raw = (voiceTriggers ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return Self.defaultVoiceTriggers }
+        guard !raw.isEmpty else { return [] }
         let seps = CharacterSet(charactersIn: ",，、;；\n")
-        let items = raw.components(separatedBy: seps)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        return items.isEmpty ? Self.defaultVoiceTriggers : items
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in raw.components(separatedBy: seps) {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    var effectiveVoiceTriggers: [String] {
+        let custom = customVoiceTriggers
+        if useDefaultVoiceTriggers == false {
+            return custom.isEmpty ? Self.defaultVoiceTriggers : custom
+        }
+        var seen = Set(Self.defaultVoiceTriggers)
+        var merged = Self.defaultVoiceTriggers
+        for item in custom where seen.insert(item).inserted {
+            merged.append(item)
+        }
+        return merged
     }
 
     /// Returns "" when the client replies on every turn, the matched trigger phrase when
