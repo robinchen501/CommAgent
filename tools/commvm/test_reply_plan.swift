@@ -83,12 +83,17 @@ struct PlanTests {
         precondition(vibe.matchedVoiceTrigger(for: "codex", in: "请给我语音回复一下当前进度") == "语音回复")
         vibe.voiceTriggers = "报一下进度, 念出来"
         vibe = try reopen(vibe)
-        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "请给我语音回复一下") == "语音回复")
-        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度") == "报一下进度")
+        // Custom triggers default to Dot-only; defaults remain global.
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "请给我语音回复一下", isDot: false) == "语音回复")
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度", isDot: false) == nil)
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度", isDot: true) == "报一下进度")
+        vibe.customVoiceTriggersDotOnly = false
+        vibe = try reopen(vibe)
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度", isDot: false) == "报一下进度")
         vibe.useDefaultVoiceTriggers = false
         vibe = try reopen(vibe)
-        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "请给我语音回复一下") == nil)
-        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度") == "报一下进度")
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "请给我语音回复一下", isDot: true) == nil)
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度", isDot: true) == "报一下进度")
         // Dot mode always replies regardless of voiceTriggerOnly.
         vibe["codex"].dotMode = true
         precondition(vibe.matchedVoiceTrigger(for: "codex", in: "今天天气怎么样") == "")

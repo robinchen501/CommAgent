@@ -338,21 +338,12 @@ struct TypingTarget {
                 if let field {
                     let target = Self(app: app, window: window, field: field,
                                       automaticallySelected: true, targetApp: targetApp)
-                    if target.isFocused && (!target.isDotEditor || target.selection != nil) {
-                        return target
-                    }
-                    if target.isDotEditor {
-                        if target.clickVerifiedEditor(in: application) {
-                            try? await Task.sleep(for: .milliseconds(250))
-                            if target.isFocused { return target }
-                        }
-                        guard !Task.isCancelled else { return nil }
-                    }
+                    if target.isFocused { return target }
                     _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                     try? await Task.sleep(for: .milliseconds(250))
                     if target.isFocused { return target }
                     guard !Task.isCancelled else { return nil }
-                    if !target.isDotEditor, target.clickVerifiedEditor(in: application) {
+                    if target.clickVerifiedEditor(in: application) {
                         try? await Task.sleep(for: .milliseconds(250))
                         if target.isFocused { return target }
                     }
@@ -416,6 +407,10 @@ struct TypingTarget {
                                              window: AXUIElement, frame: CGRect) -> Bool {
         guard frame.width >= 520, frame.height >= 380,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
+        if targetApp.isCodex, let dotField = DotSurface.composer(window), let dotFrame = bounds(of: dotField),
+           frame.contains(CGPoint(x: dotFrame.midX, y: dotFrame.midY)) {
+            return click(at: CGPoint(x: dotFrame.midX, y: dotFrame.midY))
+        }
         let system = AXUIElementCreateSystemWide()
         let xRatio: CGFloat = targetApp.isCodex ? 0.62 : 0.50
         let point = CGPoint(x: frame.minX + frame.width * xRatio, y: frame.maxY - 72)
@@ -617,12 +612,6 @@ struct TypingTarget {
             else { continue }
             return Self.click(at: point)
         }
-        if isDotEditor, let winFrame = Self.bounds(of: window) {
-            let point = CGPoint(x: frame.minX + min(48, frame.width * 0.3), y: frame.midY)
-            if winFrame.contains(point) {
-                return Self.click(at: point)
-            }
-        }
         return false
     }
 
@@ -667,17 +656,7 @@ struct TypingTarget {
             try? await Task.sleep(for: .milliseconds(25))
             return !Task.isCancelled && isWindowFocused(in: application)
         }
-        if isFocused && (!isDotEditor || selection != nil) { return true }
-
-        // Dot's Electron contenteditable needs a real click to activate the blinking DOM caret;
-        // AXFocused alone can mark AXFocusedUIElement without placing a caret for Doubao.
-        if isDotEditor {
-            if clickVerifiedEditor(in: application) {
-                try? await Task.sleep(for: .milliseconds(250))
-                if !Task.isCancelled && isFocused { return true }
-            }
-            guard !Task.isCancelled else { return false }
-        }
+        if isFocused { return true }
 
         // A changed chat or detached AX element must be reselected.
         if Self.ancestor(of: field, matching: { CFEqual($0, window) }, limit: 30) != nil {
@@ -686,7 +665,7 @@ struct TypingTarget {
             guard !Task.isCancelled else { return false }
             if isFocused { return true }
         }
-        guard !isDotEditor, clickVerifiedEditor(in: application) else { return false }
+        guard clickVerifiedEditor(in: application) else { return false }
         try? await Task.sleep(for: .milliseconds(250))
         return !Task.isCancelled && isFocused
     }
@@ -2955,8 +2934,12 @@ final class TestSession: ObservableObject {
         if manualDotRunning { manualDotConfirmedDraft = expected }
         if bodyExists {
             let normalClientId = target.targetApp?.id
+            let isInlineCodexDot = !manualDotRunning
+                && target.targetApp?.id == TypingApp.codex.id
+                && target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier
+                && DotSurface.dotList(target.field) != nil
             let voiceTriggerMatch: String? = (!manualDotRunning && armReplies && normalClientId != nil)
-                ? savedReplyPlan.matchedVoiceTrigger(for: normalClientId!, in: expected)
+                ? savedReplyPlan.matchedVoiceTrigger(for: normalClientId!, in: expected, isDot: isInlineCodexDot)
                 : nil
             let shouldReplyThisTurn = voiceTriggerMatch != nil
             if let phrase = voiceTriggerMatch, !phrase.isEmpty {
@@ -2965,10 +2948,6 @@ final class TestSession: ObservableObject {
             var codexNonce: String?
             var codexAutoNonce: String?
             var inlineDotContext: (nonce: String, surface: DotSurface)?
-            let isInlineCodexDot = !manualDotRunning
-                && target.targetApp?.id == TypingApp.codex.id
-                && target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier
-                && DotSurface.dotList(target.field) != nil
             if !manualDotRunning, armReplies, shouldReplyThisTurn, let nonce = captureCodexReply,
                target.targetApp?.id == TypingApp.codex.id,
                target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier {
@@ -4547,9 +4526,17 @@ struct SettingsView: View {
                         .foregroundStyle(plan.useDefaultVoiceTriggers == false ? .tertiary : .secondary)
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("自定义触发词")
-                        .font(.subheadline.weight(.medium))
-                    TextField("逗号或顿号分隔，例如：告诉我、汇报进度（可与默认叠加）", text: Binding(
+                    HStack {
+                        Text("自定义触发词")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Toggle("仅在 Dot 窗口生效", isOn: Binding(
+                            get: { plan.customVoiceTriggersDotOnly != false },
+                            set: { plan.customVoiceTriggersDotOnly = $0 ? nil : false }))
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                    }
+                    TextField("逗号或顿号分隔，例如：一休哥、汇报进度", text: Binding(
                         get: { plan.voiceTriggers ?? "" },
                         set: { plan.voiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
                         .textFieldStyle(.roundedBorder)
@@ -4559,16 +4546,23 @@ struct SettingsView: View {
                             .foregroundStyle(.orange)
                     }
                 }
-                Text("当前生效：\(plan.effectiveVoiceTriggers.joined(separator: "、"))")
+                Text("Dot 窗口生效：\(plan.effectiveVoiceTriggers(isDot: true).joined(separator: "、"))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if plan.customVoiceTriggersDotOnly != false && !plan.customVoiceTriggers.isEmpty {
+                    let globalList = plan.effectiveVoiceTriggers(isDot: false)
+                    Text("普通聊天生效：\(globalList.isEmpty ? "无（保持单向）" : globalList.joined(separator: "、"))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 HStack {
                     Button("恢复默认") {
                         plan.useDefaultVoiceTriggers = nil
+                        plan.customVoiceTriggersDotOnly = nil
                         plan.voiceTriggers = nil
                     }
                     .buttonStyle(.bordered)
-                    .disabled(plan.useDefaultVoiceTriggers == nil && plan.voiceTriggers == nil)
+                    .disabled(plan.useDefaultVoiceTriggers == nil && plan.customVoiceTriggersDotOnly == nil && plan.voiceTriggers == nil)
                     Spacer()
                     Text(repliesChanged && planStatus != "保存失败，请检查目录权限" ? "请保存更改" : planStatus)
                         .font(.caption)

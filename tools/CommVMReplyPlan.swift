@@ -24,6 +24,7 @@ struct ReplyPlan: Codable, Equatable {
     private var chat: String?  // Legacy Codex binding only.
     var soften: Bool?
     var useDefaultVoiceTriggers: Bool?
+    var customVoiceTriggersDotOnly: Bool?
     var voiceTriggers: String?
     var groups: [String: String] = [:]
     private var clients: [String: Client]?
@@ -78,9 +79,15 @@ struct ReplyPlan: Codable, Equatable {
     }
 
     var effectiveVoiceTriggers: [String] {
-        let custom = customVoiceTriggers
+        effectiveVoiceTriggers(isDot: true)
+    }
+
+    func effectiveVoiceTriggers(isDot: Bool) -> [String] {
+        let includeCustom = isDot || customVoiceTriggersDotOnly == false
+        let custom = includeCustom ? customVoiceTriggers : []
         if useDefaultVoiceTriggers == false {
-            return custom.isEmpty ? Self.defaultVoiceTriggers : custom
+            if !custom.isEmpty { return custom }
+            return includeCustom ? Self.defaultVoiceTriggers : []
         }
         var seen = Set(Self.defaultVoiceTriggers)
         var merged = Self.defaultVoiceTriggers
@@ -92,13 +99,13 @@ struct ReplyPlan: Codable, Equatable {
 
     /// Returns "" when the client replies on every turn, the matched trigger phrase when
     /// voice-triggered mode matches `message`, or nil when this turn should stay one-way.
-    func matchedVoiceTrigger(for clientId: String, in message: String) -> String? {
+    func matchedVoiceTrigger(for clientId: String, in message: String, isDot: Bool = false) -> String? {
         guard self[clientId].enabled else { return nil }
         if clientId == "codex" && self["codex"].dotMode == true { return "" }
         guard self[clientId].voiceTriggerOnly == true else { return "" }
         let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return nil }
-        return effectiveVoiceTriggers.first { normalized.contains($0) }
+        return effectiveVoiceTriggers(isDot: isDot).first { normalized.contains($0) }
     }
 
     var error: String? {
