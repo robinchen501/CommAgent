@@ -443,7 +443,11 @@ struct DotSurface {
         guard pair.count == 2, has(pair[1], "message-content-stack") else { throw Failure.ambiguous }
         let sender = heading(pair[0])
         guard !sender.isEmpty else { throw Failure.rendering }
-        guard (user ? ["你","You"] : ["dot"]).contains(sender) else { throw Failure.sender }
+        if user {
+            guard ["你", "You"].contains(sender) else { throw Failure.sender }
+        } else {
+            guard !["你", "You"].contains(sender) else { throw Failure.sender }
+        }
         var body = pair[1]
         for name in ["message-content", "message-body"] {
             let children = kids(body)

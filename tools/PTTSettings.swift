@@ -1421,6 +1421,7 @@ final class TestSession: ObservableObject {
                         if !gate.emittedAny { gate = DotFinalGate(question) }
                         continue
                     }
+                    self.log("Dot 动态提取已停止 · \(failure.rawValue)")
                     return
                 }
             }
