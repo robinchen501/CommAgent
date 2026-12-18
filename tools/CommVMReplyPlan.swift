@@ -24,8 +24,11 @@ struct ReplyPlan: Codable, Equatable {
     private var chat: String?  // Legacy Codex binding only.
     var soften: Bool?
     var useDefaultVoiceTriggers: Bool?
-    var customVoiceTriggersDotOnly: Bool?
-    var voiceTriggers: String?
+    var dotVoiceTriggers: String?
+    var museVoiceTriggers: String?
+    var generalVoiceTriggers: String?
+    private var customVoiceTriggersDotOnly: Bool?
+    private var voiceTriggers: String?
     var groups: [String: String] = [:]
     private var clients: [String: Client]?
 
@@ -44,6 +47,15 @@ struct ReplyPlan: Codable, Equatable {
             p["codex"] = Client(enabled: p.enabled && p.live == true && p.persistentReplies == true,
                                 chat: p.chat ?? "")
         }
+        if let legacy = p.voiceTriggers?.trimmingCharacters(in: .whitespacesAndNewlines), !legacy.isEmpty,
+           p.dotVoiceTriggers == nil, p.generalVoiceTriggers == nil {
+            p.dotVoiceTriggers = legacy
+            if p.customVoiceTriggersDotOnly == false {
+                p.generalVoiceTriggers = legacy
+            }
+        }
+        p.voiceTriggers = nil
+        p.customVoiceTriggersDotOnly = nil
         p.chat = nil
         return p
     }
@@ -63,13 +75,13 @@ struct ReplyPlan: Codable, Equatable {
     var dotReplies: Bool { dotGroup != nil && armed && self["codex"].enabled }
     var dotProactive: Bool { armed && self["codex"].enabled && self["codex"].dotProactive == true }
 
-    var customVoiceTriggers: [String] {
-        let raw = (voiceTriggers ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return [] }
+    static func parseTriggers(_ raw: String?) -> [String] {
+        let cleaned = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
         let seps = CharacterSet(charactersIn: ",，、;；\n")
         var seen = Set<String>()
         var result: [String] = []
-        for item in raw.components(separatedBy: seps) {
+        for item in cleaned.components(separatedBy: seps) {
             let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, seen.insert(trimmed).inserted {
                 result.append(trimmed)
@@ -78,20 +90,19 @@ struct ReplyPlan: Codable, Equatable {
         return result
     }
 
-    var effectiveVoiceTriggers: [String] {
-        effectiveVoiceTriggers(isDot: true)
-    }
-
-    func effectiveVoiceTriggers(isDot: Bool) -> [String] {
-        let includeCustom = isDot || customVoiceTriggersDotOnly == false
-        let custom = includeCustom ? customVoiceTriggers : []
-        if useDefaultVoiceTriggers == false {
-            if !custom.isEmpty { return custom }
-            return includeCustom ? Self.defaultVoiceTriggers : []
+    func effectiveVoiceTriggers(for clientId: String, isDot: Bool = false) -> [String] {
+        let scoped: [String]
+        if isDot {
+            scoped = Self.parseTriggers(dotVoiceTriggers)
+        } else if clientId == "muse" {
+            scoped = Self.parseTriggers(museVoiceTriggers)
+        } else {
+            scoped = Self.parseTriggers(generalVoiceTriggers)
         }
-        var seen = Set(Self.defaultVoiceTriggers)
-        var merged = Self.defaultVoiceTriggers
-        for item in custom where seen.insert(item).inserted {
+        let base = useDefaultVoiceTriggers == false ? [] : Self.defaultVoiceTriggers
+        var seen = Set(base)
+        var merged = base
+        for item in scoped where seen.insert(item).inserted {
             merged.append(item)
         }
         return merged
@@ -105,7 +116,7 @@ struct ReplyPlan: Codable, Equatable {
         guard self[clientId].voiceTriggerOnly == true else { return "" }
         let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return nil }
-        return effectiveVoiceTriggers(isDot: isDot).first { normalized.contains($0) }
+        return effectiveVoiceTriggers(for: clientId, isDot: isDot).first { normalized.contains($0) }
     }
 
     var error: String? {
@@ -136,6 +147,8 @@ struct ReplyPlan: Codable, Equatable {
         saved.persistentReplies = true
         saved.live = saved.enabled && !saved.active.isEmpty
         saved.chat = nil
+        saved.voiceTriggers = nil
+        saved.customVoiceTriggersDotOnly = nil
         return saved
     }
 }

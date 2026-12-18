@@ -4603,56 +4603,51 @@ struct SettingsView: View {
                 .disabled(!shortcutsEnabled)
             }
             card("触发语音回复（Vibe Coding）", icon: "waveform") {
-                Text("普通 Codex / Antigravity 聊天选择「按语音口令触发」时，平时保持单向听写；仅在话里包含下方任意触发词时，本轮才会把回复语音播报到对讲机。")
+                Text("Codex / Antigravity / Muse 选择「按语音口令触发」时，平时保持单向听写；仅在话里包含对应触发词时，本轮才会把回复语音播报到对讲机。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Divider()
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("启用默认触发词", isOn: Binding(
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("启用全局默认触发词", isOn: Binding(
                         get: { plan.useDefaultVoiceTriggers != false },
                         set: { plan.useDefaultVoiceTriggers = $0 ? nil : false }))
                     Text("默认：\(ReplyPlan.defaultVoiceTriggers.joined(separator: "、"))")
                         .font(.caption)
                         .foregroundStyle(plan.useDefaultVoiceTriggers == false ? .tertiary : .secondary)
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("自定义触发词")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Toggle("仅在 Dot 窗口生效", isOn: Binding(
-                            get: { plan.customVoiceTriggersDotOnly != false },
-                            set: { plan.customVoiceTriggersDotOnly = $0 ? nil : false }))
-                            .toggleStyle(.checkbox)
-                            .font(.caption)
+                Divider()
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("按窗口专属自定义触发词（逗号或顿号分隔，互不串扰）")
+                        .font(.subheadline.weight(.medium))
+                    LabeledContent("Dot 专属") {
+                        TextField("仅在 Dot 窗口生效，如：一休哥", text: Binding(
+                            get: { plan.dotVoiceTriggers ?? "" },
+                            set: { plan.dotVoiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                            .textFieldStyle(.roundedBorder)
                     }
-                    TextField("逗号或顿号分隔，例如：一休哥、汇报进度", text: Binding(
-                        get: { plan.voiceTriggers ?? "" },
-                        set: { plan.voiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
-                        .textFieldStyle(.roundedBorder)
-                    if plan.useDefaultVoiceTriggers == false && plan.customVoiceTriggers.isEmpty {
-                        Text("未填写自定义触发词，已自动回退使用默认触发词。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                    LabeledContent("Muse 专属") {
+                        TextField("仅在 Muse 窗口生效，如：缪斯、木头", text: Binding(
+                            get: { plan.museVoiceTriggers ?? "" },
+                            set: { plan.museVoiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                            .textFieldStyle(.roundedBorder)
                     }
-                }
-                Text("Dot 窗口生效：\(plan.effectiveVoiceTriggers(isDot: true).joined(separator: "、"))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if plan.customVoiceTriggersDotOnly != false && !plan.customVoiceTriggers.isEmpty {
-                    let globalList = plan.effectiveVoiceTriggers(isDot: false)
-                    Text("普通聊天生效：\(globalList.isEmpty ? "无（保持单向）" : globalList.joined(separator: "、"))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    LabeledContent("普通聊天") {
+                        TextField("Codex / Antigravity 额外词，留空仅用默认", text: Binding(
+                            get: { plan.generalVoiceTriggers ?? "" },
+                            set: { plan.generalVoiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
                 HStack {
                     Button("恢复默认") {
                         plan.useDefaultVoiceTriggers = nil
-                        plan.customVoiceTriggersDotOnly = nil
-                        plan.voiceTriggers = nil
+                        plan.dotVoiceTriggers = nil
+                        plan.museVoiceTriggers = nil
+                        plan.generalVoiceTriggers = nil
                     }
                     .buttonStyle(.bordered)
-                    .disabled(plan.useDefaultVoiceTriggers == nil && plan.customVoiceTriggersDotOnly == nil && plan.voiceTriggers == nil)
+                    .disabled(plan.useDefaultVoiceTriggers == nil && plan.dotVoiceTriggers == nil
+                              && plan.museVoiceTriggers == nil && plan.generalVoiceTriggers == nil)
                     Spacer()
                     Text(repliesChanged && planStatus != "保存失败，请检查目录权限" ? "请保存更改" : planStatus)
                         .font(.caption)

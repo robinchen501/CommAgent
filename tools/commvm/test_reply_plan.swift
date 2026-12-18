@@ -81,15 +81,22 @@ struct PlanTests {
         vibe = try reopen(vibe)
         precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我重构一下登录模块") == nil)
         precondition(vibe.matchedVoiceTrigger(for: "codex", in: "请给我语音回复一下当前进度") == "语音回复")
-        vibe.voiceTriggers = "报一下进度, 念出来"
+        vibe.dotVoiceTriggers = "一休哥, 报一下进度"
+        vibe.museVoiceTriggers = "缪斯, 木头"
+        vibe["muse"].enabled = true
+        vibe["muse"].voiceTriggerOnly = true
+        vibe.groups["muse"] = "muse"
         vibe = try reopen(vibe)
-        // Custom triggers default to Dot-only; defaults remain global.
+        // Scoped custom triggers stay isolated per assistant; defaults remain global.
         precondition(vibe.matchedVoiceTrigger(for: "codex", in: "请给我语音回复一下", isDot: false) == "语音回复")
-        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度", isDot: false) == nil)
-        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度", isDot: true) == "报一下进度")
-        vibe.customVoiceTriggersDotOnly = false
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "一休哥帮我查一下", isDot: false) == nil)
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "一休哥帮我查一下", isDot: true) == "一休哥")
+        precondition(vibe.matchedVoiceTrigger(for: "muse", in: "一休哥帮我查一下", isDot: false) == nil)
+        precondition(vibe.matchedVoiceTrigger(for: "muse", in: "缪斯帮我查一下", isDot: false) == "缪斯")
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "缪斯帮我查一下", isDot: true) == nil)
+        vibe.generalVoiceTriggers = "汇报进度"
         vibe = try reopen(vibe)
-        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我报一下进度", isDot: false) == "报一下进度")
+        precondition(vibe.matchedVoiceTrigger(for: "codex", in: "帮我汇报进度", isDot: false) == "汇报进度")
         vibe.useDefaultVoiceTriggers = false
         vibe = try reopen(vibe)
         precondition(vibe.matchedVoiceTrigger(for: "codex", in: "请给我语音回复一下", isDot: true) == nil)
