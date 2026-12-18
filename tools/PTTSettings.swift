@@ -2671,8 +2671,8 @@ final class TestSession: ObservableObject {
             let started = ProcessInfo.processInfo.systemUptime
             var readableUnchangedSince = started
             let unchangedLimit: TimeInterval = fastEmptyExit ? 0.35 : 1.0
-            for _ in 0..<140 {
-                try? await Task.sleep(for: .milliseconds(80))
+            for _ in 0..<120 {
+                try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled, !self.stopping, target.isFocused else {
                     self.status = "输入框已变化 · 未按回车"
                     return
@@ -2712,7 +2712,7 @@ final class TestSession: ObservableObject {
                     continue
                 }
                 stableSamples += 1
-                if stableSamples < 3 { continue }
+                if stableSamples < 4 { continue }
                 if self.manualDotRunning { self.manualDotConfirmedDraft = text }
                 self.log(self.manualDotRunning ? "豆包已写入草稿" : "豆包已写入：\(added)")
                 textReceived = true
