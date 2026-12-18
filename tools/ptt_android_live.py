@@ -640,6 +640,8 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     bridge.command(message, current_group)
                 elif bridge and message and message.startswith("CODEX_DOT_REPLY:") and hasattr(bridge, "inline_dot_reply"):
                     bridge.inline_dot_reply(message, current_group)
+                elif bridge and message and message.startswith("CODEX_DOT_PUSH:") and hasattr(bridge, "inline_dot_push"):
+                    bridge.inline_dot_push(message, current_group)
                 if bridge:
                     if bridge.busy(current_group):
                         monitor.reply_muted = current_group

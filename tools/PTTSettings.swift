@@ -1286,6 +1286,7 @@ final class TestSession: ObservableObject {
     private var dotProactiveWatcher: Task<Void, Never>?
     private var lastProactiveDotRow: AXUIElement?
     private var inlineDotReader: Task<Void, Never>?
+    private var inlineDotReading = false
     private var effectiveDotMode: DotReplyMode { dotList == nil ? dotMode : (savedDotReplies ? .automatic : .manual) }
     private func matchesDotList(_ target: TypingTarget) -> Bool {
         guard let dotList else { return true }
@@ -1385,9 +1386,11 @@ final class TestSession: ObservableObject {
 
     private func watchInlineDotReply(nonce: String, surface: DotSurface, question: String, target: TypingTarget) {
         inlineDotReader?.cancel()
+        inlineDotReading = true
         let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
         let deadline = Date().addingTimeInterval(90)
         inlineDotReader = Task { @MainActor [weak self] in
+            defer { self?.inlineDotReading = false }
             var gate = DotFinalGate(question)
             var budget = DotRenderBudget(remaining: 240)
             var reportedInterim = false
@@ -1401,6 +1404,9 @@ final class TestSession: ObservableObject {
                     if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil,
                                                assistantCount: row?.2 ?? 1, maxChars: maxChars) {
                         guard !Task.isCancelled, self.running, !self.stopping else { return }
+                        if let latest = DotSurface.latestAssistantRow(target.field)?.0 {
+                            self.lastProactiveDotRow = latest
+                        }
                         if let directInput = self.directInput {
                             let b64 = Data(text.utf8).base64EncodedString()
                             try? directInput.write(contentsOf: Data("CODEX_DOT_REPLY:\(nonce):\(b64)\n".utf8))
@@ -1430,8 +1436,10 @@ final class TestSession: ObservableObject {
 
     private func startDotProactiveWatcher() {
         stopDotProactiveWatcher()
-        guard savedDotProactive, let target = typingTarget else { return }
-        lastProactiveDotRow = DotSurface.latestAssistantRow(target.field)?.0
+        guard savedDotProactive else { return }
+        if let target = typingTarget, target.isDotEditor {
+            lastProactiveDotRow = DotSurface.latestAssistantRow(target.field)?.0
+        }
         let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
         log("Dot 主动提醒监听已开启 · 定时/推送消息将自动播报")
         dotProactiveWatcher = Task { @MainActor [weak self] in
@@ -1439,14 +1447,16 @@ final class TestSession: ObservableObject {
             var pendingText: String?
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(1500))
-                guard !Task.isCancelled, let self, self.manualDotRunning, self.running, !self.stopping else { return }
-                guard let currentTarget = self.typingTarget, self.matchesDotList(currentTarget) else {
+                guard !Task.isCancelled, let self, self.running, !self.stopping else { return }
+                guard let currentTarget = self.typingTarget,
+                      self.manualDotRunning ? self.matchesDotList(currentTarget) : currentTarget.isDotEditor else {
+                    self.lastProactiveDotRow = nil
                     pendingRow = nil
                     pendingText = nil
                     continue
                 }
                 // Never interfere with active PTT dictation or an active Q&A turn.
-                if self.handsFreeActive || self.preparingDoubao || self.manualDotTurn != nil {
+                if self.handsFreeActive || self.preparingDoubao || self.manualDotTurn != nil || self.inlineDotReading {
                     if let latest = DotSurface.latestAssistantRow(currentTarget.field)?.0 {
                         self.lastProactiveDotRow = latest
                     }
@@ -1455,6 +1465,12 @@ final class TestSession: ObservableObject {
                     continue
                 }
                 guard let (row, rawText) = DotSurface.latestAssistantRow(currentTarget.field) else {
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                if self.lastProactiveDotRow == nil {
+                    self.lastProactiveDotRow = row
                     pendingRow = nil
                     pendingText = nil
                     continue
@@ -1473,7 +1489,8 @@ final class TestSession: ObservableObject {
                     pendingText = nil
                     if let directInput = self.directInput {
                         let b64 = Data(text.utf8).base64EncodedString()
-                        try? directInput.write(contentsOf: Data("DOT_PUSH:\(b64)\n".utf8))
+                        let prefix = self.manualDotRunning ? "DOT_PUSH:" : "CODEX_DOT_PUSH:"
+                        try? directInput.write(contentsOf: Data("\(prefix)\(b64)\n".utf8))
                         self.log("Dot 检测到主动提醒 · 已提交播报")
                     }
                 } else {
@@ -1858,7 +1875,7 @@ final class TestSession: ObservableObject {
             clearManualDotReview()
             return
         }
-        if savedDot && savedDotReplies && savedDotProactive {
+        if savedDotProactive && ((savedDot && savedDotReplies) || (!savedDot && armReplies)) {
             startDotProactiveWatcher()
         }
         beginKeepAwake()
@@ -4449,12 +4466,12 @@ struct SettingsView: View {
                                 Text("仅听写").foregroundStyle(.secondary)
                             }
                         }
+                        if item.id == TypingApp.codex.id && plan.enabled && plan[item.id].enabled {
+                            Toggle("播报 Dot 主动提醒（定时/推送）", isOn: Binding(
+                                get: { plan[item.id].dotProactive == true },
+                                set: { plan[item.id].dotProactive = $0 ? true : nil }))
+                        }
                         if item.id == TypingApp.codex.id && plan[item.id].dotMode == true {
-                            if plan.enabled && plan[item.id].enabled {
-                                Toggle("播报 Dot 主动提醒（定时/推送）", isOn: Binding(
-                                    get: { plan[item.id].dotProactive == true },
-                                    set: { plan[item.id].dotProactive = $0 ? true : nil }))
-                            }
                             Text(plan.enabled && plan[item.id].enabled
                                  ? "启动时打开 Dot，全双工连续语音回复；取消勾选可切回普通 Codex 动态双通道。"
                                  : "启动时打开 Dot，只提交听写。开启总开关和 Codex 回传后可双向对讲。")

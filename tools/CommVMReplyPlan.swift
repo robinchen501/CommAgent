@@ -61,7 +61,7 @@ struct ReplyPlan: Codable, Equatable {
     }
 
     var dotReplies: Bool { dotGroup != nil && armed && self["codex"].enabled }
-    var dotProactive: Bool { dotReplies && self["codex"].dotProactive == true }
+    var dotProactive: Bool { armed && self["codex"].enabled && self["codex"].dotProactive == true }
 
     var customVoiceTriggers: [String] {
         let raw = (voiceTriggers ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

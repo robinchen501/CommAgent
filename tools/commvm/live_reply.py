@@ -643,6 +643,57 @@ class Bridge:
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
 
+    def inline_dot_push(self, message, group):
+        """Handle a proactive Dot reminder/push while running in normal Codex dual-channel mode."""
+        if not message or not message.startswith('CODEX_DOT_PUSH:'):
+            return
+        try:
+            self.check_plan()
+        except Exception:
+            return
+        clients = self.plan.get('clients') or {}
+        codex_cfg = clients.get('codex') if isinstance(clients, dict) else None
+        if not isinstance(codex_cfg, dict) or codex_cfg.get('enabled') is not True or codex_cfg.get('dotProactive') is not True:
+            return
+        codex_group = ((self.plan.get('groups') or {}).get('codex') or '').strip()
+        if not codex_group or group != codex_group:
+            return
+        payload = message[len('CODEX_DOT_PUSH:'):]
+        try:
+            if len(payload) > 8192:
+                raise ValueError('too long')
+            text = base64.b64decode(payload, validate=True).decode('utf-8').strip()
+            if not text or len(text) > self.plan['limit']:
+                return
+        except (ValueError, UnicodeError):
+            return
+        with self.lock:
+            self.generation += 1
+            epoch = self.generation
+            self.group = codex_group
+            self.ready = None
+        valid = lambda: epoch == self.generation and not self.stop.is_set()
+
+        def work():
+            try:
+                self.check_plan()
+                if not valid():
+                    return
+                raw = render(text, self.plan['voice'], self.plan['rate'])
+                if self.plan.get('soften') is True:
+                    raw = soften_pauses(raw)
+                pcm = prepare_pcm(raw)
+                if not valid():
+                    return
+                with self.lock:
+                    if epoch == self.generation and valid():
+                        self.ready = valid, self.check_plan, pcm, None
+            except Exception as exc:
+                print('回传已跳过 · ' + type(exc).__name__, flush=True)
+
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
     def tx_trace(self, valid):
         # Only manual Dot opts in; the original automatic routes stay unchanged.
         return None
