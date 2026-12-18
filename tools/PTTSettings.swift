@@ -3016,7 +3016,7 @@ final class TestSession: ObservableObject {
         guard !Task.isCancelled, !stopping, target.isFocused, verifiedAfterRemoval else { return }
         if manualDotRunning { manualDotConfirmedDraft = expected }
         if bodyExists {
-            let normalClientId = target.targetApp?.id
+            let normalClientId = target.targetApp?.replyClientId
             let isInlineCodexDot = !manualDotRunning
                 && target.targetApp?.id == TypingApp.codex.id
                 && target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier
@@ -3031,6 +3031,11 @@ final class TestSession: ObservableObject {
             var codexNonce: String?
             var codexAutoNonce: String?
             var inlineDotContext: (nonce: String, surface: DotSurface)?
+            var museContext: (nonce: String, anchor: AXUIElement?)?
+            if !manualDotRunning, armReplies, shouldReplyThisTurn, let nonce = captureCodexReply,
+               normalClientId == "muse" {
+                museContext = (nonce, MuseSurface.latestAssistantRow(in: target.window)?.0)
+            }
             if !manualDotRunning, armReplies, shouldReplyThisTurn, let nonce = captureCodexReply,
                target.targetApp?.id == TypingApp.codex.id,
                target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier {
@@ -3092,6 +3097,9 @@ final class TestSession: ObservableObject {
                 if let inlineDot = inlineDotContext {
                     replyDigest = "codex-dot:" + inlineDot.nonce
                     watchInlineDotReply(nonce: inlineDot.nonce, surface: inlineDot.surface, question: message, target: target)
+                } else if let muse = museContext {
+                    replyDigest = "muse:" + muse.nonce
+                    watchMuseReply(nonce: muse.nonce, window: target.window, anchor: muse.anchor)
                 } else if let codexNonce {
                     replyDigest = CodexReplyWire.answerTag(nonce: codexNonce, at: sentAt, message: message)
                 } else if let codexAutoNonce {
