@@ -402,6 +402,61 @@ def routes(plan):
     return result
 
 
+PTT_MAX_SECONDS = 50
+
+
+def _split_long_text(text, parts):
+    """Split text into `parts` balanced chunks along sentence boundaries."""
+    text = text.strip()
+    if parts <= 1 or len(text) < 40:
+        return [text]
+    target = max(40, (len(text) + parts - 1) // parts)
+    chunks = []
+    rest = text
+    strong = '。！？；\n'
+    soft = '，、,'
+    while len(chunks) < parts - 1 and len(rest) > target:
+        window = rest[:min(len(rest), int(target * 1.15))]
+        cut = max((window.rfind(ch) for ch in strong), default=-1)
+        if cut < target // 2:
+            cut = max((window.rfind(ch) for ch in soft), default=-1)
+        if cut < target // 3:
+            cut = target - 1
+        piece = rest[:cut + 1].strip()
+        rest = rest[cut + 1:].strip()
+        if piece:
+            chunks.append(piece)
+    if rest:
+        chunks.append(rest)
+    return chunks or [text]
+
+
+def _render_pcm_chunks(text, plan, valid):
+    """Render single PCM bytes, or split at sentence boundaries only if audio exceeds Xiaomi's 60s PTT cap."""
+    def synth(s):
+        raw = render(s, plan['voice'], plan['rate'])
+        if plan.get('soften') is True:
+            raw = soften_pauses(raw)
+        return prepare_pcm(raw)
+
+    pcm = synth(text)
+    max_bytes = PTT_MAX_SECONDS * 16000
+    if len(pcm) <= max_bytes:
+        return pcm
+    duration = len(pcm) / 16000
+    parts = max(2, int(duration // 44) + 1)
+    pieces = _split_long_text(text, parts)
+    if len(pieces) <= 1:
+        return pcm
+    print(f'长回复超过单次对讲时长（约 {duration:.0f} 秒）· 自动按句分为 {len(pieces)} 段连续播报', flush=True)
+    rendered = []
+    for piece in pieces:
+        if not valid():
+            return []
+        rendered.append(synth(piece))
+    return rendered
+
+
 class Bridge:
     def __init__(self, rt, stop, monitor, plan, fingerprint=None):
         self.rt, self.stop, self.monitor = rt, stop, monitor
@@ -637,10 +692,9 @@ class Bridge:
                 self.check_plan()
                 if not valid():
                     return
-                raw = render(text, self.plan['voice'], self.plan['rate'])
-                if self.plan.get('soften') is True:
-                    raw = soften_pauses(raw)
-                pcm = prepare_pcm(raw)
+                pcm = _render_pcm_chunks(text, self.plan, valid)
+                if not pcm or not valid():
+                    return
                 prepared = probe.result(timeout=15)
                 if not valid():
                     return
@@ -727,10 +781,19 @@ class Bridge:
                 trace = self.tx_trace(valid)
                 verify_source()
                 if valid():
-                    if trace:
-                        transmit(self.rt, group, pcm, valid, prepared=prepared, trace=trace)
-                    else:
-                        transmit(self.rt, group, pcm, valid, prepared=prepared)
+                    chunks = pcm if isinstance(pcm, list) else [pcm]
+                    for idx, chunk in enumerate(chunks):
+                        if not valid():
+                            break
+                        if idx > 0:
+                            time.sleep(.8)
+                            if not valid():
+                                break
+                        cur_prepared = prepared if idx == 0 else None
+                        if trace:
+                            transmit(self.rt, group, chunk, valid, prepared=cur_prepared, trace=trace)
+                        else:
+                            transmit(self.rt, group, chunk, valid, prepared=cur_prepared)
                 elif trace:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
             except Exception as exc:
