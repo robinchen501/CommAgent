@@ -407,23 +407,21 @@ PTT_PIPELINE_CHARS = 110
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
-    """Split long text cleanly along sentence boundaries before TTS so each chunk stays well under Xiaomi's 60s PTT cap."""
+    """Split long text cleanly along sentence boundaries before TTS so no chunk exceeds max_chars."""
     text = text.strip()
     if len(text) <= max_chars:
         return [text]
-    parts = max(2, (len(text) + max_chars - 1) // max_chars)
-    target = max(40, (len(text) + parts - 1) // parts)
     chunks = []
     rest = text
     strong = '。！？；\n'
     soft = '，、,'
-    while len(chunks) < parts - 1 and len(rest) > target:
-        window = rest[:min(len(rest), int(target * 1.15))]
+    while len(rest) > max_chars:
+        window = rest[:max_chars]
         cut = max((window.rfind(ch) for ch in strong), default=-1)
-        if cut < target // 2:
+        if cut < max_chars // 2:
             cut = max((window.rfind(ch) for ch in soft), default=-1)
-        if cut < target // 3:
-            cut = target - 1
+        if cut < max_chars // 3:
+            cut = max_chars - 1
         piece = rest[:cut + 1].strip()
         rest = rest[cut + 1:].strip()
         if piece:
@@ -785,7 +783,7 @@ class Bridge:
                         if not valid():
                             break
                         if idx > 0:
-                            time.sleep(.35)
+                            time.sleep(.65)
                             if not valid():
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=25)

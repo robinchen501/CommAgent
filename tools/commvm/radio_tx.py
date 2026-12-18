@@ -323,7 +323,7 @@ def padded_audio(pcm, *, local_capture=False):
     # reference. Reserve margin for capture warmup, state checks and gRPC drain.
     # Live radio uses 300ms lead-in (on top of 200ms CAPTURE_WARMUP + 240ms prefill)
     # and 200ms tail to minimize end-to-end reply latency without clipping.
-    before, after = (6400, 3200) if local_capture else (4800, 3200)
+    before, after = (6400, 3200) if local_capture else (4800, 4800)
     data = bytes(before)+pcm+bytes(after)
     return data + bytes(-len(data)%320)
 
