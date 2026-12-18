@@ -332,10 +332,10 @@ struct TypingTarget {
                     return Self(app: app, window: window, field: focused,
                                 automaticallySelected: true, targetApp: targetApp)
                 }
-                let field = visibleComposer(for: targetApp, in: application, window: window,
-                                            frame: frame, deadline: deadline)
+                let field = (targetApp.isCodex ? DotSurface.composer(window) : nil)
+                    ?? visibleComposer(for: targetApp, in: application, window: window,
+                                       frame: frame, deadline: deadline)
                     ?? composer(for: targetApp, in: window, deadline: deadline)
-                    ?? (targetApp.isCodex ? DotSurface.composer(window) : nil)
                 if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
                 if let field {
                     let target = Self(app: app, window: window, field: field,
