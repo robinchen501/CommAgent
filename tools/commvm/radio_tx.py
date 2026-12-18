@@ -439,6 +439,7 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
                 or not isolated_music(adb('shell','dumpsys audio'))
                 or b'com.ifengyu.intercom.ui.talk.TalkActivity' not in adb('shell','dumpsys window | grep mCurrentFocus')):
             raise ValueError('target changed')
+        wait_capture_release(adb, valid)
         before = cache_files(adb)
         floor = trace.floor if trace else None
         try:
@@ -518,9 +519,9 @@ def check_clip(rt, pcm, raw):
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
-    # Verified 18s continuous zero-xrun sweet spot for CommVMInputV1 (20ms ALSA buffer):
-    # 200ms prefill (10 packets) then 20ms real-time pacing; larger bursts trigger pcm_readi I/O error.
-    prefill_packets = 10
+    # Verified continuous zero-xrun sweet spot for CommVMInputV1 (20ms ALSA buffer):
+    # 240ms prefill (12 packets) then 20ms real-time pacing; larger bursts trigger pcm_readi I/O error.
+    prefill_packets = 12
 
     def packets():
         start = time.monotonic()

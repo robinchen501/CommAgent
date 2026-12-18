@@ -168,7 +168,8 @@ class RadioTests(unittest.TestCase):
         rt = MagicMock()
         adb = MagicMock(return_value=b'com.ifengyu.intercom.ui.talk.TalkActivity')
         with patch.object(tx,'transport') as transport, patch.object(tx,'button',return_value=(10,20)), \
-                patch.object(tx,'isolated_music',return_value=True), patch.object(tx,'hold') as hold, \
+                patch.object(tx,'isolated_music',return_value=True), patch.object(tx,'wait_capture_release') as released, \
+                patch.object(tx,'hold') as hold, \
                 patch.object(tx,'preflight') as probe, patch.object(tx,'new_clip',side_effect=ValueError):
             transport.return_value.__enter__.return_value = (None,None,adb,None,None,None,None)
             ticket = (rt,'A',valid,(10,20),time.monotonic())
@@ -177,6 +178,7 @@ class RadioTests(unittest.TestCase):
             hold.assert_not_called()
             tx.transmit(rt,'A',bytes(1600),valid,prepared=ticket)
             probe.assert_not_called()
+            released.assert_called_once()
             hold.assert_called_once()
             expired = ticket[:-1]+(time.monotonic()-(tx.PREPARED_TTL+1),)
             tx.transmit(rt,'A',bytes(1600),valid,prepared=expired)
