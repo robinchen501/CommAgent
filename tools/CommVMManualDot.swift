@@ -628,9 +628,9 @@ enum MuseSurface {
     private static func role(_ node: AXUIElement) -> String { str(node, "AXRole") }
 
     static func chatLog(in window: AXUIElement) -> AXUIElement? {
-        var budget = 1500
+        var budget = 3000
         func visit(_ node: AXUIElement, _ depth: Int) -> AXUIElement? {
-            guard budget > 0, depth < 28 else { return nil }
+            guard budget > 0, depth < 32 else { return nil }
             budget -= 1
             if str(node, "AXSubrole") == "AXApplicationLog" { return node }
             let kind = role(node)
@@ -646,31 +646,31 @@ enum MuseSurface {
 
     private static func isAssistantRow(_ node: AXUIElement) -> Bool {
         guard role(node) == "AXGroup", str(node, "AXSubrole") != "AXEmptyGroup" else { return false }
-        var hasReactionOrMore = false
-        var budget = 250
+        var hasReaction = false
+        var budget = 1200
         func scan(_ el: AXUIElement, _ depth: Int) {
-            guard budget > 0, depth < 10, !hasReactionOrMore else { return }
+            guard budget > 0, depth < 12, !hasReaction else { return }
             budget -= 1
             if role(el) == "AXPopUpButton" {
                 let title = str(el, "AXTitle")
                 let desc = str(el, "AXDescription")
-                if ["留下心情", "React", "更多选项", "More options"].contains(title)
-                    || ["留下心情", "React", "更多选项", "More options"].contains(desc) {
-                    hasReactionOrMore = true
+                if ["留下心情", "React"].contains(title) || ["留下心情", "React"].contains(desc) {
+                    hasReaction = true
                     return
                 }
             }
-            for child in kids(el) { scan(child, depth + 1) }
+            // Action bar sits at the end of the row; reverse scan hits it immediately even on long replies.
+            for child in kids(el).reversed() { scan(child, depth + 1) }
         }
         scan(node, 0)
-        return hasReactionOrMore
+        return hasReaction
     }
 
     private static func extractText(from row: AXUIElement) -> String {
         var parts: [String] = []
-        var budget = 400
+        var budget = 2000
         func collect(_ el: AXUIElement, _ depth: Int) {
-            guard budget > 0, depth < 12 else { return }
+            guard budget > 0, depth < 14 else { return }
             budget -= 1
             let kind = role(el)
             if kind == "AXButton" || kind == "AXPopUpButton" || kind == "AXMenuButton" { return }
