@@ -394,7 +394,7 @@ def prepare_turn(rt, group, valid):
         return (rt, group, valid, xy, time.monotonic())
 
 
-def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
+def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=True):
     if trace:
         trace.stage = TxStage.PCM
     if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
@@ -454,7 +454,7 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None):
         finally:
             if floor is not None:
                 floor.close()
-            if valid() and (floor is None or trace.audio_requested):
+            if verify_clip and valid() and (floor is None or trace.audio_requested):
                 try:
                     raw = new_clip(adb, before)
                     result = check_clip(rt, pcm, raw)

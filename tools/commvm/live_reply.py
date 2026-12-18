@@ -402,14 +402,15 @@ def routes(plan):
     return result
 
 
-PTT_MAX_SECONDS = 50
+PTT_PIPELINE_CHARS = 200
 
 
-def _split_long_text(text, parts):
-    """Split text into `parts` balanced chunks along sentence boundaries."""
+def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
+    """Split long text cleanly along sentence boundaries before TTS so each chunk stays well under Xiaomi's 60s PTT cap."""
     text = text.strip()
-    if parts <= 1 or len(text) < 40:
+    if len(text) <= max_chars:
         return [text]
+    parts = max(2, (len(text) + max_chars - 1) // max_chars)
     target = max(40, (len(text) + parts - 1) // parts)
     chunks = []
     rest = text
@@ -431,30 +432,11 @@ def _split_long_text(text, parts):
     return chunks or [text]
 
 
-def _render_pcm_chunks(text, plan, valid):
-    """Render single PCM bytes, or split at sentence boundaries only if audio exceeds Xiaomi's 60s PTT cap."""
-    def synth(s):
-        raw = render(s, plan['voice'], plan['rate'])
-        if plan.get('soften') is True:
-            raw = soften_pauses(raw)
-        return prepare_pcm(raw)
-
-    pcm = synth(text)
-    max_bytes = PTT_MAX_SECONDS * 16000
-    if len(pcm) <= max_bytes:
-        return pcm
-    duration = len(pcm) / 16000
-    parts = max(2, int(duration // 44) + 1)
-    pieces = _split_long_text(text, parts)
-    if len(pieces) <= 1:
-        return pcm
-    print(f'长回复超过单次对讲时长（约 {duration:.0f} 秒）· 自动按句分为 {len(pieces)} 段连续播报', flush=True)
-    rendered = []
-    for piece in pieces:
-        if not valid():
-            return []
-        rendered.append(synth(piece))
-    return rendered
+def _synth_pcm(text, plan):
+    raw = render(text, plan['voice'], plan['rate'])
+    if plan.get('soften') is True:
+        raw = soften_pauses(raw)
+    return prepare_pcm(raw)
 
 
 class Bridge:
@@ -692,15 +674,31 @@ class Bridge:
                 self.check_plan()
                 if not valid():
                     return
-                pcm = _render_pcm_chunks(text, self.plan, valid)
-                if not pcm or not valid():
-                    return
-                prepared = probe.result(timeout=15)
-                if not valid():
-                    return
+                pieces = _split_long_text(text)
+                if len(pieces) > 1:
+                    print(f'长回复已按句分为 {len(pieces)} 段边合成边播报（共 {len(text)} 字）', flush=True)
+                    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='commvm-tts')
+                    futures = [pool.submit(_synth_pcm, piece, self.plan) for piece in pieces]
+                    first_pcm = futures[0].result(timeout=20)
+                    if not first_pcm or not valid():
+                        pool.shutdown(wait=False)
+                        return
+                    prepared = probe.result(timeout=15)
+                    if not valid():
+                        pool.shutdown(wait=False)
+                        return
+                    payload = [first_pcm] + futures[1:]
+                else:
+                    first_pcm = _synth_pcm(text, self.plan)
+                    if not first_pcm or not valid():
+                        return
+                    prepared = probe.result(timeout=15)
+                    if not valid():
+                        return
+                    payload = first_pcm
                 with self.lock:
                     if epoch == self.generation and valid():
-                        self.ready = valid, self.check_plan, pcm, prepared
+                        self.ready = valid, self.check_plan, payload, prepared
             except Exception as exc:
                 print('回传已跳过 · ' + type(exc).__name__, flush=True)
 
@@ -782,18 +780,30 @@ class Bridge:
                 verify_source()
                 if valid():
                     chunks = pcm if isinstance(pcm, list) else [pcm]
-                    for idx, chunk in enumerate(chunks):
+                    for idx, item in enumerate(chunks):
                         if not valid():
                             break
                         if idx > 0:
-                            time.sleep(.8)
+                            time.sleep(.35)
                             if not valid():
                                 break
-                        cur_prepared = prepared if idx == 0 else None
-                        if trace:
-                            transmit(self.rt, group, chunk, valid, prepared=cur_prepared, trace=trace)
+                        chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=25)
+                        if not chunk or not valid():
+                            break
+                        if idx == 0:
+                            cur_prepared = prepared
+                        elif isinstance(prepared, tuple) and len(prepared) == 5:
+                            # Reuse the already-verified PTT coordinates for seamless consecutive chunks.
+                            cur_prepared = prepared[:4] + (time.monotonic(),)
                         else:
-                            transmit(self.rt, group, chunk, valid, prepared=cur_prepared)
+                            cur_prepared = None
+                        is_last = idx == len(chunks) - 1
+                        kwargs = {'prepared': cur_prepared}
+                        if trace:
+                            kwargs['trace'] = trace
+                        if not is_last:
+                            kwargs['verify_clip'] = False
+                        transmit(self.rt, group, chunk, valid, **kwargs)
                 elif trace:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
             except Exception as exc:
