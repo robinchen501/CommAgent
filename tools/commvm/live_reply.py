@@ -790,6 +790,9 @@ class Bridge:
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=25)
                         if not chunk or not valid():
                             break
+                        # Keep long multi-chunk playback (e.g. 500-1000 chars) from hitting the initial 120s reply-wait deadline mid-sentence.
+                        if hasattr(self, 'deadline'):
+                            self.deadline = max(self.deadline, time.monotonic() + len(chunk) / 16000 + 25)
                         if idx == 0:
                             cur_prepared = prepared
                         elif isinstance(prepared, tuple) and len(prepared) == 5:
