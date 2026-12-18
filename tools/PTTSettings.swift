@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import CryptoKit
 import ApplicationServices
 import Carbon
 import CoreAudio
@@ -13,6 +15,8 @@ struct TypingApp: Codable, Identifiable, Equatable, Hashable {
 
     var label: String { name }
     var isCodex: Bool { bundleIdentifier == Self.codex.bundleIdentifier }
+    var isMuse: Bool { bundleIdentifier == "com.meta.endo" }
+    var replyClientId: String { isMuse ? "muse" : id }
     var usesElectronCompat: Bool { !isCodex }
     var enablesManualAccessibility: Bool { true }
 
@@ -107,6 +111,7 @@ struct TypingTarget {
     var automaticallySelected = false
     var targetApp: TypingApp?
     var clipboardCompat = false
+    var pinnedManualDotEditor = false
 
     var name: String { targetApp?.label ?? app.localizedName ?? "目标 App" }
 
@@ -175,6 +180,94 @@ struct TypingTarget {
                     targetApp: TypingApp.matching(bundleIdentifier: app.bundleIdentifier))
     }
 
+    enum DotPickFailure: Error {
+        case permission, desktop, window, composer, characters, nonempty, caret, selection, moved, unsettled, attachments
+
+        var message: String {
+            switch self {
+            case .permission: return "未授权辅助功能：请在 CommAgent 打开辅助功能设置。"
+            case .desktop: return "桌面 Dot 不在前台。先点原 Dot 对话底部的输入框。"
+            case .window: return "没读到 Dot 的前台窗口。请先打开原对话。"
+            case .composer: return "没选到 Dot 对话输入框。请点对话最下方的输入区域。"
+            case .characters: return "系统没有提供该输入框的字数，无法确认空白。不会启动。"
+            case .nonempty: return "系统报告输入框有文字，且没能证明它只是提示文字。已保留草稿，不会启动。"
+            case .attachments: return "没法确认没有附件。不会启动或提交，也不会移除任何附件。"
+            case .caret: return "没有读到光标。请点输入框里面，让光标闪烁后再锁定。"
+            case .selection: return "输入框没有空白光标，可能仍选中文字。请点空白输入区。"
+            case .moved: return "刚才锁定的输入框不再聚焦。请回到原 Dot 输入框，再手动锁定。"
+            case .unsettled: return "刚才输入框位置或光标发生变化。请在原输入框内停稳后再锁定。"
+            }
+        }
+    }
+
+    static func openDot() async -> Self? {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: TypingApp.codex.bundleIdentifier)
+            .first(where: { !$0.isTerminated }), await bringToFront(app, window: nil) else { return nil }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        enableWebAccessibility(for: ax)
+        guard let window = element(ax, kAXFocusedWindowAttribute) else { return nil }
+        if DotSurface.composer(window) == nil, let button = DotSurface.sidebarButton(window) {
+            guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return nil }
+        }
+        for _ in 0..<16 {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard app.isActive, !Task.isCancelled, let current = element(ax, kAXFocusedWindowAttribute),
+                  CFEqual(current, window) else { return nil }
+            if let field = DotSurface.composer(window) {
+                _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if case .success(let pinned) = pickDotEditor(), CFEqual(pinned.field, field),
+                   DotSurface.dotList(field) != nil { return pinned }
+            }
+        }
+        return nil
+    }
+
+    static func pickDotEditor() -> Result<Self, DotPickFailure> {
+        guard AXIsProcessTrusted() else { return .failure(.permission) }
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier == TypingApp.codex.bundleIdentifier else { return .failure(.desktop) }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        enableWebAccessibility(for: application)
+        guard let window = element(application, kAXFocusedWindowAttribute),
+              let frame = bounds(of: window) else { return .failure(.window) }
+        // Only the operator's exact focused element. Don't search the window or
+        // guess an editor behind a newly focused field.
+        guard let field = element(application, kAXFocusedUIElementAttribute),
+              value(field, kAXRoleAttribute) as? String == kAXTextAreaRole,
+              value(field, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole
+        else { return .failure(.composer) }
+        let target = Self(app: app, window: window, field: field,
+                          targetApp: .codex, pinnedManualDotEditor: true)
+        if let failure = target.dotEmptyBlocker() { return .failure(failure) }
+        guard isComposerCandidate(field, for: .codex, in: frame) else { return .failure(.composer) }
+        guard target.isFocused else { return .failure(.moved) }
+        return .success(target)
+    }
+
+    func dotEmptyBlocker() -> DotPickFailure? {
+        guard pinnedManualDotEditor, isFocused else { return .moved }
+        guard let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int, count >= 0 else { return .characters }
+        guard let caret = selection else { return .caret }
+        guard caret.location == 0, caret.length == 0 else { return count == 0 ? .selection : .nonempty }
+        guard dotComposerAttachmentsClear() else { return .attachments }
+        if count != 0 {
+            // Don't read arbitrary drafts when choosing a target. Only the exact
+            // candidate size can even trigger a read; all AX projections must agree.
+            guard count == ManualDotPromptProjection.observed.utf16.count,
+                  readPinnedDotEditor()?.projectedPrompt == true else { return .nonempty }
+            return nil
+        }
+        // The same focused element must still report the same empty metadata twice.
+        // No text, clipboard, selection change, or zero-length AX request.
+        let before = ManualDotEditorSnapshot.Geometry(characters: count,
+            caret: NSRange(location: caret.location, length: caret.length))
+        guard let after = dotEditorGeometry(), isFocused else { return .moved }
+        guard ManualDotEditorSnapshot.proven(nil, before: before, after: after, sameEditor: true) != nil
+        else { return .unsettled }
+        return nil
+    }
+
     enum ComposerLookup {
         case ready(TypingTarget)
         case unavailable
@@ -239,8 +332,9 @@ struct TypingTarget {
                     return Self(app: app, window: window, field: focused,
                                 automaticallySelected: true, targetApp: targetApp)
                 }
-                let field = visibleComposer(for: targetApp, in: application, window: window,
-                                            frame: frame, deadline: deadline)
+                let field = (targetApp.isCodex ? DotSurface.composer(window) : nil)
+                    ?? visibleComposer(for: targetApp, in: application, window: window,
+                                       frame: frame, deadline: deadline)
                     ?? composer(for: targetApp, in: window, deadline: deadline)
                 if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
                 if let field {
@@ -315,6 +409,10 @@ struct TypingTarget {
                                              window: AXUIElement, frame: CGRect) -> Bool {
         guard frame.width >= 520, frame.height >= 380,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
+        if targetApp.isCodex, let dotField = DotSurface.composer(window), let dotFrame = bounds(of: dotField),
+           frame.contains(CGPoint(x: dotFrame.midX, y: dotFrame.midY)) {
+            return click(at: CGPoint(x: dotFrame.midX, y: dotFrame.midY))
+        }
         let system = AXUIElementCreateSystemWide()
         let xRatio: CGFloat = targetApp.isCodex ? 0.62 : 0.50
         let point = CGPoint(x: frame.minX + frame.width * xRatio, y: frame.maxY - 72)
@@ -594,14 +692,167 @@ struct TypingTarget {
         guard isWindowFocused(in: application) else { return false }
         if clipboardCompat { return true }
         guard let focus = Self.element(application, kAXFocusedUIElementAttribute) else { return false }
+        if pinnedManualDotEditor { return CFEqual(focus, field) }
         return CFEqual(focus, field)
             || Self.ancestor(of: focus, matching: { CFEqual($0, field) }, limit: 6) != nil
     }
 
-    var text: String? { Self.value(field, kAXValueAttribute) as? String }
+    private func dotEditorGeometry() -> ManualDotEditorSnapshot.Geometry? {
+        guard let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int,
+              let caret = selection else { return nil }
+        return .init(characters: count, caret: NSRange(location: caret.location, length: caret.length))
+    }
+
+    /// Only the selected composer's bounded local controls, never the window or
+    /// message history. Unknown geometry, unexpected roles, or a suspected
+    /// attachment are checked as failures before lock and before Return.
+    func dotComposerAttachmentsClear(expectedDraft: String? = nil) -> Bool {
+        guard isDotEditor, isFocused, let editFrame = Self.bounds(of: field),
+              let enclosing = Self.element(field, kAXParentAttribute),
+              let form = Self.bounds(of: enclosing), form.height <= max(160, editFrame.height + 116),
+              form.contains(CGPoint(x: editFrame.midX, y: editFrame.midY)),
+              let local = Self.value(enclosing, kAXChildrenAttribute) as? [AXUIElement],
+              local.contains(where: { CFEqual($0, field) }), local.count <= 16
+        else { return false }
+
+        if let expectedDraft {
+            let count = expectedDraft.utf16.count
+            guard (1...16_384).contains(count), !expectedDraft.unicodeScalars.contains(where: { $0.value == 0xFFFC }),
+                  Self.value(field, kAXNumberOfCharactersAttribute) as? Int == count else { return false }
+            var span = CFRange(location: 0, length: count)
+            guard let parameter = AXValueCreate(.cfRange, &span),
+                  let rich = dotParameter(kAXAttributedStringForRangeParameterizedAttribute, parameter) as? NSAttributedString,
+                  ManualDotEditorSnapshot.sameText(rich.string, expectedDraft),
+                  Self.dotRichHasNoAttachments(rich) else { return false }
+        }
+        var queue = local.map { ($0, 0) }
+        var i = 0
+        let attachmentRoles = [kAXImageRole, "AXAttachment", "AXTextAttachment", "AXFile", "AXImageMap"]
+        let deniedMarkers = ["attachment-chip", "remove-attachment", "remove attachment",
+                             "file-preview", "image-preview", "remove file", "remove image",
+                             "移除附件", "删除附件", "移除文件", "删除文件", "移除图片", "删除图片"]
+        while i < queue.count {
+            guard queue.count <= 32 else { return false }
+            let (node, depth) = queue[i]; i += 1
+            // A leaf may not advertise AXChildren. Group containers must be inspectable.
+            guard let role = Self.value(node, kAXRoleAttribute) as? String,
+                  !attachmentRoles.contains(role) else { return false }
+            let tags = [kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute]
+                .compactMap { Self.value(node, $0) as? String }.map { $0.lowercased() }
+            guard !tags.contains(where: { name in deniedMarkers.contains(where: { name.contains($0) }) })
+            else { return false }
+            if let children = Self.value(node, kAXChildrenAttribute) as? [AXUIElement], !children.isEmpty {
+                guard depth < 4 else { return false }
+                queue += children.map { ($0, depth + 1) }
+            } else if role == kAXGroupRole && Self.value(node, kAXChildrenAttribute) == nil {
+                return false
+            }
+        }
+        return isFocused
+    }
+
+    private func dotParameter(_ key: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+        var out: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(field, key as CFString, parameter, &out) == .success
+        else { return nil }
+        return out
+    }
+
+    private static func dotRichHasNoAttachments(_ rich: NSAttributedString) -> Bool {
+        let attachmentKey = NSAttributedString.Key(rawValue: kAXAttachmentTextAttribute.takeUnretainedValue() as String)
+        var hasAttachment = false
+        if rich.length > 0 {
+            rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length), options: []) { attrs, _, _ in
+                hasAttachment = hasAttachment || attrs[attachmentKey] != nil || attrs[.attachment] != nil
+            }
+        }
+        return !hasAttachment
+    }
+
+    /// Synchronous local proof for the one observed UI prompt. No trimming, no
+    /// generalizing to invisible characters or unknown placeholder strings.
+    private func dotPromptProjection(_ ranged: String, before: ManualDotEditorSnapshot.Geometry) -> ManualDotEditorSnapshot? {
+        let length = ManualDotPromptProjection.observed.utf16.count
+        guard before.characters == length, before.caret.location == 0, before.caret.length == 0,
+              ManualDotEditorSnapshot.sameText(ranged, ManualDotPromptProjection.observed)
+        else { return nil }
+        func param(offset: Int, length: Int) -> AXValue? {
+            var span = CFRange(location: offset, length: length)
+            return AXValueCreate(.cfRange, &span)
+        }
+        func width(_ span: AXValue) -> Double? {
+            guard let out = dotParameter(kAXBoundsForRangeParameterizedAttribute, span),
+                  CFGetTypeID(out) == AXValueGetTypeID() else { return nil }
+            var rect = CGRect.zero
+            guard AXValueGetValue(out as! AXValue, .cgRect, &rect) else { return nil }
+            return Double(rect.width)
+        }
+        guard let full = param(offset: 0, length: length), let last = param(offset: length - 1, length: 1),
+              let rich = dotParameter(kAXAttributedStringForRangeParameterizedAttribute, full) as? NSAttributedString
+        else { return nil }
+        guard Self.dotRichHasNoAttachments(rich) else { return nil }
+        var indexed: [Int] = []
+        for i in 0..<length {
+            guard let out = dotParameter(kAXRangeForIndexParameterizedAttribute, NSNumber(value: i)),
+                  CFGetTypeID(out) == AXValueGetTypeID() else { return nil }
+            var result = CFRange()
+            guard AXValueGetValue(out as! AXValue, .cfRange, &result), result.location >= 0
+            else { return nil }
+            indexed.append(result.length)
+        }
+        let allWidth = width(full)
+        let trailingWidth = width(last)
+        let direct = Self.value(field, kAXValueAttribute) as? String
+        guard let after = dotEditorGeometry(), isFocused else { return nil }
+        return ManualDotPromptProjection.prove(ranged: ranged, direct: direct, attributed: rich.string,
+                                               indexLengths: indexed, wholeWidth: allWidth, trailingWidth: trailingWidth,
+                                               attachmentsClear: dotComposerAttachmentsClear(),
+                                               before: before, after: after, sameEditor: isFocused)
+    }
+
+    var isDotEditor: Bool {
+        pinnedManualDotEditor || (targetApp?.id == TypingApp.codex.id && DotSurface.dotList(field) != nil)
+    }
+
+    func readPinnedDotEditor() -> ManualDotEditorSnapshot? {
+        guard isDotEditor, isFocused else { return nil }
+        guard let before = dotEditorGeometry(), before.isBounded else { return nil }
+        let current: String?
+        if before.characters == 0 {
+            // A focused, independently double-checked count of zero is the empty editor.
+            // Some AX implementations do not answer a zero-length parameterized query.
+            current = nil
+        } else {
+            var range = CFRange(location: 0, length: before.characters)
+            guard let axRange = AXValueCreate(.cfRange, &range) else { return nil }
+            var result: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(
+                field, kAXStringForRangeParameterizedAttribute as CFString, axRange, &result
+            ) == .success else { return nil }
+            current = result as? String
+        }
+        if let current, let prompt = dotPromptProjection(current, before: before) { return prompt }
+        guard let after = dotEditorGeometry() else { return nil }
+        return ManualDotEditorSnapshot.proven(current, before: before, after: after, sameEditor: isFocused)
+    }
+
+    var text: String? {
+        if isDotEditor { return readPinnedDotEditor()?.text }
+        return Self.value(field, kAXValueAttribute) as? String
+    }
     var placeholder: String? { Self.value(field, kAXPlaceholderValueAttribute) as? String }
 
+    func draftSample(readOrdinaryCaret: Bool = true) -> (text: String, caret: CFRange?)? {
+        if isDotEditor {
+            guard let sample = readPinnedDotEditor() else { return nil }
+            return (sample.text, CFRange(location: sample.caret.location, length: sample.caret.length))
+        }
+        guard let text else { return nil }
+        return (text, readOrdinaryCaret ? selection : nil)
+    }
+
     var liveText: String? {
+        if isDotEditor { return readPinnedDotEditor()?.text }
         if targetApp?.usesElectronCompat == true,
            let count = Self.value(field, kAXNumberOfCharactersAttribute) as? Int,
            count >= 0 {
@@ -826,6 +1077,96 @@ struct NativeVoiceShortcut: Decodable {
     }
 }
 
+/// This panel never becomes main or key. Its two distinct buttons let the operator
+/// identify the chat editor without giving its keyboard focus to CommAgent.
+@MainActor
+private final class DotFocusPicker: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    private var flow = ManualDotPickerGate()
+    private let lockAction: () -> String?
+    private let startAction: () -> String?
+    private let cancelAction: () -> Void
+    private let hint = NSTextField(wrappingLabelWithString: "先点原 Dot 对话底部的空输入框，然后点「锁定输入框」。")
+    private let chooseButton = NSButton(title: "锁定输入框", target: nil, action: nil)
+    private let startButton = NSButton(title: "启动监听", target: nil, action: nil)
+
+    init(lock: @escaping () -> String?, start: @escaping () -> String?, cancel: @escaping () -> Void) {
+        lockAction = lock
+        startAction = start
+        cancelAction = cancel
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 376, height: 133),
+                   styleMask: [.titled, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false)
+        title = "选择 Dot 输入框"
+        level = .floating
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        isMovableByWindowBackground = true
+        hint.maximumNumberOfLines = 4
+        chooseButton.target = self
+        chooseButton.action = #selector(lockPressed)
+        startButton.target = self
+        startButton.action = #selector(startPressed)
+        startButton.isEnabled = false
+        let cancelButton = NSButton(title: "取消", target: self, action: #selector(cancelPressed))
+        let buttons = NSStackView(views: [cancelButton, chooseButton, startButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 9
+        let stack = NSStackView(views: [hint, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        guard let contentView else { return }
+        contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 17),
+            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -17),
+            stack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            hint.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
+    }
+
+    func present() {
+        if let screen = NSApp.keyWindow?.screen ?? NSScreen.main {
+            let frame = screen.visibleFrame
+            setFrameOrigin(CGPoint(x: frame.midX - self.frame.width / 2, y: frame.maxY - self.frame.height - 36))
+        }
+        orderFrontRegardless()
+    }
+
+    @objc private func lockPressed() {
+        guard flow.stage == .choosing else { return }
+        if let problem = lockAction() {
+            hint.stringValue = problem
+        } else if flow.lock(true) {
+            hint.stringValue = "已锁定 Dot 输入框 · 尚未启动监听。保持原对话，需要测试时再点「启动监听」。"
+            chooseButton.isEnabled = false
+            startButton.isEnabled = true
+        }
+    }
+
+    @objc private func startPressed() {
+        guard flow.requestStart() else { return }
+        if let problem = startAction() {
+            flow.retry()
+            hint.stringValue = problem
+            chooseButton.isEnabled = true
+            startButton.isEnabled = false
+        } else {
+            flow.finish()
+            close()
+        }
+    }
+
+    @objc private func cancelPressed() {
+        flow.finish()
+        cancelAction()
+        close()
+    }
+}
+
 @MainActor
 final class TestSession: ObservableObject {
     enum InputMode {
@@ -856,17 +1197,28 @@ final class TestSession: ObservableObject {
     @Published private(set) var doubaoFocusRequest = 0
 
     private var process: Process?
+    private var keepAwakeActivity: NSObjectProtocol?
     private var transcriptInput: FileHandle?
     @Published private(set) var stopping = false
     private var formal = false
     private struct DraftSnapshot {
         let prefix: String
         let suffix: String
+        var dot: ManualDotInsertionAnchor? = nil
+
+        func matchesBaseline(_ text: String) -> Bool {
+            if let dot { return ManualDotEditorSnapshot.sameText(dot.baseline, text) }
+            return text == prefix + suffix
+        }
 
         private static let editorPadding = CharacterSet.whitespacesAndNewlines
             .union(CharacterSet(charactersIn: "\u{200B}\u{FEFF}"))
 
         func addedRange(in text: String, caret: CFRange?) -> NSRange? {
+            if let dot {
+                guard let caret else { return nil }
+                return dot.inserted(in: text, caret: NSRange(location: caret.location, length: caret.length))
+            }
             let prefixLength = prefix.utf16.count
             let suffixLength = suffix.utf16.count
             let length = text.utf16.count
@@ -923,6 +1275,295 @@ final class TestSession: ObservableObject {
 
     private var typingTarget: TypingTarget?
     private var staleAntigravityDraft: (staleAX: String, actual: String)?
+    @Published var armReplies = false
+    var savedReplyHash: String?
+    private var replyDigest: String?
+    @Published var manualDotEnabled = false
+    var savedDotGroup: String?
+    var savedDotReplies = false
+    var savedDotProactive = false
+    var savedDotLimit = 300
+    var savedReplyPlan = ReplyPlan()
+    private var dotList: AXUIElement?
+    private var dotProactiveWatcher: Task<Void, Never>?
+    private var lastProactiveDotRow: AXUIElement?
+    private var inlineDotReader: Task<Void, Never>?
+    private var inlineDotReading = false
+    private var effectiveDotMode: DotReplyMode { dotList == nil ? dotMode : (savedDotReplies ? .automatic : .manual) }
+    private func matchesDotList(_ target: TypingTarget) -> Bool {
+        guard let dotList else { return true }
+        return DotSurface.dotList(target.field).map { CFEqual($0.0, dotList) } == true
+    }
+    @Published var dotSingleTurn = true
+    private var dotTurnUsed = false
+    @Published var dotMode = DotReplyMode.manual
+    @Published private(set) var extractedDotReply: String?
+    private var dotReader: Task<Void, Never>?
+    private var dotBaseline: (String, DotSurface, String)?
+
+    private func watchDotReply(_ ticket: ManualDotTicket) {
+        guard effectiveDotMode != .manual, let (nonce, surface, question) = dotBaseline,
+              nonce == ticket.nonce, let target = typingTarget else {
+            if effectiveDotMode != .manual {
+                manualDotStatus = "未能核对提交前的对话，请手动粘贴"
+                log("Dot 未启动自动提取 · 本轮无有效对话定位")
+            }
+            return
+        }
+        dotBaseline = nil
+        manualDotStatus = "正在等待本轮短回复，请保持原窗口和输入框聚焦"
+        log("Dot 已核对来源群和轮次 · 等待回复")
+        let mode = effectiveDotMode
+        let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
+        dotReader = Task { @MainActor [weak self] in
+            var gate = DotFinalGate(question)
+            var budget = DotRenderBudget(remaining: 240)
+            var reportedWait = false
+            var reportedInterim = false
+            var followUpUntil = ticket.until
+            while !Task.isCancelled, Date() < min(ticket.until, followUpUntil) {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.manualDotTurn == ticket,
+                      self.manualDotRunning, !self.stopping, self.effectiveDotMode == mode else { return }
+                do {
+                    guard self.matchesDotList(target) else { throw DotSurface.Failure.moved }
+                    let row = try surface.readWithCount(target.field)
+                    let wasEmitted = gate.emittedAny
+                    if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil,
+                                               assistantCount: row?.2 ?? 1, maxChars: maxChars) {
+                        guard self.matchesDotList(target), self.manualDotTurn == ticket,
+                              Date() < ticket.until, !Task.isCancelled else { return }
+                        if mode == .automatic {
+                            self.lastProactiveDotRow = DotSurface.latestAssistantRow(target.field)?.0
+                            self.returnDotReply(text, confirmed: true, keepWatching: true, followUp: wasEmitted)
+                            followUpUntil = min(ticket.until, Date().addingTimeInterval(wasEmitted ? 35 : 45))
+                            continue
+                        } else {
+                            self.extractedDotReply = text
+                            self.manualDotStatus = "已提取本轮回复，请核对群名和全文后确认"
+                            return
+                        }
+                    }
+                    if gate.waitingAfterInterim && !reportedInterim {
+                        reportedInterim = true
+                        self.manualDotStatus = "Dot 正在查询中 · 等待最终回复"
+                        self.log("Dot 收到过渡提示 · 继续等待最终回复")
+                    }
+                    if let row {
+                        guard row.0 == gate.question else { throw DotSurface.Failure.mismatch }
+                        guard ManualDotText.voiceSummary(row.1, maxChars: maxChars) != nil else { throw DotSurface.Failure.unsupported }
+                    }
+                } catch {
+                    let failure = error as? DotSurface.Failure ?? .ambiguous
+                    if budget.retry(failure) {
+                        if !gate.emittedAny {
+                            gate = DotFinalGate(question)
+                        }
+                        if !reportedWait {
+                            self.log("Dot 消息区域更新中 · 等待结构稳定")
+                            reportedWait = true
+                        }
+                        continue
+                    }
+                    if gate.emittedAny {
+                        return
+                    }
+                    self.manualDotStatus = "Dot 已停止提取 · " + failure.rawValue + "。可手动粘贴确认"
+                    self.log(self.manualDotStatus)
+                    return
+                }
+            }
+            if !Task.isCancelled, let self, self.manualDotTurn == ticket, gate.emittedAny {
+                self.lastProactiveDotRow = DotSurface.latestAssistantRow(target.field)?.0
+                self.manualDotTurn = nil
+            }
+        }
+    }
+
+    private func stopDotProactiveWatcher() {
+        dotProactiveWatcher?.cancel()
+        dotProactiveWatcher = nil
+        lastProactiveDotRow = nil
+    }
+
+    private func watchInlineDotReply(nonce: String, surface: DotSurface, question: String, target: TypingTarget) {
+        inlineDotReader?.cancel()
+        inlineDotReading = true
+        let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
+        let deadline = Date().addingTimeInterval(90)
+        inlineDotReader = Task { @MainActor [weak self] in
+            defer { self?.inlineDotReading = false }
+            var gate = DotFinalGate(question)
+            var budget = DotRenderBudget(remaining: 240)
+            var reportedInterim = false
+            var followUpUntil = deadline
+            while !Task.isCancelled, Date() < min(deadline, followUpUntil) {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.running, !self.stopping, !self.manualDotRunning else { return }
+                do {
+                    let row = try surface.readWithCount(target.field)
+                    let wasEmitted = gate.emittedAny
+                    if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil,
+                                               assistantCount: row?.2 ?? 1, maxChars: maxChars) {
+                        guard !Task.isCancelled, self.running, !self.stopping else { return }
+                        if let latest = DotSurface.latestAssistantRow(target.field)?.0 {
+                            self.lastProactiveDotRow = latest
+                        }
+                        if let directInput = self.directInput {
+                            let b64 = Data(text.utf8).base64EncodedString()
+                            try? directInput.write(contentsOf: Data("CODEX_DOT_REPLY:\(nonce):\(b64)\n".utf8))
+                        }
+                        followUpUntil = min(deadline, Date().addingTimeInterval(wasEmitted ? 35 : 45))
+                        continue
+                    }
+                    if gate.waitingAfterInterim && !reportedInterim {
+                        reportedInterim = true
+                        self.log("Dot 收到过渡提示 · 继续等待最终回复")
+                    }
+                    if let row {
+                        guard row.0 == gate.question else { return }
+                    }
+                } catch {
+                    let failure = error as? DotSurface.Failure ?? .ambiguous
+                    if budget.retry(failure) {
+                        if !gate.emittedAny { gate = DotFinalGate(question) }
+                        continue
+                    }
+                    self.log("Dot 动态提取已停止 · \(failure.rawValue)")
+                    return
+                }
+            }
+        }
+    }
+
+    private func watchMuseReply(nonce: String, window: AXUIElement, anchor: AXUIElement?) {
+        inlineDotReader?.cancel()
+        inlineDotReading = true
+        let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
+        let deadline = Date().addingTimeInterval(110)
+        inlineDotReader = Task { @MainActor [weak self] in
+            defer { self?.inlineDotReading = false }
+            var emittedCount = 0
+            var emittedTexts = Set<String>()
+            var pendingKey: String?
+            var stableCount = 0
+            var followUpUntil = deadline
+            while !Task.isCancelled, Date() < min(deadline, followUpUntil) {
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, let self, self.running, !self.stopping else { return }
+                let rows = MuseSurface.newAssistantRows(in: window, after: anchor)
+                guard rows.count > emittedCount else {
+                    pendingKey = nil
+                    stableCount = 0
+                    continue
+                }
+                let (_, rawText) = rows[emittedCount]
+                guard let text = ManualDotText.voiceSummary(rawText, maxChars: maxChars) else {
+                    emittedCount += 1
+                    continue
+                }
+                if pendingKey == text {
+                    stableCount += 1
+                } else {
+                    pendingKey = text
+                    stableCount = 1
+                }
+                if stableCount >= 2 {
+                    emittedCount += 1
+                    pendingKey = nil
+                    stableCount = 0
+                    if emittedTexts.insert(text).inserted, let directInput = self.directInput {
+                        let b64 = Data(text.utf8).base64EncodedString()
+                        try? directInput.write(contentsOf: Data("CODEX_DOT_REPLY:\(nonce):\(b64)\n".utf8))
+                        self.log("Muse 收到回复（\(text.count) 字）· 正在合成播报")
+                        followUpUntil = min(deadline, Date().addingTimeInterval(emittedTexts.count == 1 ? 45 : 35))
+                    }
+                }
+            }
+        }
+    }
+
+    private func startDotProactiveWatcher() {
+        stopDotProactiveWatcher()
+        guard savedDotProactive else { return }
+        if let target = typingTarget, target.isDotEditor {
+            lastProactiveDotRow = DotSurface.latestAssistantRow(target.field)?.0
+        }
+        let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
+        log("Dot 主动提醒监听已开启 · 定时/推送消息将自动播报")
+        dotProactiveWatcher = Task { @MainActor [weak self] in
+            var pendingRow: AXUIElement?
+            var pendingText: String?
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, let self, self.running, !self.stopping else { return }
+                guard let currentTarget = self.typingTarget,
+                      self.manualDotRunning ? self.matchesDotList(currentTarget) : currentTarget.isDotEditor else {
+                    self.lastProactiveDotRow = nil
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                // Never interfere with active PTT dictation or an active Q&A turn.
+                if self.handsFreeActive || self.preparingDoubao || self.manualDotTurn != nil || self.inlineDotReading {
+                    if let latest = DotSurface.latestAssistantRow(currentTarget.field)?.0 {
+                        self.lastProactiveDotRow = latest
+                    }
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                guard let (row, rawText) = DotSurface.latestAssistantRow(currentTarget.field) else {
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                if self.lastProactiveDotRow == nil {
+                    self.lastProactiveDotRow = row
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                if let last = self.lastProactiveDotRow, CFEqual(row, last) {
+                    pendingRow = nil
+                    pendingText = nil
+                    continue
+                }
+                guard let text = ManualDotText.voiceSummary(rawText, maxChars: maxChars) else {
+                    continue
+                }
+                if let prevRow = pendingRow, CFEqual(row, prevRow), pendingText == text {
+                    self.lastProactiveDotRow = row
+                    pendingRow = nil
+                    pendingText = nil
+                    if let directInput = self.directInput {
+                        let b64 = Data(text.utf8).base64EncodedString()
+                        let prefix = self.manualDotRunning ? "DOT_PUSH:" : "CODEX_DOT_PUSH:"
+                        try? directInput.write(contentsOf: Data("\(prefix)\(b64)\n".utf8))
+                        self.log("Dot 检测到主动提醒 · 已提交播报")
+                    }
+                } else {
+                    pendingRow = row
+                    pendingText = text
+                }
+            }
+        }
+    }
+    @Published var manualDotGroup = ""
+    @Published private(set) var manualDotRunning = false
+    @Published private(set) var manualDotTurn: ManualDotTicket?
+    @Published private(set) var manualDotStatus = ""
+    private var activeDotGroup = ""
+    private var advertisedDotNonce: String?
+    private var captureDotNonce: String?
+    private var awaitingDotNonce: String?
+    private var manualDotConfirmedDraft = ""
+    private var dotPicker: DotFocusPicker?
+    private var dotSelectedEditor: TypingTarget?
+    private let dotPreview = AVSpeechSynthesizer()
+    private var advertisedCodexReply: String?
+    private var captureCodexReply: String?
+    private var preparedCodexReply: Bool?
     private var directInput: FileHandle?
     private var typingTask: Task<Void, Never>?
     private var draftSnapshot: DraftSnapshot?
@@ -958,6 +1599,10 @@ final class TestSession: ObservableObject {
     func selectTypingTarget(forSelectionID selectionID: String, root: URL,
                             onChannelResolved: @MainActor @escaping (GroupChannel) -> Void,
                             onReady: @MainActor @escaping (TypingTarget) -> Void) {
+        if manualDotEnabled {
+            chooseManualDotEditor(onReady: onReady)
+            return
+        }
         guard reserve(.direct) else { return }
         guard AXIsProcessTrusted() else {
             needsAccessibility = true
@@ -970,9 +1615,11 @@ final class TestSession: ObservableObject {
         let label = TypingApp.selectionLabel(for: selectionID)
         status = selectionID == "auto" ? "正在读取当前群名并定位目标输入框" : "正在定位当前 \(label) 聊天的输入框"
         Task { @MainActor in
+            var resolvedChannel: String?
             var resolvedApp = TypingApp.resolve(selectionID: selectionID, channelName: nil)
             if selectionID == "auto" {
                 let channel = await Task.detached(priority: .utility) { GroupChannel.read(from: root) }.value
+                resolvedChannel = channel.name
                 onChannelResolved(channel)
                 resolvedApp = TypingApp.resolve(selectionID: selectionID, channelName: channel.name)
                 if let app = resolvedApp, let channelName = channel.name {
@@ -998,6 +1645,23 @@ final class TestSession: ObservableObject {
                 return
             }
             status = "正在定位当前 \(app.label) 聊天的输入框"
+            if app.id == TypingApp.codex.id, let group = savedDotGroup {
+                if selectionID != "auto" {
+                    let channel = await Task.detached(priority: .utility) { GroupChannel.read(from: root) }.value
+                    resolvedChannel = channel.name
+                    onChannelResolved(channel)
+                }
+                guard resolvedChannel == group, let pinned = await TypingTarget.openDot() else {
+                    selectingTypingTarget = false
+                    status = resolvedChannel == group ? "Dot 未启动 · 请打开 Dot 并确认输入框为空" : "Dot 未启动 · 当前群与 Codex 设置不符"
+                    log(status)
+                    release(.direct)
+                    return
+                }
+                selectingTypingTarget = false
+                onReady(pinned)
+                return
+            }
             let result = await TypingTarget.currentComposer(for: app)
             selectingTypingTarget = false
             switch result {
@@ -1023,6 +1687,10 @@ final class TestSession: ObservableObject {
     }
 
     func selectTypingTarget(onReady: @MainActor @escaping (TypingTarget) -> Void) {
+        if manualDotEnabled {
+            chooseManualDotEditor(onReady: onReady)
+            return
+        }
         guard reserve(.direct) else { return }
         guard AXIsProcessTrusted() else {
             needsAccessibility = true
@@ -1049,6 +1717,66 @@ final class TestSession: ObservableObject {
         }
     }
 
+    private func chooseManualDotEditor(onReady: @MainActor @escaping (TypingTarget) -> Void) {
+        guard reserve(.direct) else { return }
+        guard ManualDotText.group(manualDotGroup) != nil else {
+            status = "请先填已获准的测试群全名"
+            manualDotStatus = status
+            release(.direct)
+            return
+        }
+        guard AXIsProcessTrusted() else {
+            needsAccessibility = true
+            status = TypingTarget.DotPickFailure.permission.message
+            manualDotStatus = status
+            release(.direct)
+            return
+        }
+        selectingTypingTarget = true
+        offerManualTypingTarget = false
+        reportDotPicker("已打开选择小窗 · 还没启动监听")
+        let picker = DotFocusPicker(lock: { [weak self] () -> String? in
+            guard let self else { return "请重新打开选择小窗。" }
+            switch TypingTarget.pickDotEditor() {
+            case .success(let target):
+                self.dotSelectedEditor = target
+                self.reportDotPicker("已锁定 Dot 输入框 · 尚未启动监听")
+                return nil
+            case .failure(let why):
+                self.dotSelectedEditor = nil
+                self.reportDotPicker(why.message)
+                return why.message
+            }
+        }, start: { [weak self] () -> String? in
+            guard let self, let selected = self.dotSelectedEditor else { return TypingTarget.DotPickFailure.moved.message }
+            if let why = selected.dotEmptyBlocker() {
+                self.dotSelectedEditor = nil
+                self.reportDotPicker(why.message)
+                return why.message
+            }
+            self.dotSelectedEditor = nil
+            self.dotPicker = nil
+            self.selectingTypingTarget = false
+            onReady(selected)
+            return nil
+        }, cancel: { [weak self] in
+            guard let self else { return }
+            self.dotSelectedEditor = nil
+            self.dotPicker = nil
+            self.selectingTypingTarget = false
+            self.release(.direct)
+            self.reportDotPicker("已取消选择 · 未启动监听")
+        })
+        dotPicker = picker
+        picker.present()
+    }
+
+    private func reportDotPicker(_ message: String) {
+        status = message
+        manualDotStatus = message
+        log(message)
+    }
+
     func start(phrase: String, seconds: Int, options: [String], manualDictation: Bool, automaticDictation: Bool, thread: String?, typing: TypingTarget? = nil, handsFree: Bool = false) {
         let requestedMode: InputMode? = typing != nil ? .direct : (thread != nil ? .assisted : nil)
         guard process == nil, inputMode == requestedMode else { return }
@@ -1069,6 +1797,69 @@ final class TestSession: ObservableObject {
 
         let task = Process()
         let pipe = Pipe()
+        replyDigest = nil
+        advertisedCodexReply = nil
+        captureCodexReply = nil
+        preparedCodexReply = nil
+        var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "COMMVM_ARMED")
+        env.removeValue(forKey: "COMMVM_MANUAL_DOT")
+        env.removeValue(forKey: "COMMVM_DOT_EARLY_CHECK")
+        env.removeValue(forKey: "COMMVM_DOT_PLAN")
+        env.removeValue(forKey: "COMMVM_DOT_INBOUND")
+        stopDotProactiveWatcher()
+        inlineDotReader?.cancel()
+        inlineDotReader = nil
+        dotList = nil
+        manualDotRunning = false
+        activeDotGroup = ""
+        advertisedDotNonce = nil
+        clearManualDotReview()
+        manualDotConfirmedDraft = ""
+        let savedDot = !manualDotEnabled && typing?.pinnedManualDotEditor == true
+        if manualDotEnabled || savedDot {
+            guard let group = ManualDotText.group(savedDot ? (savedDotGroup ?? "") : manualDotGroup),
+                  let typing, handsFree, automaticDictation, !manualDictation, typing.pinnedManualDotEditor,
+                  typing.app.bundleIdentifier == TypingApp.codex.bundleIdentifier,
+                  !typing.clipboardCompat,
+                  FileManager.default.fileExists(atPath: root.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path) else {
+                status = "Dot 模式需要桌面 Dot 输入框、CommVM 实时取音和完整群名；未启动"
+                manualDotStatus = status
+                return
+            }
+            if let why = typing.dotEmptyBlocker() {
+                reportDotPicker(why.message)
+                return
+            }
+            if savedDot {
+                guard let (list, _) = DotSurface.dotList(typing.field) else {
+                    status = "Dot 窗口已变化，请重新启动"
+                    return
+                }
+                if savedDotReplies {
+                    guard armReplies, let savedReplyHash else { status = "请重新保存双向语音设置"; return }
+                    env["COMMVM_DOT_PLAN"] = savedReplyHash
+                } else {
+                    env["COMMVM_DOT_INBOUND"] = "1"
+                }
+                dotList = list
+                log(savedDotReplies ? "Dot 模式 · 连续双向语音" : "Dot 模式 · 单向听写，不回传")
+            }
+            env["COMMVM_MANUAL_DOT"] = group
+            if effectiveDotMode == .automatic { env["COMMVM_DOT_EARLY_CHECK"] = "1" }
+            activeDotGroup = group
+            dotTurnUsed = false
+            manualDotRunning = true
+            manualDotStatus = "等待已确认来源群的本轮提问"
+        } else if armReplies && typing != nil && handsFree {
+            guard let savedReplyHash,
+                  FileManager.default.fileExists(atPath: root.appendingPathComponent(".ptt-runtime/avd-lab/use-live").path) else {
+                status = "回传需要保存绑定并启用 Android 实时入站"
+                return
+            }
+            env["COMMVM_ARMED"] = savedReplyHash
+        }
+        task.environment = env
         task.executableURL = launcher
         task.currentDirectoryURL = root
         var mode = manualDictation ? ["--transcript-stdin"] : ["--seconds", String(thread == nil && typing == nil ? seconds : 0)]
@@ -1125,8 +1916,18 @@ final class TestSession: ObservableObject {
             directInput = nil
             process = nil
             running = false
+            if manualDotRunning { manualDotEnabled = false }
+            stopDotProactiveWatcher()
+            inlineDotReader?.cancel()
+            inlineDotReader = nil
+            manualDotRunning = false
+            clearManualDotReview()
             return
         }
+        if savedDotProactive && ((savedDot && savedDotReplies) || (!savedDot && armReplies)) {
+            startDotProactiveWatcher()
+        }
+        beginKeepAwake()
 
         // Read on a single worker to preserve log order and split UTF-8 only at line boundaries.
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -1169,6 +1970,13 @@ final class TestSession: ObservableObject {
                 _ = await self.endNativeInput()
                 self.handsFreeActive = false
                 self.handsFreeRetryText = nil
+                if self.manualDotRunning { self.manualDotEnabled = false }
+                self.stopDotProactiveWatcher()
+                self.inlineDotReader?.cancel()
+                self.inlineDotReader = nil
+                self.manualDotRunning = false
+                self.manualDotConfirmedDraft = ""
+                self.clearManualDotReview()
                 try? self.directInput?.close()
                 self.directInput = nil
                 self.typingTarget = nil
@@ -1176,6 +1984,7 @@ final class TestSession: ObservableObject {
                 try? self.transcriptInput?.close()
                 self.transcriptInput = nil
                 self.process = nil
+                self.endKeepAwake()
                 self.running = false
                 self.inputMode = nil
             }
@@ -1190,9 +1999,25 @@ final class TestSession: ObservableObject {
         }
     }
 
+    private func beginKeepAwake() {
+        guard keepAwakeActivity == nil else { return }
+        keepAwakeActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
+            reason: "CommAgent listening for PTT voice"
+        )
+    }
+
+    private func endKeepAwake() {
+        guard let activity = keepAwakeActivity else { return }
+        ProcessInfo.processInfo.endActivity(activity)
+        keepAwakeActivity = nil
+    }
+
     func stop() {
         guard !stopping, let process, process.isRunning else { return }
         stopping = true
+        endKeepAwake()
+        clearManualDotReview()
         let pendingTyping = typingTask
         pendingTyping?.cancel()
         status = typingMode ? "正在停止实时打字" : (formal ? "正在停止正式监听" : "正在停止测试")
@@ -1258,13 +2083,51 @@ final class TestSession: ObservableObject {
                 case "PTT_DIRECT_RETRY_BEGIN": startNativeDictation(isRetry: true)
                 case "PTT_DIRECT_RETRY_CHECK": confirmRetryDraft()
                 case "PTT_HANDSFREE_BEGIN":
+                    if manualDotRunning && dotList != nil && advertisedDotNonce == nil {
+                        skipNativeDictation("Dot 未确认来源群或本轮按键 · 已跳过")
+                        return nil
+                    }
+                    if manualDotRunning && dotList == nil && dotSingleTurn {
+                        guard !dotTurnUsed, advertisedDotNonce != nil else {
+                            stop()
+                            return nil
+                        }
+                        dotTurnUsed = true
+                    }
+                    clearManualDotReview()
+                    captureDotNonce = advertisedDotNonce
+                    advertisedDotNonce = nil
+                    captureCodexReply = advertisedCodexReply
+                    advertisedCodexReply = nil
+                    preparedCodexReply = nil
                     loggedFirstText = false
                     startNativeDictation(handsFree: true)
                 case "PTT_DIRECT_END": finishNativeDictation(allowEnding: true)
                 case "PTT_DIRECT_END_MORE": finishNativeDictation(allowEnding: false)
                 case "PTT_DIRECT_END_EMPTY": finishNativeDictation(allowEnding: false, fastEmptyExit: true)
                 default:
+                    if line.hasPrefix("PTT_DOT_") {
+                        acceptDotControl(String(line))
+                        return nil
+                    }
+                    if line.hasPrefix("PTT_REPLY_SOURCE:") {
+                        let nonce = String(line.dropFirst("PTT_REPLY_SOURCE:".count))
+                        advertisedCodexReply = CodexReplyWire.validNonce(nonce) ? nonce : nil
+                        return nil
+                    }
+                    if line.hasPrefix("PTT_REPLY_PREPARED:") || line.hasPrefix("PTT_REPLY_UNAVAILABLE:") {
+                        if let nonce = captureCodexReply {
+                            if line == "PTT_REPLY_PREPARED:" + nonce { preparedCodexReply = true }
+                            if line == "PTT_REPLY_UNAVAILABLE:" + nonce { preparedCodexReply = false }
+                        }
+                        return nil
+                    }
                     if line.hasPrefix("PTT_SWITCH_GROUP:") {
+                        advertisedDotNonce = nil
+                        clearManualDotReview()
+                        advertisedCodexReply = nil
+                        captureCodexReply = nil
+                        preparedCodexReply = nil
                         let groupName = String(line.dropFirst("PTT_SWITCH_GROUP:".count))
                         switchTypingTarget(forChannel: groupName)
                         return nil
@@ -1315,8 +2178,87 @@ final class TestSession: ObservableObject {
         }
     }
 
+    private func clearManualDotReview() {
+        dotReader?.cancel()
+        dotReader = nil
+        dotBaseline = nil
+        extractedDotReply = nil
+        awaitingDotNonce = nil
+        captureDotNonce = nil
+        manualDotTurn = nil
+        if dotPreview.isSpeaking { dotPreview.stopSpeaking(at: .immediate) }
+    }
+
+    private func acceptDotControl(_ line: String) {
+        guard manualDotRunning, running, !stopping else { return }
+        if line.hasPrefix("PTT_DOT_SOURCE:") {
+            let nonce = String(line.dropFirst("PTT_DOT_SOURCE:".count))
+            advertisedDotNonce = CodexReplyWire.validNonce(nonce) ? nonce : nil
+        } else if line.hasPrefix("PTT_DOT_TURN:") {
+            let value = String(line.dropFirst("PTT_DOT_TURN:".count))
+            if let ticket = ManualDotTicket.offered(value, awaiting: awaitingDotNonce, group: activeDotGroup) {
+                awaitingDotNonce = nil
+                manualDotTurn = ticket
+                manualDotStatus = "本轮提问已按回车并核对输入框清空，等待你确认回复"
+                watchDotReply(ticket)
+            }
+        } else if line.hasPrefix("PTT_DOT_RESET:") {
+            let nonce = String(line.dropFirst("PTT_DOT_RESET:".count))
+            if nonce == manualDotTurn?.nonce || nonce == awaitingDotNonce {
+                clearManualDotReview()
+                manualDotStatus = "上轮已作废：超时、切群或收到新提问"
+            }
+        }
+    }
+
+    func previewDotReply(_ draft: String) {
+        guard let text = ManualDotText.selected(draft) else { return }
+        guard !handsFreeActive, !preparingDoubao, AudioRoute.safeLocalPreview else {
+            manualDotStatus = "请等听写结束并选用物理扬声器或耳机。未知、虚拟或聚合输出不试听。"
+            return
+        }
+        dotPreview.stopSpeaking(at: .immediate)
+        let voice = AVSpeechUtterance(string: text)
+        voice.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        dotPreview.speak(voice)
+        manualDotStatus = "本机试听，未向群发射"
+    }
+
+    func cancelDotReply() {
+        if let turn = manualDotTurn, let directInput, running, !stopping {
+            try? directInput.write(contentsOf: Data("DOT_CANCEL:\(turn.nonce)\n".utf8))
+        }
+        clearManualDotReview()
+        manualDotStatus = "本轮已放弃"
+    }
+
+    func returnDotReply(_ draft: String, confirmed: Bool, keepWatching: Bool = false, followUp: Bool = false) {
+        guard manualDotRunning, running, !stopping, !handsFreeActive, !preparingDoubao,
+              let directInput, let turn = manualDotTurn, turn.group == activeDotGroup,
+              let command = (followUp
+                             ? turn.followUpCommand(draft, confirmed: confirmed)
+                             : turn.command(draft, confirmed: confirmed)) else {
+            if !followUp {
+                manualDotStatus = "没有可回传的已确认轮次，可仅试听"
+            }
+            return
+        }
+        if !keepWatching {
+            clearManualDotReview()  // Cannot requeue on click, error, or uncertain send.
+        }
+        do {
+            try directInput.write(contentsOf: Data(command.utf8))
+            manualDotStatus = followUp
+                ? "Dot 收到后续回复 · 已加入播报队列"
+                : "已交给 CommVM 自检；不是实体机接收确认。失败不重发。"
+        } catch {
+            manualDotStatus = "回传请求未能写入，已取消"
+        }
+    }
+
     private func replyToCapture(_ ok: Bool, unchanged: Bool = false) {
-        let response = ok ? "OK" : (unchanged ? "NO_TEXT" : "SKIP")
+        defer { replyDigest = nil }
+        let response = ok && replyDigest != nil ? "OK:" + (replyDigest ?? "") : ok ? "OK" : (unchanged ? "NO_TEXT" : "SKIP")
         try? directInput?.write(contentsOf: Data((response + "\n").utf8))
     }
 
@@ -1350,6 +2292,12 @@ final class TestSession: ObservableObject {
 
     private func switchTypingTarget(forChannel channelName: String) {
         activeChannelName = channelName
+        if manualDotRunning {
+            let allowed = channelName == activeDotGroup && typingTarget?.pinnedManualDotEditor == true
+            if !allowed { log("Dot 模式不切换输入框：已跳过其他群") }
+            replyToCapture(allowed)
+            return
+        }
         let selectionID = UserDefaults.standard.string(forKey: "pttTargetSelection") ?? "auto"
         guard selectionID == "auto" else {
             log("群已切到「\(channelName)」，当前保持固定目标：\(TypingApp.selectionLabel(for: selectionID))")
@@ -1359,6 +2307,12 @@ final class TestSession: ObservableObject {
         guard let nextApp = TypingApp.matching(channelName: channelName) else {
             log("群「\(channelName)」未匹配任何已配置目标，保持原上屏目标")
             replyToCapture(false)
+            return
+        }
+        if nextApp.id == TypingApp.codex.id && savedDotGroup != nil {
+            log("已切到 Dot 群，请重新启动 Dot 模式")
+            replyToCapture(false)
+            stop()
             return
         }
         desiredTargetApp = nextApp
@@ -1414,7 +2368,7 @@ final class TestSession: ObservableObject {
             skipNativeDictation("未找到已选的目标输入框")
             return
         }
-        let pendingDesired = desiredTargetApp
+        let pendingDesired = manualDotRunning ? nil : desiredTargetApp
         typingTask = Task { @MainActor in
             var target = originalTarget
             if let desired = pendingDesired, target.targetApp != desired {
@@ -1439,8 +2393,30 @@ final class TestSession: ObservableObject {
                     return
                 }
             }
-            let focused = await target.activate()
-            if !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping {
+            let focused: Bool
+            if self.manualDotRunning {
+                var ok = target.isFocused && self.matchesDotList(target)
+                if !ok {
+                    let activated = await target.activate()
+                    ok = activated && target.isFocused && self.matchesDotList(target)
+                }
+                if !ok, self.dotList != nil, !Task.isCancelled, !self.stopping,
+                   let reopened = await TypingTarget.openDot(),
+                   let (newList, _) = DotSurface.dotList(reopened.field) {
+                    target = reopened
+                    self.typingTarget = reopened
+                    self.dotList = newList
+                    self.nativeSegments.removeAll()
+                    self.lastNativeEdit = nil
+                    self.handsFreeRetryText = nil
+                    self.log("已自动切回 Dot 输入框")
+                    ok = reopened.isFocused
+                }
+                focused = ok
+            } else {
+                focused = await target.activate()
+            }
+            if !self.manualDotRunning, !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping {
                 if let recovered = await target.recoverComposer(), recovered.isFocused,
                    !Task.isCancelled, !self.stopping {
                     target = recovered
@@ -1465,8 +2441,10 @@ final class TestSession: ObservableObject {
                 self.replyToCapture(false)
                 return
             }
-            guard target.isFocused else {
-                self.skipNativeDictation("未能恢复或重新定位原窗口的输入框 · 本段已跳过")
+            guard target.isFocused, self.matchesDotList(target) else {
+                self.skipNativeDictation(self.manualDotRunning
+                    ? "原 Dot 输入框不再聚焦 · 跳过；请回到所选输入框，不会自动重绑"
+                    : "未能恢复或重新定位原窗口的输入框 · 本段已跳过")
                 return
             }
             if self.handsFreeActive {
@@ -1490,11 +2468,12 @@ final class TestSession: ObservableObject {
                 self.replyToCapture(true)
                 return
             }
-            guard var text = target.text, let selection = target.selection,
+            guard let sample = target.draftSample(), let selection = sample.caret,
                   selection.length == 0, selection.location >= 0 else {
                 self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
                 return
             }
+            var text = sample.text
             if target.targetApp?.usesElectronCompat == true, let stale = self.staleAntigravityDraft {
                 if text == stale.staleAX, selection.location <= (stale.actual as NSString).length {
                     text = stale.actual
@@ -1517,7 +2496,16 @@ final class TestSession: ObservableObject {
                 }
             }
             let value = text as NSString
-            if selection.location == 0, text == target.placeholder {
+            if self.manualDotRunning {
+                let snap = ManualDotEditorSnapshot(text: text,
+                    caret: NSRange(location: selection.location, length: selection.length))
+                guard target.pinnedManualDotEditor,
+                      let anchor = ManualDotInsertionAnchor(snap, acceptedDraft: self.manualDotConfirmedDraft) else {
+                    self.skipNativeDictation("Dot 草稿与上次确认不一致 · 已保留，本段未启动")
+                    return
+                }
+                self.draftSnapshot = DraftSnapshot(prefix: "", suffix: "", dot: anchor)
+            } else if selection.location == 0, text == target.placeholder {
                 self.draftSnapshot = DraftSnapshot(prefix: "", suffix: "")
             } else {
                 self.draftSnapshot = DraftSnapshot(prefix: value.substring(to: selection.location),
@@ -1544,9 +2532,9 @@ final class TestSession: ObservableObject {
             while (self.handsFreeActive || self.fnHeld) && !self.stopping && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled, !self.stopping else { return }
-                guard target.isFocused, let text = target.text,
-                      let range = before.addedRange(in: text, caret: target.selection) else { continue }
-                let added = (text as NSString).substring(with: range)
+                guard target.isFocused, let sample = target.draftSample(),
+                      let range = before.addedRange(in: sample.text, caret: sample.caret) else { continue }
+                let added = (sample.text as NSString).substring(with: range)
                 self.logFirstText(added)
                 guard self.handsFreeActive,
                       self.withoutTrailingPunctuation(added).hasSuffix(self.directEndPhrase) else { continue }
@@ -1563,7 +2551,7 @@ final class TestSession: ObservableObject {
 
     private func confirmRetryDraft() {
         guard !stopping, let target = typingTarget, target.isFocused, let before = draftSnapshot,
-              target.text == before.prefix + before.suffix else {
+              let text = target.text, before.matchesBaseline(text) else {
             status = "补听前草稿已变化 · 跳过回放"
             log(status)
             replyToCapture(false)
@@ -1577,7 +2565,12 @@ final class TestSession: ObservableObject {
         typingTask = Task { @MainActor in
             var textReceived = false
             var unchanged = false
-            defer { self.replyToCapture(textReceived, unchanged: unchanged) }
+            defer {
+                self.replyToCapture(textReceived, unchanged: unchanged)
+                self.captureCodexReply = nil
+                self.preparedCodexReply = nil
+                self.captureDotNonce = nil
+            }
             guard !self.stopping, await self.endNativeInput() else {
                 if !self.stopping {
                     self.status = "输入框已失焦 · 无法结束豆包免按听写"
@@ -1614,9 +2607,22 @@ final class TestSession: ObservableObject {
                     return
                 }
                 textReceived = true
-                self.log("豆包已写入（兼容模式）：\(observed)")
+                self.log(self.manualDotRunning ? "豆包已写入（兼容模式）" : "豆包已写入（兼容模式）：\(observed)")
                 let spoken = self.withoutTrailingPunctuation(observed)
                 if allowEnding, spoken.hasSuffix(self.directEndPhrase) {
+                    let body = String(spoken.dropLast(self.directEndPhrase.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    var museReplyContext: (nonce: String, anchor: AXUIElement?)?
+                    if !self.manualDotRunning, self.armReplies,
+                       target.targetApp?.replyClientId == "muse",
+                       let nonce = self.captureCodexReply,
+                       !body.isEmpty,
+                       let phrase = self.savedReplyPlan.matchedVoiceTrigger(for: "muse", in: body, isDot: false) {
+                        if !phrase.isEmpty {
+                            self.log("检测到语音回复口令「\(phrase)」· 本轮将语音回传")
+                        }
+                        museReplyContext = (nonce, MuseSurface.latestAssistantRow(in: target.window)?.0)
+                    }
                     let removeCount = max(self.directEndPhrase.count,
                                           observed.count - (spoken.count - self.directEndPhrase.count))
                     for _ in 0..<removeCount {
@@ -1625,6 +2631,10 @@ final class TestSession: ObservableObject {
                     }
                     try? await Task.sleep(for: .milliseconds(60))
                     if target.pressHID(CGKeyCode(kVK_Return)) {
+                        if let muse = museReplyContext {
+                            self.replyDigest = "muse:\(muse.nonce)"
+                            self.watchMuseReply(nonce: muse.nonce, window: target.window, anchor: muse.anchor)
+                        }
                         self.status = "已清除结束词并按回车（兼容模式）"
                         self.log(self.status)
                         self.playFeedbackSound("Tink")
@@ -1657,21 +2667,24 @@ final class TestSession: ObservableObject {
             var stableSamples = 0
             var sawText = false
             var sawChange = false
+            var sawDotRange = false
             let started = ProcessInfo.processInfo.systemUptime
             var readableUnchangedSince = started
             let unchangedLimit: TimeInterval = fastEmptyExit ? 0.35 : 1.0
-            for _ in 0..<100 {
-                try? await Task.sleep(for: .milliseconds(120))
+            for _ in 0..<120 {
+                try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled, !self.stopping, target.isFocused else {
                     self.status = "输入框已变化 · 未按回车"
                     return
                 }
-                guard let text = target.text else {
+                guard let sample = target.draftSample(readOrdinaryCaret: false) else {
+                    if before.dot != nil { stableSamples = 0; previous = "" }
                     readableUnchangedSince = ProcessInfo.processInfo.systemUptime
                     continue
                 }
+                let text = sample.text
                 sawText = true
-                if text != before.prefix + before.suffix { sawChange = true }
+                if !before.matchesBaseline(text) { sawChange = true }
                 if wasHandsFree, !sawChange,
                    ProcessInfo.processInfo.systemUptime - readableUnchangedSince >= unchangedLimit {
                     if fastEmptyExit {
@@ -1684,17 +2697,24 @@ final class TestSession: ObservableObject {
                     self.log(self.status)
                     return
                 }
-                guard let range = before.addedRange(in: text, caret: target.selection) else { continue }
+                let caret = before.dot != nil ? sample.caret : target.selection
+                guard let range = before.addedRange(in: text, caret: caret) else {
+                    if before.dot != nil { stableSamples = 0; previous = "" }
+                    continue
+                }
                 let added = (text as NSString).substring(with: range)
+                if before.dot != nil { sawDotRange = true }
                 self.logFirstText(added)
-                if added.isEmpty || added != previous {
+                let stable = before.dot == nil ? added == previous : ManualDotEditorSnapshot.sameText(added, previous)
+                if added.isEmpty || !stable {
                     previous = added
                     stableSamples = 0
                     continue
                 }
                 stableSamples += 1
                 if stableSamples < 4 { continue }
-                self.log("豆包已写入：\(added)")
+                if self.manualDotRunning { self.manualDotConfirmedDraft = text }
+                self.log(self.manualDotRunning ? "豆包已写入草稿" : "豆包已写入：\(added)")
                 textReceived = true
                 if allowEnding {
                     let edited = await self.handleNativeShortcut(added, range: range, original: text, target: target)
@@ -1716,10 +2736,12 @@ final class TestSession: ObservableObject {
             if !sawText {
                 self.status = "无法从输入框回读草稿 · 未按回车"
             } else if sawChange {
-                self.status = "无法确认新写入的范围 · 未按回车"
+                self.status = self.manualDotRunning && sawDotRange
+                    ? "已看到新增文字，但范围或光标未持续稳定 · 草稿保留，未按回车"
+                    : "无法确认新写入的范围 · 未按回车"
             } else {
-                if wasHandsFree, target.isFocused, target.text == before.prefix + before.suffix {
-                    self.handsFreeRetryText = target.text
+                if wasHandsFree, target.isFocused, let text = target.text, before.matchesBaseline(text) {
+                    self.handsFreeRetryText = text
                     unchanged = true
                 }
                 self.status = "等待超时 · 没读到草稿变化"
@@ -1742,7 +2764,9 @@ final class TestSession: ObservableObject {
         guard let action = await Task.detached(priority: .userInitiated, operation: {
             NativeVoiceShortcut.classify(text, options: options, root: root)
         }).value else { return false }
-        guard !stopping, !Task.isCancelled, target.isFocused, target.text == original else { return true }
+        guard !stopping, !Task.isCancelled, target.isFocused,
+              target.pinnedManualDotEditor
+                ? target.readPinnedDotEditor()?.equals(original) == true : target.text == original else { return true }
 
         let value = original as NSString
         let body = value.substring(to: range.location)
@@ -1802,6 +2826,7 @@ final class TestSession: ObservableObject {
         } else {
             staleAntigravityDraft = nil
         }
+        if manualDotRunning { manualDotConfirmedDraft = draftAfterEdit }
         savedDraft = nil
         status = message
         if action.kind == .undo {
@@ -1811,6 +2836,9 @@ final class TestSession: ObservableObject {
                 savedDraft = edit.before
                 if await target.restoreDraft(edit.before, replacing: draftAfterEdit) {
                     nativeSegments = edit.segments
+                    if manualDotRunning, target.readPinnedDotEditor()?.equals(edit.before) == true {
+                        manualDotConfirmedDraft = edit.before
+                    }
                     savedDraft = nil
                     status = "已撤销上一次语音编辑"
                 } else {
@@ -1890,10 +2918,56 @@ final class TestSession: ObservableObject {
 
     private func editorTextMatches(_ observed: String?, expected: String, target: TypingTarget) -> Bool {
         guard let observed else { return false }
+        if target.pinnedManualDotEditor { return ManualDotEditorSnapshot.sameText(observed, expected) }
         if observed == expected { return true }
         guard observed.hasPrefix(expected) else { return false }
         let trailing = observed.dropFirst(expected.count)
         return !trailing.isEmpty && trailing.allSatisfy { $0 == "\n" || $0 == "\u{200B}" }
+    }
+
+    private func verifyCurrentCodexChat(_ nonce: String, draft: String,
+                                        target: TypingTarget) async -> (armed: Bool, moved: Bool) {
+        func current() -> Bool {
+            !Task.isCancelled && !stopping && captureCodexReply == nonce && target.isFocused &&
+                editorTextMatches(target.liveText, expected: draft, target: target)
+        }
+        func copyThread() async -> CodexReplyClipboard.Identity? {
+            // The documented "Copy chat deep link" action targets this window.
+            // It does not open, share, or send anything to the linked chat.
+            await CodexReplyClipboard.current(stillInTarget: current) {
+                target.press(CGKeyCode(kVK_ANSI_L), flags: [.maskCommand, .maskAlternate])
+            }
+        }
+        let initial = await copyThread()
+        if initial == .notLocal {
+            log("不是本地 Codex 聊天 · 草稿保留，未按回车")
+            return (false, true)
+        }
+        guard case .local(let thread) = initial, current(), let directInput else {
+            log("回传未启用 · 未取到当前本地 Codex 聊天链接；请检查默认的 ⌘⌥L 和剪贴板")
+            return (false, false)
+        }
+        preparedCodexReply = nil
+        do {
+            try directInput.write(contentsOf: Data("REPLY_PREPARE:\(nonce):\(thread)\n".utf8))
+        } catch { return (false, false) }
+        let limit = ProcessInfo.processInfo.systemUptime + 0.9
+        while current() && preparedCodexReply == nil && ProcessInfo.processInfo.systemUptime < limit {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard current(), preparedCodexReply == true else {
+            log("回传未启用 · 当前聊天不存在于本地、未绑定或本轮已取消")
+            return (false, false)
+        }
+        // Do not hold a UI identity across an async backend check. Retake the
+        // link, then verify window/focus/draft again immediately before Enter.
+        let beforeReturn = await copyThread()
+        if let beforeReturn, beforeReturn != .local(thread) {
+            log("回传中止 · 提交前切换了 Codex 聊天，未按回车")
+            return (false, true)
+        }
+        if beforeReturn == nil { log("回传未启用 · 未能复核提交前的聊天链接") }
+        return (beforeReturn == .local(thread) && current(), false)
     }
 
     private func handleNativeEnding(_ added: String, at offset: Int, original: String,
@@ -1908,6 +2982,15 @@ final class TestSession: ObservableObject {
                             length: added.utf16.count - content.utf16.count)
         let expected = (original as NSString).replacingCharacters(in: range, with: "")
         let bodyExists = !expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let dotSource = captureDotNonce
+        if manualDotRunning, !matchesDotList(target) || !target.pinnedManualDotEditor || dotSource == nil {
+            status = "已识别结束词，但原 Dot 输入框或来源群未确认 · 草稿保留，未按回车"
+            return
+        }
+        if manualDotRunning, !target.dotComposerAttachmentsClear(expectedDraft: original) {
+            status = TypingTarget.DotPickFailure.attachments.message
+            return
+        }
         savedDraft = bodyExists ? expected : nil
         guard await removeEnding(range, from: original, target: target) else {
             guard !Task.isCancelled, !stopping else { return }
@@ -1932,8 +3015,104 @@ final class TestSession: ObservableObject {
             return false
         }()
         guard !Task.isCancelled, !stopping, target.isFocused, verifiedAfterRemoval else { return }
+        if manualDotRunning { manualDotConfirmedDraft = expected }
         if bodyExists {
+            let normalClientId = target.targetApp?.replyClientId
+            let isInlineCodexDot = !manualDotRunning
+                && target.targetApp?.id == TypingApp.codex.id
+                && target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier
+                && DotSurface.dotList(target.field) != nil
+            let voiceTriggerMatch: String? = (!manualDotRunning && armReplies && normalClientId != nil)
+                ? savedReplyPlan.matchedVoiceTrigger(for: normalClientId!, in: expected, isDot: isInlineCodexDot)
+                : nil
+            let shouldReplyThisTurn = voiceTriggerMatch != nil
+            if let phrase = voiceTriggerMatch, !phrase.isEmpty {
+                log("检测到语音回复口令「\(phrase)」· 本轮将语音回传")
+            }
+            var codexNonce: String?
+            var codexAutoNonce: String?
+            var inlineDotContext: (nonce: String, surface: DotSurface)?
+            var museContext: (nonce: String, anchor: AXUIElement?)?
+            if !manualDotRunning, armReplies, shouldReplyThisTurn, let nonce = captureCodexReply,
+               normalClientId == "muse" {
+                museContext = (nonce, MuseSurface.latestAssistantRow(in: target.window)?.0)
+            }
+            if !manualDotRunning, armReplies, shouldReplyThisTurn, let nonce = captureCodexReply,
+               target.targetApp?.id == TypingApp.codex.id,
+               target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier {
+                if isInlineCodexDot {
+                    do {
+                        let surface = try DotSurface.capture(target.field)
+                        inlineDotContext = (nonce, surface)
+                    } catch {
+                        let reason = (error as? DotSurface.CaptureFailure)?.rawValue ?? "定位失败"
+                        log("Codex Dot 动态提取不可用 · " + reason)
+                    }
+                } else {
+                    let proof = await verifyCurrentCodexChat(nonce, draft: expected, target: target)
+                    guard !proof.moved, !Task.isCancelled, !stopping, target.isFocused,
+                          editorTextMatches(target.liveText, expected: expected, target: target) else {
+                        status = "聊天或草稿已变化 · 未按回车"
+                        return
+                    }
+                    if proof.armed {
+                        codexNonce = nonce
+                    } else {
+                        codexAutoNonce = nonce
+                        log("自动按消息摘要匹配当前 Codex 聊天（免剪贴板）")
+                    }
+                }
+            }
+            if manualDotRunning, !matchesDotList(target) || dotSource == nil || captureDotNonce != dotSource
+                || !target.dotComposerAttachmentsClear(expectedDraft: expected)
+                || target.readPinnedDotEditor()?.equals(expected, caretAt: range.location) != true {
+                status = "Dot 来源、附件、文字或光标未通过末次复核 · 未按回车"
+                return
+            }
+            if manualDotRunning, effectiveDotMode != .manual, let nonce = dotSource {
+                dotBaseline = nil
+                do {
+                    let surface = try DotSurface.capture(target.field)
+                    dotBaseline = (nonce, surface, expected)
+                } catch {
+                    let reason = (error as? DotSurface.CaptureFailure)?.rawValue ?? "定位失败"
+                    log("Dot 自动提取不可用 · " + reason)
+                }
+                guard target.isFocused, captureDotNonce == nonce,
+                      target.readPinnedDotEditor()?.equals(expected, caretAt: range.location) == true else { return }
+            }
+            let sentAt = Date()
             let pressed = target.press(36)
+            if pressed, manualDotRunning, let nonce = dotSource,
+               await waitForEditorText("", caretLocation: 0, target: target, maxAttempts: 30),
+               !Task.isCancelled, !stopping, captureDotNonce == nonce {
+                // The existing Return was issued, and the same focused editor
+                // then cleared. This does NOT read or certify a Dot message.
+                manualDotConfirmedDraft = ""
+                if dotList == nil || savedDotReplies {
+                    awaitingDotNonce = nonce
+                    replyDigest = "dot-manual:" + nonce
+                }
+            } else if pressed && armReplies && !manualDotRunning && shouldReplyThisTurn {
+                let message = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let inlineDot = inlineDotContext {
+                    replyDigest = "codex-dot:" + inlineDot.nonce
+                    watchInlineDotReply(nonce: inlineDot.nonce, surface: inlineDot.surface, question: message, target: target)
+                } else if let muse = museContext {
+                    replyDigest = "muse:" + muse.nonce
+                    watchMuseReply(nonce: muse.nonce, window: target.window, anchor: muse.anchor)
+                } else if let codexNonce {
+                    replyDigest = CodexReplyWire.answerTag(nonce: codexNonce, at: sentAt, message: message)
+                } else if let codexAutoNonce {
+                    let ms = Int64((sentAt.timeIntervalSince1970 * 1000).rounded())
+                    let hash = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+                    replyDigest = "codex-auto:\(codexAutoNonce):\(ms):\(hash)"
+                } else if target.targetApp?.id == TypingApp.antigravity.id,
+                          target.app.bundleIdentifier == TypingApp.antigravity.bundleIdentifier {
+                    let hash = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+                    replyDigest = "antigravity:" + hash
+                }
+            }
             status = pressed ? "已清除结束词并按回车" : "未能按回车"
             if pressed {
                 savedDraft = nil
@@ -1953,8 +3132,11 @@ final class TestSession: ObservableObject {
     }
 
     private func removeEnding(_ range: NSRange, from original: String, target: TypingTarget) async -> Bool {
-        guard !Task.isCancelled, !stopping, target.isFocused, target.text == original,
-              let caret = target.selection else { return false }
+        guard !Task.isCancelled, !stopping, target.isFocused,
+              let sample = target.draftSample(), let caret = sample.caret,
+              target.pinnedManualDotEditor
+                ? ManualDotEditorSnapshot.sameText(sample.text, original) : sample.text == original
+        else { return false }
         let expected = (original as NSString).replacingCharacters(in: range, with: "")
 
         if caret.length == 0 && caret.location == NSMaxRange(range) {
@@ -1965,13 +3147,23 @@ final class TestSession: ObservableObject {
             var location = caret.location
             var allowStaleAXValue = false
             for character in ending.reversed() {
-                let textMatchesBefore = editorTextMatches(target.liveText, expected: current, target: target)
-                    || (allowStaleAXValue && target.targetApp?.usesElectronCompat == true && target.text == original)
+                let textMatchesBefore: Bool
+                let verifiedCaret: CFRange?
+                if target.pinnedManualDotEditor {
+                    let sample = target.readPinnedDotEditor()
+                    textMatchesBefore = sample?.equals(current) == true
+                    verifiedCaret = sample.map { CFRange(location: $0.caret.location, length: $0.caret.length) }
+                } else {
+                    textMatchesBefore = editorTextMatches(target.liveText, expected: current, target: target)
+                        || (allowStaleAXValue && target.targetApp?.usesElectronCompat == true && target.text == original)
+                    verifiedCaret = target.selection
+                }
                 guard target.isFocused, textMatchesBefore,
-                      let caret = target.selection,
+                      let caret = verifiedCaret,
                       caret.length == 0, caret.location == location, !stopping, !Task.isCancelled else {
                     let observedCaret = target.selection.map { "\($0.location)+\($0.length)" } ?? "nil"
-                    log("退格校验中断：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
+                    log(manualDotRunning ? "退格校验中断 · 草稿未通过核对"
+                        : "退格校验中断：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
                     return false
                 }
                 let length = character.utf16.count
@@ -1993,7 +3185,8 @@ final class TestSession: ObservableObject {
                 }
                 if !synced {
                     let observedCaret = target.selection.map { "\($0.location)+\($0.length)" } ?? "nil"
-                    log("退格后未同步：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
+                    log(manualDotRunning ? "退格后未同步 · 草稿未通过核对"
+                        : "退格后未同步：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
                     return false
                 }
             }
@@ -2027,8 +3220,19 @@ final class TestSession: ObservableObject {
 
     private func waitForEditorText(_ expected: String, caretLocation: Int? = nil, target: TypingTarget,
                                    maxAttempts: Int = 25) async -> Bool {
+        var consistentDotReads = 0
         for _ in 0..<maxAttempts {
             guard !Task.isCancelled, !stopping, target.isFocused else { return false }
+            if target.pinnedManualDotEditor {
+                if target.readPinnedDotEditor()?.equals(expected, caretAt: caretLocation) == true {
+                    consistentDotReads += 1
+                    if consistentDotReads >= 2 { return true }
+                } else {
+                    consistentDotReads = 0
+                }
+                try? await Task.sleep(for: .milliseconds(30))
+                continue
+            }
             if editorTextMatches(target.liveText, expected: expected, target: target) {
                 if let caretLocation {
                     if let caret = target.selection, caret.length == 0, caret.location == caretLocation {
@@ -2077,6 +3281,21 @@ struct AudioRoute {
     func ready(requiresInput: Bool) -> Bool {
         blackHoleInstalled && output == "BlackHole 2ch" && alerts == "BlackHole 2ch"
             && (!requiresInput || input == "BlackHole 2ch")
+    }
+
+    static var safeLocalPreview: Bool {
+        var address = property(kAudioHardwarePropertyDefaultOutputDevice)
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+                                         &size, &device) == noErr, device != 0 else { return false }
+        var kind: UInt32 = 0
+        address = property(kAudioDevicePropertyTransportType)
+        size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &kind) == noErr else { return false }
+        return [kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeUSB,
+                kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+                kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeThunderbolt].contains(kind)
     }
 
     private static func defaultDeviceName(_ selector: AudioObjectPropertySelector) -> String {
@@ -2132,6 +3351,8 @@ struct SettingsView: View {
         case connection = "连接与音频"
         case parameters = "转写参数"
         case shortcuts = "语音快捷指令"
+        case replies = "双向语音"
+        case manualDot = "Dot 手动测试"
         case log = "测试日志"
 
         var icon: String {
@@ -2139,6 +3360,8 @@ struct SettingsView: View {
             case .connection: return "link"
             case .parameters: return "slider.horizontal.3"
             case .shortcuts: return "bolt"
+            case .replies: return "waveform.and.mic"
+            case .manualDot: return "waveform.badge.plus"
             case .log: return "text.alignleft"
             }
         }
@@ -2213,29 +3436,12 @@ struct SettingsView: View {
 
     private nonisolated static func resolveAndroidSDK() -> (sdk: URL, avdHome: URL, userHome: URL?)? {
         let fm = FileManager.default
-        let lab = projectRoot.appendingPathComponent(".ptt-runtime/avd-lab")
-        let labSDK = lab.appendingPathComponent("sdk")
-        if fm.isExecutableFile(atPath: labSDK.appendingPathComponent("platform-tools/adb").path)
-            || fm.isExecutableFile(atPath: labSDK.appendingPathComponent("emulator/emulator").path) {
-            return (labSDK, lab.appendingPathComponent("avd"), lab)
-        }
-        let env = ProcessInfo.processInfo.environment
-        var sdkCandidates: [URL] = []
-        for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-            if let path = env[key], !path.isEmpty {
-                sdkCandidates.append(URL(fileURLWithPath: path))
-            }
-        }
-        sdkCandidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Android/sdk"))
-        let defaultAVD = env["ANDROID_AVD_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".android/avd")
-        for sdk in sdkCandidates {
-            if fm.isExecutableFile(atPath: sdk.appendingPathComponent("platform-tools/adb").path)
-                || fm.isExecutableFile(atPath: sdk.appendingPathComponent("emulator/emulator").path) {
-                return (sdk, defaultAVD, nil)
-            }
-        }
-        return nil
+        let lab = projectRoot.appendingPathComponent(".ptt-runtime/voice-lab")
+        let profile = lab.appendingPathComponent("tx-profile").resolvingSymlinksInPath()
+        let sdk = profile.deletingLastPathComponent().appendingPathComponent("api35/sdk")
+        guard fm.isExecutableFile(atPath: sdk.appendingPathComponent("platform-tools/adb").path),
+              fm.fileExists(atPath: profile.appendingPathComponent("CommVM.ini").path) else { return nil }
+        return (sdk, profile, nil)
     }
 
     private nonisolated static func runLabADB(_ args: [String]) -> String? {
@@ -2244,7 +3450,7 @@ struct SettingsView: View {
         guard FileManager.default.isExecutableFile(atPath: adb.path) else { return nil }
         let task = Process()
         task.executableURL = adb
-        task.arguments = ["-P", "5039", "-s", "emulator-5566"] + args
+        task.arguments = ["-P", "5059", "-s", "emulator-5588"] + args
         let output = Pipe()
         task.standardOutput = output
         task.standardError = FileHandle.nullDevice
@@ -2311,7 +3517,7 @@ struct SettingsView: View {
     private func launchAndroidEmulator() {
         guard !launchingEmulator else { return }
         guard let resolved = Self.resolveAndroidSDK() else {
-            groupChannel = GroupChannel(detail: "未找到 Android SDK（请运行 ./tools/setup.sh --install-avd 或安装 Android Studio）")
+            groupChannel = GroupChannel(detail: "未找到 CommVM 配置，请检查 voice-lab/tx-profile 和 API 35 SDK")
             return
         }
         let emulator = resolved.sdk.appendingPathComponent("emulator/emulator")
@@ -2319,12 +3525,22 @@ struct SettingsView: View {
             groupChannel = GroupChannel(detail: "未找到 Android 模拟器二进制（\(emulator.path)）")
             return
         }
+        let profile = resolved.avdHome
+        let key = profile.appendingPathComponent("key").path
+        let cert = profile.appendingPathComponent("cert").path
+        let images = profile.appendingPathComponent("images").path
+        guard [key, cert, images].allSatisfy({ FileManager.default.isReadableFile(atPath: $0) }) else {
+            groupChannel = GroupChannel(detail: "缺少 CommVM 镜像或证书")
+            return
+        }
         launchingEmulator = true
         let task = Process()
         task.executableURL = emulator
         task.arguments = [
-            "-avd", "PTTRealtime", "-port", "5566", "-no-audio",
-            "-no-boot-anim", "-gpu", "swiftshader_indirect"
+            "-avd", "CommVM", "-port", "5588", "-no-snapshot", "-no-audio",
+            "-no-boot-anim", "-no-sim", "-gpu", "host", "-cores", "2",
+            "-memory", "2048", "-lowram", "-sysdir", images, "-grpc", "8568",
+            "-grpc-tls-key", key, "-grpc-tls-cer", cert, "-grpc-tls-ca", cert
         ]
         var env = ProcessInfo.processInfo.environment
         env["ANDROID_HOME"] = resolved.sdk.path
@@ -2333,8 +3549,8 @@ struct SettingsView: View {
         if let userHome = resolved.userHome {
             env["ANDROID_USER_HOME"] = userHome.path
         }
-        env["ANDROID_ADB_SERVER_PORT"] = "5039"
-        env["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:5039"
+        env["ANDROID_ADB_SERVER_PORT"] = "5059"
+        env["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:5059"
         task.environment = env
         task.standardInput = FileHandle.nullDevice
         task.standardOutput = FileHandle.nullDevice
@@ -2348,8 +3564,13 @@ struct SettingsView: View {
         }
         Task {
             var booted = false
-            for _ in 0..<25 {
+            for _ in 0..<45 {
                 try? await Task.sleep(for: .seconds(2))
+                if !task.isRunning {
+                    groupChannel = GroupChannel(detail: "CommVM 启动退出，请检查 5588 端口和证书")
+                    launchingEmulator = false
+                    return
+                }
                 let boot = await Task.detached(priority: .utility) {
                     Self.runLabADB(["shell", "getprop", "sys.boot_completed"])?
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2462,7 +3683,7 @@ struct SettingsView: View {
                                 Button("手动选择输入框") {
                                     session.selectTypingTarget { target in startSession(typing: target) }
                                 }
-                                .disabled(session.inputMode != nil || engine != .doubaoAuto)
+                                .disabled(session.inputMode != nil || engine != .doubaoAuto || repliesChanged)
                             }
                             .padding(.horizontal, 22)
                             .padding(.top, 12)
@@ -2498,6 +3719,8 @@ struct SettingsView: View {
                             case .connection: connection
                             case .parameters: parameters
                             case .shortcuts: shortcuts
+                            case .replies: replySettings
+                            case .manualDot: manualDotSettings
                             case .log: EmptyView()
                             }
                         }
@@ -2523,7 +3746,13 @@ struct SettingsView: View {
                             .disabled(session.inputMode != nil)
                     }
                     Divider().frame(height: 18).padding(.horizontal, 4)
-                    Button("启动") {
+                    Text(session.manualDotEnabled ? session.dotMode.rawValue
+                         : repliesChanged ? "请保存双向语音设置"
+                         : savedPlan.dotGroup != nil && (targetSelectionID == "codex" || (targetSelectionID == "auto" && groupChannel.name == savedPlan.dotGroup))
+                            ? (savedPlan.dotReplies ? "Dot 双向语音" : "Dot 单向听写")
+                            : session.armReplies ? "自动回传已开启" : "自动回传已关闭")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button(session.manualDotEnabled ? "选择 Dot 输入框" : "启动") {
                         page = .log
                         let root = Self.projectRoot
                         session.selectTypingTarget(forSelectionID: targetSelectionID, root: root,
@@ -2536,7 +3765,7 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(session.running || session.inputMode != nil || engine != .doubaoAuto)
+                    .disabled(session.running || session.inputMode != nil || engine != .doubaoAuto || repliesChanged)
                     .help(directStartHelp)
                     Button("软件辅助输入") {
                         if session.reserve(.assisted) { showFormalSetup = true }
@@ -2549,6 +3778,7 @@ struct SettingsView: View {
             }
         }
         .frame(minWidth: 720, minHeight: 470)
+        .onAppear { loadPlan() }
         .task(id: page) { if page == .connection { await refreshChannel() } }
         .sheet(isPresented: $showFormalSetup, onDismiss: { session.release(.assisted) }) {
             formalSetup
@@ -2573,9 +3803,22 @@ struct SettingsView: View {
         .onChange(of: session.activeChannelName) { name in
             if let name { groupChannel = GroupChannel(name: name) }
         }
+        // The new verified token usually arrives while the log tab is visible.
+        // Watch at the root, not in the conditionally-mounted Dot panel.
+        .onChange(of: session.extractedDotReply) { text in
+            if let text, dotReplyText.isEmpty { dotReplyText = text }
+        }
+        .onChange(of: session.manualDotEnabled) { enabled in
+            if !enabled { session.dotMode = .manual }
+        }
+        .onChange(of: session.manualDotTurn?.nonce) { nonce in
+            dotApproval = nil
+            if nonce != nil { dotReplyText = "" }
+        }
     }
 
     private var directStartHelp: String {
+        if session.manualDotEnabled { return "只选择并锁定原 Dot 输入框，不会自动启动监听" }
         if targetSelectionID == "auto" {
             if let matched = TypingApp.matching(channelName: groupChannel.name) {
                 return "使用豆包自动听写，按当前群名定位 \(matched.label) 聊天的输入框"
@@ -2769,7 +4012,7 @@ struct SettingsView: View {
         let ready = route.ready(requiresInput: requiresInput)
         return VStack(spacing: 14) {
             card("连接状态", icon: "link") {
-                Toggle("使用 Android 35 实时取音（无外放）", isOn: Binding(
+                Toggle("使用 CommVM 实时取音（无外放）", isOn: Binding(
                     get: { androidLiveEnabled },
                     set: { setAndroidLiveMode($0) }
                 ))
@@ -2780,10 +4023,10 @@ struct SettingsView: View {
                         || (groupChannel.detail?.contains("打开小米对讲机群聊") == true)
                     let emulatorStatus = launchingEmulator
                         ? "正在启动并打开对讲机…"
-                        : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接 · emulator-5566" : "未连接"))
+                        : (checkingChannel ? "检查中…" : (emulatorConnected ? "已连接 · emulator-5588" : "未连接"))
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("Android 35 实时模拟器")
+                            Text("CommVM 收发模拟器")
                             Spacer()
                             Label(emulatorStatus, systemImage: emulatorConnected ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(emulatorConnected ? Color.green : .secondary)
@@ -3031,25 +4274,397 @@ struct SettingsView: View {
         .disabled(session.running)
     }
 
-    private var shortcuts: some View {
-        card("编辑待发送文字", icon: "bolt") {
-            Toggle("启用语音快捷指令", isOn: $shortcutsEnabled)
-            Text("口令适用于实时打字和软件辅助输入。请把每条口令单独说一遍，编辑结果会显示在日志中。")
-                .foregroundStyle(.secondary)
-            Divider()
-            VStack(alignment: .leading, spacing: 12) {
-                shortcutField("从末尾删除指定字数", text: $deletePhrase)
-                Text("用 {数字} 表示 1–999，例如「删除5个字」或「删除十个字」。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                shortcutField("删除上一段语音", text: $removeLastPhrase)
-                shortcutField("清空待发送文字", text: $clearPhrase)
-                shortcutField("撤销上一次语音编辑", text: $undoPhrase)
-                Text("留空可停用单项。标点和空格也计入删除字数。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+    @State private var plan = ReplyPlan()
+    @State private var planStatus = ""
+    @State private var loadedPlan = false
+    @State private var savedPlan = ReplyPlan()
+    @State private var volcengineKeyInput = ""
+    @State private var volcengineKeyConfigured = false
+    @State private var volcengineKeyStatus = ""
+    private var repliesChanged: Bool { plan != savedPlan }
+    private static var volcengineKeyURL: URL {
+        projectRoot.appendingPathComponent(".ptt-runtime/volcengine-api-key.private.txt")
+    }
+    private func refreshVolcengineKeyStatus() {
+        let envKey = ProcessInfo.processInfo.environment["VOLCENGINE_TTS_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !envKey.isEmpty {
+            volcengineKeyConfigured = true
+            return
+        }
+        if let raw = try? String(contentsOf: Self.volcengineKeyURL, encoding: .utf8),
+           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            volcengineKeyConfigured = true
+        } else {
+            volcengineKeyConfigured = false
+        }
+    }
+    private func saveVolcengineKey() {
+        let trimmed = volcengineKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            volcengineKeyStatus = "请先粘贴有效的火山 X-Api-Key"
+            return
+        }
+        do {
+            let url = Self.volcengineKeyURL
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data((trimmed + "\n").utf8).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            volcengineKeyInput = ""
+            volcengineKeyConfigured = true
+            volcengineKeyStatus = "已保存本机 Key（仅留本机，不写入配置或仓库）"
+        } catch {
+            volcengineKeyStatus = "保存 Key 失败，请检查目录权限"
+        }
+    }
+    private func clearVolcengineKey() {
+        try? FileManager.default.removeItem(at: Self.volcengineKeyURL)
+        volcengineKeyInput = ""
+        refreshVolcengineKeyStatus()
+        volcengineKeyStatus = volcengineKeyConfigured ? "检测到环境变量 Key，仍可用火山语音" : "已清除本机 Key，将自动回退本地婷婷"
+    }
+    private func loadPlan() {
+        refreshVolcengineKeyStatus()
+        guard !loadedPlan else { return }
+        do {
+            if FileManager.default.fileExists(atPath: Self.planURL.path) {
+                let data = try Data(contentsOf: Self.planURL)
+                var saved = try ReplyPlan.load(data)
+                for item in targets where item.replyClientId != item.id {
+                    if let legacy = saved.groups[item.id], !legacy.isEmpty,
+                       (saved.groups[item.replyClientId] ?? "").isEmpty {
+                        saved.groups[item.replyClientId] = legacy
+                    }
+                }
+                savedPlan = saved
+                plan = saved
+                session.savedDotGroup = saved.dotGroup
+                session.savedDotReplies = saved.dotReplies
+                session.savedDotProactive = saved.dotProactive
+                session.savedDotLimit = saved.limit
+                session.savedReplyPlan = saved
+                session.armReplies = saved.armed
+                session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
             }
-            .disabled(!shortcutsEnabled)
+            loadedPlan = true
+        } catch { planStatus = "无法读取原设置，已禁止覆盖" }
+    }
+    private static var planURL: URL {
+        projectRoot.appendingPathComponent(".ptt-runtime/reply-plan.json")
+    }
+    private var validatedPlan: ReplyPlan { plan.forSaving(targets: Set(targets.map(\.replyClientId))) }
+    private func savePlan() {
+        do {
+            let saved = validatedPlan
+            guard loadedPlan, !session.running, saved.error == nil else { return }
+            let url = Self.planURL
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(saved)
+            try data.write(to: url, options: .atomic)
+            session.manualDotEnabled = false
+            session.savedDotGroup = saved.dotGroup
+            session.savedDotReplies = saved.dotReplies
+            session.savedDotProactive = saved.dotProactive
+            session.savedDotLimit = saved.limit
+            session.savedReplyPlan = saved
+            session.armReplies = saved.armed
+            session.savedReplyHash = session.armReplies ? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() : nil
+            plan = saved
+            savedPlan = saved
+            planStatus = "已保存到本机"
+        } catch { planStatus = "保存失败，请检查目录权限" }
+    }
+    @State private var dotReplyText = ""
+    @State private var dotApproval: String?
+
+    private func dotProof(_ turn: ManualDotTicket) -> String? {
+        turn.approvalKey(for: dotReplyText)
+    }
+
+    private var manualDotSettings: some View {
+        VStack(spacing: 14) {
+            card("同一个 Dot 聊天", icon: "mic") {
+                Toggle("手动测试（仅本次监听）", isOn: $session.manualDotEnabled)
+                    .disabled(session.running || session.selectingTypingTarget || savedPlan.dotGroup != nil)
+                Text("日常使用请在「双向语音 → Codex」勾选 Dot 模式。手动测试需要先关闭已保存的 Dot 模式。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("仅允许首轮提问，下一轮开始前停止", isOn: $session.dotSingleTurn)
+                    .disabled(!session.manualDotEnabled || session.running || session.selectingTypingTarget)
+                Picker("本次回复方式", selection: $session.dotMode) {
+                    ForEach(DotReplyMode.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                }.disabled(!session.manualDotEnabled || session.running || session.selectingTypingTarget)
+                if session.dotMode != .manual {
+                    Text(session.dotMode == .automatic
+                         ? "本次监听会把匹配的短回复直接发到下方群，群成员都可听到。请勿提问私密内容。"
+                         : "只提取当前窗口本轮的短回复。请保持输入框聚焦，提取后核对并手动确认。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                TextField("已获准测试的对讲群全名", text: $session.manualDotGroup)
+                    .disabled(session.running || session.selectingTypingTarget || !session.manualDotEnabled)
+                Text("填入已获准的测试群全名。点「选择 Dot 输入框」，再点原 Dot 的空输入框，然后点小窗中的「锁定输入框」。锁定和启动监听是两件事，随时可取消。本次不使用 Codex 或 Antigravity 的回传设置。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            card("粘贴本轮完整的最终回复", icon: "text.bubble") {
+                Text("从当前 Dot 对话手动复制已完成的一条，粘贴到这里。不读取剪贴板或私有日志；请不要贴过程消息或私密内容。最多 \(ManualDotText.limit) 字。")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $dotReplyText)
+                    .font(.body).frame(minHeight: 118)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+                    .accessibilityLabel("本轮 Dot 最终回复全文")
+                HStack {
+                    Button("仅本机试听") { session.previewDotReply(dotReplyText) }
+                        .disabled(ManualDotText.selected(dotReplyText) == nil)
+                    Spacer()
+                    Button("清空文字") { dotReplyText = "" }
+                        .disabled(dotReplyText.isEmpty)
+                }
+                if let turn = session.manualDotTurn {
+                    Text("本轮 \(turn.shortCode) · 来源群：\(turn.group)")
+                        .font(.headline).textSelection(.enabled)
+                    Text("90 秒内有效。切群、再提问或停止监听都会取消。确认后，该群里的其他人也能听见这段话。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    let confirmed = dotApproval != nil && dotApproval == dotProof(turn)
+                    Toggle("这段全文是本轮已完成的 Dot 回复，我确认发回上述群", isOn: Binding(
+                        get: { dotApproval != nil && dotApproval == dotProof(turn) },
+                        set: { dotApproval = $0 ? dotProof(turn) : nil }))
+                    HStack {
+                        Button("放弃本轮") { session.cancelDotReply() }
+                        Spacer()
+                        Button("回传本条") {
+                            session.returnDotReply(dotReplyText, confirmed: dotApproval != nil && dotApproval == dotProof(turn))
+                            dotApproval = nil
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!confirmed || turn.command(dotReplyText, confirmed: true) == nil)
+                    }
+                } else {
+                    Text("当前没有可验证的提问轮次，只能试听。").foregroundStyle(.secondary)
+                }
+                if !session.manualDotStatus.isEmpty {
+                    Text(session.manualDotStatus).font(.caption)
+                }
+            }
+        }
+        .onChange(of: dotReplyText) { _ in dotApproval = nil }
+    }
+
+    private var replySettings: some View {
+        VStack(spacing: 14) {
+            card("自动回复", icon: "arrow.left.arrow.right") {
+                HStack {
+                    Toggle("语音回传总开关", isOn: $plan.enabled).toggleStyle(.switch)
+                    Spacer()
+                    Label("−3 dB", systemImage: "waveform").foregroundStyle(.secondary)
+                }
+                Text("总开关和对应客户端都开启后才会回传。只读本次提交的聊天和最终回复，等待期间切对讲群即取消。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if plan.enabled {
+                    Toggle("轻柔降低停顿底噪（实验）", isOn: Binding(
+                        get: { plan.soften ?? false }, set: { plan.soften = $0 }))
+                }
+                Divider()
+                Picker("中文音色", selection: $plan.voice) {
+                    Text("火山 · 小何 2.0（断网回退婷婷）").tag("zh_female_xiaohe_uranus_bigtts")
+                    Text("火山 · vv 弯弯（断网回退婷婷）").tag("zh_female_vv_uranus_bigtts")
+                    Text("本地 · 婷婷（离线）").tag("Tingting")
+                    Text("本地 · Eddy（离线）").tag("Eddy (中文（中国大陆）)")
+                }
+                if plan.voice.hasPrefix("zh_") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(volcengineKeyConfigured
+                             ? "已配置本机火山 Key · 合成异常或断网时自动回退本地婷婷。"
+                             : "未配置本机火山 Key · 保存后启用，未配置时自动回退本地婷婷。")
+                            .font(.caption)
+                            .foregroundStyle(volcengineKeyConfigured ? Color.secondary : Color.orange)
+                        HStack(spacing: 8) {
+                            SecureField(volcengineKeyConfigured ? "输入新 Key 以更新（留空保持当前）" : "粘贴火山引擎 X-Api-Key", text: $volcengineKeyInput)
+                                .textFieldStyle(.roundedBorder)
+                            Button("保存 Key") { saveVolcengineKey() }
+                                .buttonStyle(.bordered)
+                                .disabled(volcengineKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            if volcengineKeyConfigured {
+                                Button("清除") { clearVolcengineKey() }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                        if !volcengineKeyStatus.isEmpty {
+                            Text(volcengineKeyStatus).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                HStack {
+                    Text("语速")
+                    Slider(value: Binding(get: { Double(plan.rate) }, set: { plan.rate = Int($0) }),
+                           in: 120...240, step: 10)
+                    Text("\(plan.rate) 词/分").monospacedDigit()
+                }
+                HStack(spacing: 8) {
+                    Text("回复上限")
+                    TextField("300", value: Binding(
+                        get: { plan.limit },
+                        set: { plan.limit = min(1000, max(20, $0)) }
+                    ), format: .number)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 68)
+                    Text("字")
+                    Stepper("", value: $plan.limit, in: 20...1000, step: 20).labelsHidden()
+                    Spacer()
+                    ForEach([160, 300, 500, 1000], id: \.self) { preset in
+                        Button("\(preset)") { plan.limit = preset }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                Text("默认 300 字，可自定义 20～1000 字；超过单次对讲时长时自动按句分段连续播报。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            card("按来源群回传", icon: "person.2") {
+                Text("群名须与对讲机完全一致。勾选 Dot 模式使用 Dot，取消后使用普通 Codex 聊天。")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(targets) { item in
+                    let clientKey = item.replyClientId
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(item.label).frame(width: 110, alignment: .leading)
+                            TextField("完整群名", text: Binding(get: { plan.groups[clientKey] ?? "" },
+                                set: { plan.groups[clientKey] = $0 }))
+                            if clientKey == TypingApp.codex.id {
+                                Toggle("Dot 模式", isOn: Binding(get: { plan[clientKey].dotMode == true },
+                                    set: { plan[clientKey].dotMode = $0 ? true : nil }))
+                                    .disabled(session.running || session.selectingTypingTarget)
+                            }
+                            if ReplyPlan.supported.contains(clientKey) {
+                                Toggle("回传", isOn: Binding(get: { plan[clientKey].enabled },
+                                    set: { newVal in
+                                        plan[clientKey].enabled = newVal
+                                        if newVal && !(clientKey == TypingApp.codex.id && plan[clientKey].dotMode == true) {
+                                            plan[clientKey].followActive = true
+                                            if plan[clientKey].voiceTriggerOnly == nil {
+                                                plan[clientKey].voiceTriggerOnly = true
+                                            }
+                                        }
+                                    }))
+                            } else {
+                                Text("仅听写").foregroundStyle(.secondary)
+                            }
+                        }
+                        if clientKey == TypingApp.codex.id && plan.enabled && plan[clientKey].enabled {
+                            Toggle("播报 Dot 主动提醒（定时/推送）", isOn: Binding(
+                                get: { plan[clientKey].dotProactive == true },
+                                set: { plan[clientKey].dotProactive = $0 ? true : nil }))
+                        }
+                        if clientKey == TypingApp.codex.id && plan[clientKey].dotMode == true {
+                            Text(plan.enabled && plan[clientKey].enabled
+                                 ? "启动时打开 Dot，全双工连续语音回复；取消勾选可切回普通 Codex 动态双通道。"
+                                 : "启动时打开 Dot，只提交听写。开启总开关和 Codex 回传后可双向对讲。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if ReplyPlan.supported.contains(clientKey)
+                            && plan.enabled && plan[clientKey].enabled
+                            && !(clientKey == TypingApp.codex.id && plan[clientKey].dotMode == true) {
+                            Picker("回传方式", selection: Binding(
+                                get: { plan[clientKey].voiceTriggerOnly == true },
+                                set: { plan[clientKey].voiceTriggerOnly = $0 })) {
+                                Text("按语音口令触发（推荐 · Vibe Coding）").tag(true)
+                                Text("每轮自动语音回复").tag(false)
+                            }
+                            Text(plan[clientKey].voiceTriggerOnly == true
+                                 ? "自动跟随当前聊天，平时保持单向听写；仅在话里说出触发词（见「语音快捷指令」）时语音播报本轮回复。"
+                                 : "自动跟随当前聊天，每轮最终回复都会自动语音播报。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let reason = validatedPlan.error {
+                    Text(reason).foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("管理客户端…") { showTargetManager = true }
+                        .disabled(session.running || session.selectingTypingTarget)
+                    Spacer()
+                    Text(repliesChanged && planStatus != "保存失败，请检查目录权限" ? "请保存更改" : planStatus).font(.caption)
+                    Button("保存设置") { savePlan() }.buttonStyle(.borderedProminent)
+                        .disabled(validatedPlan.error != nil || !loadedPlan || session.running)
+                }
+            }
+        }
+        .disabled(session.running)
+    }
+
+    private var shortcuts: some View {
+        VStack(spacing: 14) {
+            card("编辑待发送文字", icon: "bolt") {
+                Toggle("启用语音快捷指令", isOn: $shortcutsEnabled)
+                Text("口令适用于实时打字和软件辅助输入。请把每条口令单独说一遍，编辑结果会显示在日志中。")
+                    .foregroundStyle(.secondary)
+                Divider()
+                VStack(alignment: .leading, spacing: 12) {
+                    shortcutField("从末尾删除指定字数", text: $deletePhrase)
+                    Text("用 {数字} 表示 1–999，例如「删除5个字」或「删除十个字」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    shortcutField("删除上一段语音", text: $removeLastPhrase)
+                    shortcutField("清空待发送文字", text: $clearPhrase)
+                    shortcutField("撤销上一次语音编辑", text: $undoPhrase)
+                    Text("留空可停用单项。标点和空格也计入删除字数。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(!shortcutsEnabled)
+            }
+            card("触发语音回复（Vibe Coding）", icon: "waveform") {
+                Text("Codex / Antigravity / Muse 选择「按语音口令触发」时，平时保持单向听写；仅在话里包含对应触发词时，本轮才会把回复语音播报到对讲机。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("启用全局默认触发词", isOn: Binding(
+                        get: { plan.useDefaultVoiceTriggers != false },
+                        set: { plan.useDefaultVoiceTriggers = $0 ? nil : false }))
+                    Text("默认：\(ReplyPlan.defaultVoiceTriggers.joined(separator: "、"))")
+                        .font(.caption)
+                        .foregroundStyle(plan.useDefaultVoiceTriggers == false ? .tertiary : .secondary)
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("按窗口专属自定义触发词（逗号或顿号分隔，互不串扰）")
+                        .font(.subheadline.weight(.medium))
+                    LabeledContent("Dot 专属") {
+                        TextField("仅在 Dot 窗口生效，如：一休哥", text: Binding(
+                            get: { plan.dotVoiceTriggers ?? "" },
+                            set: { plan.dotVoiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    LabeledContent("Muse 专属") {
+                        TextField("仅在 Muse 窗口生效，如：缪斯、木头", text: Binding(
+                            get: { plan.museVoiceTriggers ?? "" },
+                            set: { plan.museVoiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    LabeledContent("普通聊天") {
+                        TextField("Codex / Antigravity 额外词，留空仅用默认", text: Binding(
+                            get: { plan.generalVoiceTriggers ?? "" },
+                            set: { plan.generalVoiceTriggers = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+                HStack {
+                    Button("恢复默认") {
+                        plan.useDefaultVoiceTriggers = nil
+                        plan.dotVoiceTriggers = nil
+                        plan.museVoiceTriggers = nil
+                        plan.generalVoiceTriggers = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(plan.useDefaultVoiceTriggers == nil && plan.dotVoiceTriggers == nil
+                              && plan.museVoiceTriggers == nil && plan.generalVoiceTriggers == nil)
+                    Spacer()
+                    Text(repliesChanged && planStatus != "保存失败，请检查目录权限" ? "请保存更改" : planStatus)
+                        .font(.caption)
+                    Button("保存触发词") { savePlan() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(validatedPlan.error != nil || !loadedPlan || session.running)
+                }
+            }
         }
         .disabled(session.running)
     }

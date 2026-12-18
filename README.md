@@ -18,6 +18,27 @@ CommAgent 是一套运行在 macOS（Apple Silicon）上的语音中继与多 Ag
 
 ---
 
+## 双向语音分支说明（`feat/duplex-voice`）
+
+> 本分支在 `main` 单向稳定版基础上增加了**全链路双向语音回传**能力；如果你只需要单向对讲机听写，建议直接使用 `main` 分支（100% 原版官方 Android 模拟器，零额外编译）。
+
+### 新增能力
+- **多 Agent 双向语音回传**：支持 **Codex（普通聊天 + Dot 动态双通道）**、**Antigravity（自动跟随当前聊天）**、**Muse（`com.meta.endo`）** 将最终回复合成语音并自动回传到来源对讲群。
+- **Vibe Coding 按口令触发 & 分窗口专属触发词**：平时保持单向听写，仅在话里说出全局默认口令（如「语音回复」「播报一下」）或对应窗口专属词（Dot / Muse / 普通聊天各自独立配置、互不串扰）时才语音播报本轮回复；也支持切换为「每轮自动语音回复」或全双工「Dot 模式」。
+- **Dot 主动提醒（定时/推送）**：可选开启 Dot 定时提醒自动语音播报，支持在「Dot 模式」和普通 Codex 动态双通道模式下工作。
+- **火山引擎 TTS 2.0 + 本地离线兜底**：支持火山引擎大模型自然女声（软压限适配 8 kHz 对讲信道，支持 20～1000 字长回复按句流水线边合成边播报），未配置 Key 或网络异常时自动无缝回退 macOS 本地离线 `Tingting` 语音。
+- **监听期间自动防休眠**：启动监听时自动阻止 macOS 闲置息屏/休眠，停止监听后自动释放。
+
+### 开源透明与安全边界（为什么无需信任任何黑盒镜像）
+1. **默认兼容原版官方模拟器**：本机未配置 `.ptt-runtime/voice-lab/tx-profile` 时，自动连接原版官方 `emulator-5566`（ADB `5039`）跑单向听写；配置后自动切换 `emulator-5588`（ADB `5059` / gRPC mTLS `8568`），也可通过 `COMMAGENT_ADB_PORT` / `COMMAGENT_EMU_SERIAL` 指定。
+2. **绝不分发黑盒系统镜像**：双向语音底层沿用 **Google 官方原版 Android Emulator 与官方 Android 35 镜像**，仓库内不包含任何二进制镜像、APK 或账号数据。唯一改动是一个极小的开源 AOSP 音频 HAL 模块（仅修改 `device/generic/goldfish/audio` 下 `primary_device.cpp` / `talsa.cpp` / `util.cpp` 以对齐 8 kHz 录音周期），完整补丁校验、探针源码与一键准备脚本公开在 [tools/commvm/verify_hal.py](tools/commvm/verify_hal.py)、[tools/commvm/build_hal.sh](tools/commvm/build_hal.sh)、[tools/commvm/local_probe.c](tools/commvm/local_probe.c) 与 [tools/commvm/setup_duplex.sh](tools/commvm/setup_duplex.sh)，完整搭建步骤见 [docs/DUPLEX-SETUP.md](docs/DUPLEX-SETUP.md)。
+3. **凭据与音频严格本地隔离**：
+   - 模拟器 gRPC 使用本机自签双向 mTLS 证书且仅绑定 `127.0.0.1`；
+   - 火山引擎 `X-Api-Key` 仅保存在 `.gitignore` 忽略的本机文件 `.ptt-runtime/volcengine-api-key.private.txt`（`0600` 权限），绝不写入配置文件或提交到仓库；
+   - 全程保持 `-no-audio` 禁用宿主外放。
+
+---
+
 ## 核心特性
 
 - **实时逐字上屏**：基于 Android 35 模拟器无外放直取（`scrcpy` 原始 PCM）→ 纯输入虚拟麦克风 **Telemic** → **豆包输入法免按听写**，松开对讲键前文字即实时上屏。

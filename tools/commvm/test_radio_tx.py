@@ -1,0 +1,230 @@
+import unittest
+from radio_tx import button, hold
+
+
+class RadioTests(unittest.TestCase):
+    def test_ready(self):
+        edges = []
+        states = iter([False, False, True, True])
+        hold(edges.append, lambda:next(states), lambda:edges.append('audio'), lambda:True)
+        self.assertEqual(edges, [200,'audio',0])
+
+    def test_capture_must_stay_active(self):
+        edges = []
+        states = iter([False, True, False])
+        with self.assertRaises(RuntimeError):
+            hold(edges.append, lambda:next(states), self.fail, lambda:True)
+        self.assertEqual(edges, [200, 0])
+
+    def test_cancel_during_warmup(self):
+        edges = []
+        valid = iter([True, True, True, False])
+        with self.assertRaisesRegex(RuntimeError, 'stopped'):
+            hold(edges.append, lambda:bool(edges), self.fail, lambda:next(valid))
+        self.assertEqual(edges, [200, 0])
+
+    def test_timeout_and_cancel(self):
+        edges = []
+        with self.assertRaises(RuntimeError):
+            hold(edges.append,lambda:False,self.fail,lambda:True,timeout=0)
+        self.assertEqual(edges, [200,0])
+        with self.assertRaises(RuntimeError):
+            hold(self.fail,lambda:True,self.fail,lambda:True)
+
+    def test_release_on_error(self):
+        edges = []
+        with self.assertRaises(ZeroDivisionError):
+            hold(edges.append,lambda:bool(edges),lambda:1/0,lambda:True)
+        self.assertEqual(edges,[200,0])
+
+    def test_diagnostics_distinguish_cancel_before_press_after_press_and_during_injection(self):
+        from radio_tx import TxStage, TxTrace
+        from unittest.mock import patch
+        trace = TxTrace(lambda: None)
+        with self.assertRaises(RuntimeError) as busy:
+            hold(self.fail, lambda:True, self.fail, lambda:True, trace=trace)
+        self.assertEqual(trace.stage, TxStage.BEFORE_PRESS)
+        self.assertIn('未请求按键', trace.failure(busy.exception))
+        self.assertFalse(trace.release_requested)
+
+        trace = TxTrace(lambda: 'same_group_new_press')
+        edges = []
+        checks = iter([True, True, True, False])
+        with self.assertRaises(RuntimeError) as stopped:
+            hold(edges.append, lambda:bool(edges), self.fail, lambda:next(checks), trace=trace)
+        self.assertEqual(trace.stage, TxStage.WARMUP)
+        self.assertEqual(edges, [200,0])
+        message = trace.failure(stopped.exception)
+        self.assertIn('不能确认是本机回显', message)
+        self.assertIn('未开始注入回复语音', message)
+        self.assertIn('松键请求已应答', message)
+
+        trace = TxTrace(lambda: 'sensitive-session-id')
+        edges = []
+        def failed_audio():
+            raise RuntimeError('sensitive-reply-text-or-file')
+        with patch('radio_tx.CAPTURE_WARMUP',0):
+            with self.assertRaises(RuntimeError) as failed:
+                hold(edges.append, lambda:bool(edges), failed_audio, lambda:True, trace=trace)
+        self.assertEqual(trace.stage, TxStage.INJECT)
+        self.assertEqual(edges, [200,0])
+        message = trace.failure(failed.exception)
+        self.assertIn('已请求注入回复，接收未确认', message)
+        self.assertNotIn('sensitive', message)
+
+    def test_diagnostics_do_not_interfere_with_release_or_mask_the_unknown_key_state(self):
+        from radio_tx import TxTrace
+        trace = TxTrace(lambda: (_ for _ in ()).throw(ValueError('sensitive-diagnostics')))
+        edges = []
+        def unknown_key(pressure):
+            edges.append(pressure)
+            if pressure == 200: raise TimeoutError('private-device-label')
+        with self.assertRaises(TimeoutError) as failed:
+            hold(unknown_key, lambda:False, self.fail, lambda:True, trace=trace)
+        self.assertEqual(edges, [200,0])
+        self.assertFalse(trace.press_ack)
+        message = trace.failure(failed.exception)
+        self.assertIn('按键请求已发出，未确认', message)
+        self.assertIn('松键请求已应答', message)
+        self.assertNotIn('private', message)
+        self.assertNotIn('sensitive', message)
+
+    def test_group(self):
+        xml = b'<hierarchy><node resource-id="com.ifengyu.intercom:id/title" text="A"/><node resource-id="com.ifengyu.intercom:id/ll_hold_on_to_speak" enabled="true" bounds="[10,20][50,60]"/></hierarchy>'
+        self.assertEqual(button(xml,'A'),(30,40))
+        with self.assertRaises(ValueError):
+            button(xml,'B')
+        receiving = xml.replace(b'true', b'false')
+        self.assertEqual(button(receiving,'A',local_check=True),(30,40))
+        with self.assertRaises(ValueError):
+            button(receiving,'A')
+        with self.assertRaises(ValueError):
+            button(receiving,'B',local_check=True)
+
+    def test_single_vm_audio_guard(self):
+        from radio_tx import isolated_music
+        data = (b'- STREAM_MUSIC:\n   Muted: false\n   Current: 2 (speaker): 0, 40000000 (default): 5\n'
+                b'   Devices: remote_submix(8000)\n- STREAM_ALARM:\n   Muted: true\n')
+        self.assertTrue(isolated_music(data))
+        for unsafe in (data.replace(b': 0,', b': 1,'), data.replace(b'8000)', b'8000), speaker(2)'),
+                       data.replace(b'remote_submix(8000)', b'speaker(2)'), b''):
+            self.assertFalse(isolated_music(unsafe))
+
+    def test_stream_single_reader(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from radio_tx import stream_packets
+        import threading
+        from unittest.mock import Mock
+        owner = threading.get_ident()
+        packets, polls = [], []
+        def valid():
+            polls.append(threading.get_ident())
+            return True
+        with ThreadPoolExecutor(1) as pool:
+            inject = Mock()
+            inject.future.side_effect = lambda it,timeout: pool.submit(packets.extend,it)
+            stream_packets(inject, bytes(640), bytes, valid)
+        self.assertEqual(packets,[bytes(320)]*2)
+        self.assertEqual(set(polls),{owner})
+
+    def test_capture_guard(self):
+        import numpy as np
+        from radio_tx import verify_capture
+        rng = np.random.default_rng(5588)
+        ref = rng.normal(size=(220,160))*rng.uniform(1000,7000,(220,1))
+        x = ref.astype('<i2').tobytes()
+        def record(samples):
+            return bytes(8100+40*320)+samples.astype('<i2').tobytes()+bytes(40*320)
+        self.assertGreater(verify_capture(x,record(ref)),.99)
+        weak = ref.copy()
+        weak[:10] = 0
+        cut_tail = ref.copy()
+        cut_tail[-10:] = 0
+        report = {}
+        verify_capture(x, record(ref), report)
+        self.assertGreater(report['tail_ratio'], .99)
+        for bad in (b'', bytes(104100), record(weak), record(cut_tail), record(ref[::-1]), record(ref*.01)):
+            with self.assertRaises(ValueError):
+                verify_capture(x,bad)
+
+    def test_no_press_when_probe_fails(self):
+        import sys
+        from unittest.mock import patch, MagicMock
+        import radio_tx
+        modules = {name:MagicMock() for name in ('grpc','emulator_controller_pb2','emulator_controller_pb2_grpc')}
+        replies = [b'CommVM', b'', b'', b'com.ifengyu.intercom.ui.talk.TalkActivity', b'']
+        with patch.dict(sys.modules,modules), patch.object(radio_tx.subprocess,'check_output',side_effect=replies), \
+                patch.object(radio_tx,'button',return_value=(12,34)), patch.object(radio_tx,'isolated_music',return_value=True), \
+                patch.object(radio_tx,'preflight',side_effect=ValueError('silent probe')), patch.object(radio_tx,'hold') as hold:
+            with self.assertRaisesRegex(ValueError,'silent probe'):
+                radio_tx.transmit(MagicMock(),'A',bytes(1600),lambda:True)
+            hold.assert_not_called()
+
+    def test_prepared_turn_is_scoped_and_expires(self):
+        from unittest.mock import patch, MagicMock
+        import radio_tx as tx
+        import time
+        valid = lambda: True
+        rt = MagicMock()
+        adb = MagicMock(return_value=b'com.ifengyu.intercom.ui.talk.TalkActivity')
+        with patch.object(tx,'transport') as transport, patch.object(tx,'button',return_value=(10,20)), \
+                patch.object(tx,'isolated_music',return_value=True), patch.object(tx,'wait_capture_release') as released, \
+                patch.object(tx,'hold') as hold, \
+                patch.object(tx,'preflight') as probe, patch.object(tx,'new_clip',side_effect=ValueError):
+            transport.return_value.__enter__.return_value = (None,None,adb,None,None,None,None)
+            ticket = (rt,'A',valid,(10,20),time.monotonic())
+            with self.assertRaises(RuntimeError):
+                tx.transmit(rt,'A',bytes(1600),lambda:True,prepared=ticket)
+            hold.assert_not_called()
+            tx.transmit(rt,'A',bytes(1600),valid,prepared=ticket)
+            probe.assert_not_called()
+            released.assert_called_once()
+            hold.assert_called_once()
+            expired = ticket[:-1]+(time.monotonic()-(tx.PREPARED_TTL+1),)
+            tx.transmit(rt,'A',bytes(1600),valid,prepared=expired)
+            probe.assert_called_once()
+            self.assertEqual(hold.call_count,2)
+
+    def test_local_probe_keeps_full_reference_inside_recording_window(self):
+        import radio_tx as tx
+        pcm = b'x' * 72160
+        local = tx.padded_audio(pcm, local_capture=True)
+        self.assertEqual(len(local) % 320, 0)
+        self.assertEqual(local[6400:6400+len(pcm)], pcm)
+        self.assertLess(tx.CAPTURE_WARMUP + .15 + len(local)/16000 + .18, 5.8)
+        live = bytes(4800)+pcm+bytes(4800)
+        self.assertEqual(tx.padded_audio(pcm), live + bytes(-len(live)%320))
+
+    def test_capture_release_guard(self):
+        from unittest.mock import Mock, patch
+        import radio_tx as tx
+        idle = b'Output thread x\n  Sample rate: 48000 Hz\nInput thread scrcpy\n  Sample rate: 48000 Hz\n'
+        busy = idle + b'Input thread probe\n  Sample rate: 8000 Hz\n'
+        self.assertTrue(tx.capture_released(idle + b'Historical Thread Log\n' + busy))
+        self.assertFalse(tx.capture_released(busy))
+        self.assertFalse(tx.capture_released(b''))
+        self.assertFalse(tx.capture_released(idle+b'Input thread unknown\n'))
+        adb = Mock(side_effect=[busy, idle])
+        with patch.object(tx.time, 'sleep'):
+            tx.wait_capture_release(adb, lambda: True)
+        self.assertEqual(adb.call_count, 2)
+        with self.assertRaises(RuntimeError):
+            tx.wait_capture_release(adb, lambda: False)
+
+    def test_early_probe_cannot_consume_app_ack(self):
+        import hashlib
+        import subprocess
+        from unittest.mock import MagicMock, patch
+        import radio_tx as tx
+        profile = MagicMock()
+        ref = bytes(1600)
+        (profile.resolve().parent/'test-minus3.pcm').read_bytes.return_value = ref
+        with patch.object(tx,'REFERENCE_SHA',hashlib.sha256(ref).hexdigest()), \
+                patch.object(tx.subprocess,'Popen') as launch, patch.object(tx.time,'sleep'):
+            proc = launch.return_value.__enter__.return_value
+            proc.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, 'probe unavailable'):
+                def adb(*args):
+                    return tx.PROBE_SHA if 'sha256sum' in args else b'Output thread x'
+                tx.preflight(profile, ['adb'], adb, self.fail, lambda:True)
+            self.assertEqual(launch.call_args.kwargs['stdin'], subprocess.DEVNULL)

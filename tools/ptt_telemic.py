@@ -104,12 +104,28 @@ def app_message(timeout):
     return message
 
 
-def wait_for_app(stopping, seconds):
+def app_reply(message, bridge):
+    """Only final capture passes a bridge. PREPARE never counts as capture OK."""
+    if message and message.startswith("REPLY_PREPARE:"):
+        if bridge:
+            bridge.prepare(message[len("REPLY_PREPARE:"):])
+        return None
+    if message and message.startswith("OK:"):
+        if bridge:
+            bridge.submitted(message[3:])
+        return True
+    if message in ("OK", "SKIP", "NO_TEXT"):
+        if bridge:
+            bridge.cancel()
+        return message == "OK"
+
+
+def wait_for_app(stopping, seconds, bridge=None):
     deadline = time.monotonic() + seconds
     while not stopping.is_set() and time.monotonic() < deadline:
-        message = app_message(0.2)
-        if message in ("OK", "SKIP", "NO_TEXT"):
-            return message == "OK"
+        result = app_reply(app_message(0.2), bridge)
+        if result is not None:
+            return result
     return False
 
 
@@ -130,7 +146,7 @@ def decode_clip(raw):
                               capture_output=True, check=True, timeout=10).stdout
 
 
-def dictate(pcm, observed, stopping):
+def dictate(pcm, observed, stopping, bridge=None):
     print("PTT_HANDSFREE_BEGIN", flush=True)
     if not wait_for_app(stopping, 10):
         print("输入框或豆包未就绪 · 已跳过本段", flush=True)
@@ -154,7 +170,7 @@ def dictate(pcm, observed, stopping):
     finally:
         if not stopping.is_set():
             print("PTT_DIRECT_END" if sent else "PTT_DIRECT_END_MORE", flush=True)
-    if not stopping.is_set() and not wait_for_app(stopping, 18):
+    if not stopping.is_set() and not wait_for_app(stopping, 18, bridge=bridge):
         print("豆包未确认写入 · 监听继续", flush=True)
 
 
