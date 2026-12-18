@@ -13,7 +13,7 @@ struct ReplyPlan: Codable, Equatable {
         var voiceTriggerOnly: Bool?
     }
 
-    static let supported = ["codex", "antigravity"]
+    static let supported = ["codex", "antigravity", "muse"]
     static let defaultVoiceTriggers = ["语音回复", "语音播报", "读给我听", "念给我听", "播报一下", "用语音说"]
     var enabled = false
     var voice = "Tingting"
@@ -117,7 +117,7 @@ struct ReplyPlan: Codable, Equatable {
         if Set(names).count != names.count { return "一个群只能绑定一个客户端，请检查重复群名。" }
         for id in active {
             if (groups[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                (self[id].followActive != true && (id != "codex" || self[id].dotMode != true)) &&
+                (id != "muse" && self[id].followActive != true && (id != "codex" || self[id].dotMode != true)) &&
                     UUID(uuidString: self[id].chat.trimmingCharacters(in: .whitespacesAndNewlines)) == nil {
                 return "请给 \(id) 填写完整群名，并选择当前聊天或填写有效聊天 UUID。"
             }

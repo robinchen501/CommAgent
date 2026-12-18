@@ -15,6 +15,8 @@ struct TypingApp: Codable, Identifiable, Equatable, Hashable {
 
     var label: String { name }
     var isCodex: Bool { bundleIdentifier == Self.codex.bundleIdentifier }
+    var isMuse: Bool { bundleIdentifier == "com.meta.endo" }
+    var replyClientId: String { isMuse ? "muse" : id }
     var usesElectronCompat: Bool { !isCodex }
     var enablesManualAccessibility: Bool { true }
 
@@ -1434,6 +1436,52 @@ final class TestSession: ObservableObject {
         }
     }
 
+    private func watchMuseReply(nonce: String, window: AXUIElement, anchor: AXUIElement?) {
+        inlineDotReader?.cancel()
+        inlineDotReading = true
+        let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
+        let deadline = Date().addingTimeInterval(110)
+        inlineDotReader = Task { @MainActor [weak self] in
+            defer { self?.inlineDotReading = false }
+            var emittedCount = 0
+            var emittedTexts = Set<String>()
+            var pendingKey: String?
+            var stableCount = 0
+            var followUpUntil = deadline
+            while !Task.isCancelled, Date() < min(deadline, followUpUntil) {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled, let self, self.running, !self.stopping else { return }
+                let rows = MuseSurface.newAssistantRows(in: window, after: anchor)
+                guard rows.count > emittedCount else {
+                    pendingKey = nil
+                    stableCount = 0
+                    continue
+                }
+                let (_, rawText) = rows[emittedCount]
+                guard let text = ManualDotText.voiceSummary(rawText, maxChars: maxChars) else {
+                    emittedCount += 1
+                    continue
+                }
+                if pendingKey == text {
+                    stableCount += 1
+                } else {
+                    pendingKey = text
+                    stableCount = 1
+                }
+                if stableCount >= 2 {
+                    emittedCount += 1
+                    pendingKey = nil
+                    stableCount = 0
+                    if emittedTexts.insert(text).inserted, let directInput = self.directInput {
+                        let b64 = Data(text.utf8).base64EncodedString()
+                        try? directInput.write(contentsOf: Data("CODEX_DOT_REPLY:\(nonce):\(b64)\n".utf8))
+                        followUpUntil = min(deadline, Date().addingTimeInterval(emittedTexts.count == 1 ? 45 : 35))
+                    }
+                }
+            }
+        }
+    }
+
     private func startDotProactiveWatcher() {
         stopDotProactiveWatcher()
         guard savedDotProactive else { return }
@@ -2561,6 +2609,19 @@ final class TestSession: ObservableObject {
                 self.log(self.manualDotRunning ? "豆包已写入（兼容模式）" : "豆包已写入（兼容模式）：\(observed)")
                 let spoken = self.withoutTrailingPunctuation(observed)
                 if allowEnding, spoken.hasSuffix(self.directEndPhrase) {
+                    let body = String(spoken.dropLast(self.directEndPhrase.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    var museReplyContext: (nonce: String, anchor: AXUIElement?)?
+                    if !self.manualDotRunning, self.armReplies,
+                       target.targetApp?.replyClientId == "muse",
+                       let nonce = self.captureCodexReply,
+                       !body.isEmpty,
+                       let phrase = self.savedReplyPlan.matchedVoiceTrigger(for: "muse", in: body, isDot: false) {
+                        if !phrase.isEmpty {
+                            self.log("检测到语音回复口令「\(phrase)」· 本轮将语音回传")
+                        }
+                        museReplyContext = (nonce, MuseSurface.latestAssistantRow(in: target.window)?.0)
+                    }
                     let removeCount = max(self.directEndPhrase.count,
                                           observed.count - (spoken.count - self.directEndPhrase.count))
                     for _ in 0..<removeCount {
@@ -2569,6 +2630,10 @@ final class TestSession: ObservableObject {
                     }
                     try? await Task.sleep(for: .milliseconds(60))
                     if target.pressHID(CGKeyCode(kVK_Return)) {
+                        if let muse = museReplyContext {
+                            self.replyDigest = "muse:\(muse.nonce)"
+                            self.watchMuseReply(nonce: muse.nonce, window: target.window, anchor: muse.anchor)
+                        }
                         self.status = "已清除结束词并按回车（兼容模式）"
                         self.log(self.status)
                         self.playFeedbackSound("Tink")
@@ -4254,7 +4319,13 @@ struct SettingsView: View {
         do {
             if FileManager.default.fileExists(atPath: Self.planURL.path) {
                 let data = try Data(contentsOf: Self.planURL)
-                let saved = try ReplyPlan.load(data)
+                var saved = try ReplyPlan.load(data)
+                for item in targets where item.replyClientId != item.id {
+                    if let legacy = saved.groups[item.id], !legacy.isEmpty,
+                       (saved.groups[item.replyClientId] ?? "").isEmpty {
+                        saved.groups[item.replyClientId] = legacy
+                    }
+                }
                 savedPlan = saved
                 plan = saved
                 session.savedDotGroup = saved.dotGroup
@@ -4271,7 +4342,7 @@ struct SettingsView: View {
     private static var planURL: URL {
         projectRoot.appendingPathComponent(".ptt-runtime/reply-plan.json")
     }
-    private var validatedPlan: ReplyPlan { plan.forSaving(targets: Set(targets.map(\.id))) }
+    private var validatedPlan: ReplyPlan { plan.forSaving(targets: Set(targets.map(\.replyClientId))) }
     private func savePlan() {
         do {
             let saved = validatedPlan
@@ -4441,24 +4512,25 @@ struct SettingsView: View {
                 Text("群名须与对讲机完全一致。勾选 Dot 模式使用 Dot，取消后使用普通 Codex 聊天。")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(targets) { item in
+                    let clientKey = item.replyClientId
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(item.label).frame(width: 110, alignment: .leading)
-                            TextField("完整群名", text: Binding(get: { plan.groups[item.id] ?? "" },
-                                set: { plan.groups[item.id] = $0 }))
-                            if item.id == TypingApp.codex.id {
-                                Toggle("Dot 模式", isOn: Binding(get: { plan[item.id].dotMode == true },
-                                    set: { plan[item.id].dotMode = $0 ? true : nil }))
+                            TextField("完整群名", text: Binding(get: { plan.groups[clientKey] ?? "" },
+                                set: { plan.groups[clientKey] = $0 }))
+                            if clientKey == TypingApp.codex.id {
+                                Toggle("Dot 模式", isOn: Binding(get: { plan[clientKey].dotMode == true },
+                                    set: { plan[clientKey].dotMode = $0 ? true : nil }))
                                     .disabled(session.running || session.selectingTypingTarget)
                             }
-                            if ReplyPlan.supported.contains(item.id) {
-                                Toggle("回传", isOn: Binding(get: { plan[item.id].enabled },
+                            if ReplyPlan.supported.contains(clientKey) {
+                                Toggle("回传", isOn: Binding(get: { plan[clientKey].enabled },
                                     set: { newVal in
-                                        plan[item.id].enabled = newVal
-                                        if newVal && !(item.id == TypingApp.codex.id && plan[item.id].dotMode == true) {
-                                            plan[item.id].followActive = true
-                                            if plan[item.id].voiceTriggerOnly == nil {
-                                                plan[item.id].voiceTriggerOnly = true
+                                        plan[clientKey].enabled = newVal
+                                        if newVal && !(clientKey == TypingApp.codex.id && plan[clientKey].dotMode == true) {
+                                            plan[clientKey].followActive = true
+                                            if plan[clientKey].voiceTriggerOnly == nil {
+                                                plan[clientKey].voiceTriggerOnly = true
                                             }
                                         }
                                     }))
@@ -4466,27 +4538,27 @@ struct SettingsView: View {
                                 Text("仅听写").foregroundStyle(.secondary)
                             }
                         }
-                        if item.id == TypingApp.codex.id && plan.enabled && plan[item.id].enabled {
+                        if clientKey == TypingApp.codex.id && plan.enabled && plan[clientKey].enabled {
                             Toggle("播报 Dot 主动提醒（定时/推送）", isOn: Binding(
-                                get: { plan[item.id].dotProactive == true },
-                                set: { plan[item.id].dotProactive = $0 ? true : nil }))
+                                get: { plan[clientKey].dotProactive == true },
+                                set: { plan[clientKey].dotProactive = $0 ? true : nil }))
                         }
-                        if item.id == TypingApp.codex.id && plan[item.id].dotMode == true {
-                            Text(plan.enabled && plan[item.id].enabled
+                        if clientKey == TypingApp.codex.id && plan[clientKey].dotMode == true {
+                            Text(plan.enabled && plan[clientKey].enabled
                                  ? "启动时打开 Dot，全双工连续语音回复；取消勾选可切回普通 Codex 动态双通道。"
                                  : "启动时打开 Dot，只提交听写。开启总开关和 Codex 回传后可双向对讲。")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        if ReplyPlan.supported.contains(item.id)
-                            && plan.enabled && plan[item.id].enabled
-                            && !(item.id == TypingApp.codex.id && plan[item.id].dotMode == true) {
+                        if ReplyPlan.supported.contains(clientKey)
+                            && plan.enabled && plan[clientKey].enabled
+                            && !(clientKey == TypingApp.codex.id && plan[clientKey].dotMode == true) {
                             Picker("回传方式", selection: Binding(
-                                get: { plan[item.id].voiceTriggerOnly == true },
-                                set: { plan[item.id].voiceTriggerOnly = $0 })) {
+                                get: { plan[clientKey].voiceTriggerOnly == true },
+                                set: { plan[clientKey].voiceTriggerOnly = $0 })) {
                                 Text("按语音口令触发（推荐 · Vibe Coding）").tag(true)
                                 Text("每轮自动语音回复").tag(false)
                             }
-                            Text(plan[item.id].voiceTriggerOnly == true
+                            Text(plan[clientKey].voiceTriggerOnly == true
                                  ? "自动跟随当前聊天，平时保持单向听写；仅在话里说出触发词（见「语音快捷指令」）时语音播报本轮回复。"
                                  : "自动跟随当前聊天，每轮最终回复都会自动语音播报。")
                                 .font(.caption).foregroundStyle(.secondary)

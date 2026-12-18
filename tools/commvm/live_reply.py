@@ -385,7 +385,7 @@ def routes(plan):
     clients = plan.get('clients', {'codex': {'enabled': True, 'chat': plan.get('chat')}})
     names = [v.strip().casefold() for v in groups.values() if v.strip()]
     result = {}
-    for client in ('codex', 'antigravity'):
+    for client in ('codex', 'antigravity', 'muse'):
         config = clients.get(client)
         group = groups.get(client, '').strip()
         if (not group or names.count(group.casefold()) != 1 or not isinstance(config, dict)
@@ -393,7 +393,9 @@ def routes(plan):
             continue
         if client == 'codex' and config.get('dotMode') is True:
             continue  # Native Dot is handled exclusively by the dedicated App session.
-        if client in ('codex', 'antigravity') and config.get('followActive') is True:
+        if client == 'muse':
+            result[group] = Route('muse', None)
+        elif client in ('codex', 'antigravity') and config.get('followActive') is True:
             result[group] = Route(client, None)
         elif chat := canonical_uuid(config.get('chat')):
             result[group] = Route(client, chat)
@@ -454,7 +456,9 @@ class Bridge:
         try:
             self.check_plan()
             source = None
-            if route.client != 'codex':
+            if route.client == 'muse':
+                source = None
+            elif route.client != 'codex':
                 if route.chat is None and route.client == 'antigravity':
                     source = Source(None, recent_antigravity_sources())
                 else:
@@ -478,7 +482,7 @@ class Bridge:
                 print(f'回传自检通过 · 按键后 {time.monotonic()-started:.2f} 秒', flush=True)
                 return result
 
-            nonce = secrets.token_hex(16) if route.client == 'codex' else None
+            nonce = secrets.token_hex(16) if route.client in ('codex', 'muse') else None
             self.pending = Pending(route, epoch, valid, self.probes.submit(check), nonce, source)
             if nonce:
                 print(f'PTT_REPLY_SOURCE:{nonce}', flush=True)
@@ -517,6 +521,12 @@ class Bridge:
             self.deadline = time.monotonic() + 120
             self.inline_dot = (nonce, epoch, valid, probe, self.group, set())
             print('回传等待 · 已识别 Codex Dot 窗口，等待回复', flush=True)
+            return
+        if (route.client == 'muse' and nonce and acknowledgment == f'muse:{nonce}'
+                and valid()):
+            self.deadline = time.monotonic() + 120
+            self.inline_dot = (nonce, epoch, valid, probe, self.group, set())
+            print('回传等待 · 已识别 Muse 窗口，等待回复', flush=True)
             return
         parts = acknowledgment.split(':')
         client, fingerprint = parts[0], parts[-1]

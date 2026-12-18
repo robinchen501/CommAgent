@@ -616,3 +616,96 @@ struct DotSurface {
         return (user.trimmingCharacters(in:.whitespacesAndNewlines), lines.joined(separator:"\n"), 1)
     }
 }
+
+/// Read-only Accessibility extractor for Muse (com.meta.endo) WKWebView chat replies.
+enum MuseSurface {
+    private static func attr(_ node: AXUIElement, _ key: String) -> AnyObject? {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(node, key as CFString, &value) == .success ? value : nil
+    }
+    private static func str(_ node: AXUIElement, _ key: String) -> String { attr(node, key) as? String ?? "" }
+    private static func kids(_ node: AXUIElement) -> [AXUIElement] { attr(node, "AXChildren") as? [AXUIElement] ?? [] }
+    private static func role(_ node: AXUIElement) -> String { str(node, "AXRole") }
+
+    static func chatLog(in window: AXUIElement) -> AXUIElement? {
+        var budget = 1500
+        func visit(_ node: AXUIElement, _ depth: Int) -> AXUIElement? {
+            guard budget > 0, depth < 28 else { return nil }
+            budget -= 1
+            if str(node, "AXSubrole") == "AXApplicationLog" { return node }
+            let kind = role(node)
+            if kind == "AXStaticText" || kind == "AXButton" || kind == "AXTextField" { return nil }
+            if str(node, "AXSubrole") == "AXLandmarkNavigation" { return nil }
+            for child in kids(node) {
+                if let found = visit(child, depth + 1) { return found }
+            }
+            return nil
+        }
+        return visit(window, 0)
+    }
+
+    private static func isAssistantRow(_ node: AXUIElement) -> Bool {
+        guard role(node) == "AXGroup", str(node, "AXSubrole") != "AXEmptyGroup" else { return false }
+        var hasReactionOrMore = false
+        var budget = 250
+        func scan(_ el: AXUIElement, _ depth: Int) {
+            guard budget > 0, depth < 10, !hasReactionOrMore else { return }
+            budget -= 1
+            if role(el) == "AXPopUpButton" {
+                let title = str(el, "AXTitle")
+                let desc = str(el, "AXDescription")
+                if ["留下心情", "React", "更多选项", "More options"].contains(title)
+                    || ["留下心情", "React", "更多选项", "More options"].contains(desc) {
+                    hasReactionOrMore = true
+                    return
+                }
+            }
+            for child in kids(el) { scan(child, depth + 1) }
+        }
+        scan(node, 0)
+        return hasReactionOrMore
+    }
+
+    private static func extractText(from row: AXUIElement) -> String {
+        var parts: [String] = []
+        var budget = 400
+        func collect(_ el: AXUIElement, _ depth: Int) {
+            guard budget > 0, depth < 12 else { return }
+            budget -= 1
+            let kind = role(el)
+            if kind == "AXButton" || kind == "AXPopUpButton" || kind == "AXMenuButton" { return }
+            if kind == "AXStaticText" {
+                let text = str(el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { parts.append(text) }
+                return
+            }
+            for child in kids(el) { collect(child, depth + 1) }
+        }
+        collect(row, 0)
+        return parts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func assistantRows(in window: AXUIElement) -> [(AXUIElement, String)] {
+        guard let log = chatLog(in: window) else { return [] }
+        var rows: [(AXUIElement, String)] = []
+        for child in kids(log) where isAssistantRow(child) {
+            let text = extractText(from: child)
+            if !text.isEmpty { rows.append((child, text)) }
+        }
+        return rows
+    }
+
+    static func latestAssistantRow(in window: AXUIElement) -> (AXUIElement, String)? {
+        assistantRows(in: window).last
+    }
+
+    static func newAssistantRows(in window: AXUIElement, after anchor: AXUIElement?) -> [(AXUIElement, String)] {
+        let all = assistantRows(in: window)
+        guard let anchor else { return all }
+        if let idx = all.lastIndex(where: { CFEqual($0.0, anchor) }) {
+            return Array(all.dropFirst(idx + 1))
+        }
+        // If anchor scrolled out of virtualized DOM, only surface the latest row if distinct.
+        return all.suffix(1)
+    }
+}
