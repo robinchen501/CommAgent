@@ -338,12 +338,21 @@ struct TypingTarget {
                 if let field {
                     let target = Self(app: app, window: window, field: field,
                                       automaticallySelected: true, targetApp: targetApp)
-                    if target.isFocused { return target }
+                    if target.isFocused && (!target.isDotEditor || target.selection != nil) {
+                        return target
+                    }
+                    if target.isDotEditor {
+                        if target.clickVerifiedEditor(in: application) {
+                            try? await Task.sleep(for: .milliseconds(250))
+                            if target.isFocused { return target }
+                        }
+                        guard !Task.isCancelled else { return nil }
+                    }
                     _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                     try? await Task.sleep(for: .milliseconds(250))
                     if target.isFocused { return target }
                     guard !Task.isCancelled else { return nil }
-                    if target.clickVerifiedEditor(in: application) {
+                    if !target.isDotEditor, target.clickVerifiedEditor(in: application) {
                         try? await Task.sleep(for: .milliseconds(250))
                         if target.isFocused { return target }
                     }
@@ -608,6 +617,12 @@ struct TypingTarget {
             else { continue }
             return Self.click(at: point)
         }
+        if isDotEditor, let winFrame = Self.bounds(of: window) {
+            let point = CGPoint(x: frame.minX + min(48, frame.width * 0.3), y: frame.midY)
+            if winFrame.contains(point) {
+                return Self.click(at: point)
+            }
+        }
         return false
     }
 
@@ -652,7 +667,17 @@ struct TypingTarget {
             try? await Task.sleep(for: .milliseconds(25))
             return !Task.isCancelled && isWindowFocused(in: application)
         }
-        if isFocused { return true }
+        if isFocused && (!isDotEditor || selection != nil) { return true }
+
+        // Dot's Electron contenteditable needs a real click to activate the blinking DOM caret;
+        // AXFocused alone can mark AXFocusedUIElement without placing a caret for Doubao.
+        if isDotEditor {
+            if clickVerifiedEditor(in: application) {
+                try? await Task.sleep(for: .milliseconds(250))
+                if !Task.isCancelled && isFocused { return true }
+            }
+            guard !Task.isCancelled else { return false }
+        }
 
         // A changed chat or detached AX element must be reselected.
         if Self.ancestor(of: field, matching: { CFEqual($0, window) }, limit: 30) != nil {
@@ -661,7 +686,7 @@ struct TypingTarget {
             guard !Task.isCancelled else { return false }
             if isFocused { return true }
         }
-        guard clickVerifiedEditor(in: application) else { return false }
+        guard !isDotEditor, clickVerifiedEditor(in: application) else { return false }
         try? await Task.sleep(for: .milliseconds(250))
         return !Task.isCancelled && isFocused
     }
