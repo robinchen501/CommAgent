@@ -700,7 +700,7 @@ class Bridge:
                     if epoch == self.generation and valid():
                         self.ready = valid, self.check_plan, payload, prepared
             except Exception as exc:
-                print('回传已跳过 · ' + type(exc).__name__, flush=True)
+                print('回传已跳过 · ' + error_detail(exc), flush=True)
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
@@ -751,7 +751,7 @@ class Bridge:
                     if epoch == self.generation and valid():
                         self.ready = valid, self.check_plan, pcm, None
             except Exception as exc:
-                print('回传已跳过 · ' + type(exc).__name__, flush=True)
+                print('回传已跳过 · ' + error_detail(exc), flush=True)
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()

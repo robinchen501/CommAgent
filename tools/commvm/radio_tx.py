@@ -131,7 +131,8 @@ def button(xml, group, *, local_check=False):
 
 
 # AppOps can become active before the microphone actually consumes PCM.
-CAPTURE_WARMUP = .20
+CAPTURE_WARMUP = .30
+LIVE_CAPTURE_WARMUP = .20
 # Keep a passed local loopback probe valid across Dot tool calls + cloud TTS.
 PREPARED_TTL = 45
 
@@ -159,7 +160,7 @@ def hold(touch, recording, inject, valid, timeout=2, *, trace=None, arm_floor=No
             if recording():
                 if trace:
                     trace.stage = TxStage.WARMUP
-                ready = time.monotonic() + CAPTURE_WARMUP
+                ready = time.monotonic() + LIVE_CAPTURE_WARMUP
                 if ready >= end:
                     break
                 while time.monotonic() < ready:
