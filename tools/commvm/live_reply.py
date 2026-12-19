@@ -402,9 +402,8 @@ def routes(plan):
     return result
 
 
-# Keep each streamed PTT chunk <= ~8s (live logs showed 3.8-7.5s at corr 0.91-0.97,
-# whereas 11-14.5s degraded monotonically to 0.85 -> 0.53 even with zero host jitter).
-PTT_PIPELINE_CHARS = 55
+# Keep each streamed PTT chunk <= ~9s (well below 12s+ drift while avoiding tiny trailing chunks).
+PTT_PIPELINE_CHARS = 65
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
@@ -790,9 +789,9 @@ class Bridge:
                         if not valid():
                             break
                         if idx > 0:
-                            # Previous chunk's verify_clip already drains >= 0.75s; add 0.5s buffer
-                            # to stay safely past ALSA teardown before opening the next capture.
-                            time.sleep(0.5)
+                            # Give Xiaomi + QEMU ALSA a full 1.0s cooldown after verify_clip
+                            # so consecutive chunks do not degrade on rapid capture reopen.
+                            time.sleep(1.0)
                             if not valid():
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=25)

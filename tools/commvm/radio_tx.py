@@ -132,7 +132,7 @@ def button(xml, group, *, local_check=False):
 
 # AppOps can become active before the microphone actually consumes PCM.
 CAPTURE_WARMUP = .30
-LIVE_CAPTURE_WARMUP = .20
+LIVE_CAPTURE_WARMUP = .35
 # Keep a passed local loopback probe valid across Dot tool calls + cloud TTS.
 PREPARED_TTL = 45
 
@@ -321,9 +321,10 @@ def controller(rt):
 def padded_audio(pcm, *, local_capture=False):
     # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
     # reference. Reserve margin for capture warmup, state checks and gRPC drain.
-    # Live radio uses 300ms lead-in (on top of 200ms CAPTURE_WARMUP + 240ms prefill)
-    # and 200ms tail to minimize end-to-end reply latency without clipping.
-    before, after = (6400, 3200) if local_capture else (4800, 4800)
+    # Live radio uses 500ms lead-in (200ms prefill + 300ms paced silence on top of
+    # 350ms LIVE_CAPTURE_WARMUP) so Xiaomi AudioRecord never clips the opening syllables,
+    # and 300ms tail so the final syllable drains before PTT release.
+    before, after = (6400, 3200) if local_capture else (8000, 4800)
     data = bytes(before)+pcm+bytes(after)
     return data + bytes(-len(data)%320)
 
@@ -530,7 +531,8 @@ def check_clip(rt, pcm, raw):
                 and report.get('head_ratio', 1) < .7):
             return f"小米录音匹配原句，但句首偏弱（相对增益 {report['head_ratio']:.2f}{dur_note}{gap_note}）"
         if corr is not None:
-            return f"小米录音与原句匹配不足（相关系数 {corr:.3f}{dur_note}{gap_note}）"
+            ht = f"，首 {report.get('head_ratio', 0):.2f}/尾 {report.get('tail_ratio', 0):.2f}/增益 {report.get('gain', 0):.2f}"
+            return f"小米录音与原句匹配不足（相关系数 {corr:.3f}{ht}{dur_note}{gap_note}）"
         return f'小米录音与原句匹配不足{dur_note}{gap_note}'
     return f'小米录音匹配原句（相关系数 {score:.3f}{dur_note}{gap_note}）'
 
