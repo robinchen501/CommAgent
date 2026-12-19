@@ -12,8 +12,14 @@ CommAgent 是一套运行在 macOS（Apple Silicon）上的语音中继与多 Ag
 
 > **小白零门槛安装（推荐）：直接把下面这句话发给你的 AI Agent（Antigravity / Codex / Claude Code / Cursor）即可让它替你一步步装好：**
 >
+> **单向稳定版（`main`）：**
 > ```text
 > 请帮我克隆 https://github.com/robinchen501/CommAgent ，严格按仓库内的 AGENT-INSTALL.md 一步步在我这台 Mac 上完成 CommAgent 的环境检测、依赖安装、Android 35 模拟器搭建与构建签名；每到需要我手动操作（如系统授权、安装 Telemic/豆包、登录小米对讲机）时停下来提示我，我完成后继续。
+> ```
+>
+> **双向语音版（`feat/duplex-voice`，免服务器编译）：**
+> ```text
+> 请帮我拉取 https://github.com/robinchen501/CommAgent 的 feat/duplex-voice 分支，严格按仓库内的 docs/DUPLEX-SETUP.md「AI Agent 执行协议」在我这台 Mac 上完成双向语音环境搭建、预编译音频 HAL 注入（校验 SHA-256）、mTLS 证书与探针准备、构建签名；每到需要我手动操作时停下来提示我，我完成后继续。
 > ```
 
 ---
