@@ -402,8 +402,9 @@ def routes(plan):
     return result
 
 
-# Keep each streamed PTT chunk <= ~18s (inside CommVMInputV1's zero-xrun clock-drift window).
-PTT_PIPELINE_CHARS = 110
+# Keep each streamed PTT chunk <= ~8s (live logs showed 3.8-7.5s at corr 0.91-0.97,
+# whereas 11-14.5s degraded monotonically to 0.85 -> 0.53 even with zero host jitter).
+PTT_PIPELINE_CHARS = 55
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):

@@ -519,7 +519,8 @@ def check_clip(rt, pcm, raw):
             if run > best:
                 best = run
         max_gap_ms = best * 20
-    gap_note = f'，内部最长静音 {max_gap_ms/1000:.2f}s' if max_gap_ms >= 300 else ''
+    dur_note = f'，录 {len(audio)/16000:.2f}s/原 {len(pcm)/16000:.2f}s'
+    gap_note = f'，内部最长静音 {max_gap_ms/1000:.2f}s' if max_gap_ms >= 100 else ''
     try:
         report = {}
         score = compare_audio(pcm, audio, report)
@@ -527,11 +528,11 @@ def check_clip(rt, pcm, raw):
         corr = report.get('correlation')
         if (corr is not None and corr >= .85 and report.get('gain', 0) >= .1
                 and report.get('head_ratio', 1) < .7):
-            return f"小米录音匹配原句，但句首偏弱（相对增益 {report['head_ratio']:.2f}{gap_note}）"
+            return f"小米录音匹配原句，但句首偏弱（相对增益 {report['head_ratio']:.2f}{dur_note}{gap_note}）"
         if corr is not None:
-            return f"小米录音与原句匹配不足（相关系数 {corr:.3f}{gap_note}）"
-        return f'小米录音与原句匹配不足{gap_note}'
-    return f'小米录音匹配原句（相关系数 {score:.3f}{gap_note}）'
+            return f"小米录音与原句匹配不足（相关系数 {corr:.3f}{dur_note}{gap_note}）"
+        return f'小米录音与原句匹配不足{dur_note}{gap_note}'
+    return f'小米录音匹配原句（相关系数 {score:.3f}{dur_note}{gap_note}）'
 
 
 def stream_packets(inject, data, make_packet, valid):
