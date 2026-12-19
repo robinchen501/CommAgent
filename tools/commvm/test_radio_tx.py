@@ -127,6 +127,25 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(packets,[bytes(320)]*2)
         self.assertEqual(set(polls),{owner})
 
+    def test_stream_keeps_prefill_order_and_logs_pacing_stats(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import redirect_stdout
+        import io
+        from radio_tx import stream_packets
+        from unittest.mock import Mock
+        payload = b''.join(bytes([i % 256]) * 320 for i in range(50))  # 1.0 s (16000 bytes)
+        packets = []
+        buf = io.StringIO()
+        with ThreadPoolExecutor(1) as pool, redirect_stdout(buf):
+            inject = Mock()
+            inject.future.side_effect = lambda it, timeout: pool.submit(packets.extend, it)
+            stream_packets(inject, payload, lambda chunk: chunk, lambda: True)
+        self.assertEqual(b''.join(packets), payload)
+        out = buf.getvalue()
+        self.assertIn('发包节拍：50 包', out)
+        self.assertIn('最大间隔', out)
+        self.assertIn('>35ms', out)
+
     def test_capture_guard(self):
         import numpy as np
         from radio_tx import verify_capture

@@ -521,31 +521,37 @@ def check_clip(rt, pcm, raw):
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
-    # Keep a modest 100ms prefill (5 packets) to avoid underrunning QEMU's 20ms ALSA buffer
-    # without blasting a large t=0 burst into the physical radio's jitter buffer.
-    prefill_packets = 5
+    # Keep the verified 200ms prefill (10 packets) inside QEMU's MODE_UNSPECIFIED
+    # blocking queue. The first 300ms (15 packets) of live audio are silence, so
+    # prefilling 200ms absorbs Mac/Python scheduling jitter without bursting speech
+    # into the radio jitter buffer or overflowing CommVMInputV1's ALSA ring buffer.
+    prefill_packets = 10
+    stats = {'count': 0, 'max_gap': 0.0, 'late_35ms': 0, 'elapsed': 0.0}
 
     def packets():
         start = time.monotonic()
+        last_sent = start
         for idx, i in enumerate(range(0, len(data), 320)):
             if cancelled.is_set():
                 return
             if idx >= prefill_packets:
+                # Pace steadily on the original monotonic clock without re-anchoring,
+                # so brief OS/GIL stalls refill the blocking queue instead of creating gaps.
                 due = start + (idx - prefill_packets) * 0.02
-                now = time.monotonic()
-                wait = due - now
-                if wait > 0.002:
-                    if cancelled.wait(wait - 0.002):
-                        return
-                    now = time.monotonic()
-                while now < due:
-                    if cancelled.is_set():
-                        return
-                    now = time.monotonic()
-                if now > due + 0.04:
-                    # Re-anchor after a scheduling stall instead of dumping catch-up bursts.
-                    start = now - (idx - prefill_packets) * 0.02
+                wait = due - time.monotonic()
+                if wait > 0 and cancelled.wait(wait):
+                    return
             yield make_packet(data[i:i+320])
+            now = time.monotonic()
+            if idx > prefill_packets:
+                gap = now - last_sent
+                if gap > stats['max_gap']:
+                    stats['max_gap'] = gap
+                if gap > 0.035:
+                    stats['late_35ms'] += 1
+            last_sent = now
+            stats['count'] += 1
+        stats['elapsed'] = time.monotonic() - start
         cancelled.wait(max(0, start + len(data)/16000 + .18 - time.monotonic()))
 
     call = inject.future(packets(),timeout=len(data)/16000+2)
@@ -555,6 +561,13 @@ def stream_packets(inject, data, make_packet, valid):
                 raise RuntimeError('stopped')
             time.sleep(.03)
         call.result()
+        if len(data) >= 16000 and stats['count'] > 0:
+            expected = len(data) / 16000
+            print(
+                f"发包节拍：{stats['count']} 包 · 最大间隔 {stats['max_gap']*1000:.1f} ms · "
+                f">35ms {stats['late_35ms']} 次 · 耗时 {stats['elapsed']:.2f}s（理论 {expected:.2f}s）",
+                flush=True,
+            )
     finally:
         cancelled.set()
         if not call.done():
