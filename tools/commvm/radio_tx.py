@@ -448,6 +448,7 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=Tr
         wait_capture_release(adb, valid)
         before = cache_files(adb)
         floor = trace.floor if trace else None
+        clip_result = None
         try:
             if floor is not None:
                 hold(touch, recording, lambda: inject(pcm), valid, trace=trace,
@@ -465,7 +466,9 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=Tr
                     result = check_clip(rt, pcm, raw)
                 except Exception:
                     result = '缓存无法确认'
+                clip_result = result
                 print('CommVM 回传 · '+result+' · 未验证实体接收', flush=True)
+        return clip_result
 
 
 CACHE = '/sdcard/Android/data/com.ifengyu.intercom/cache/speech'
@@ -539,6 +542,20 @@ def check_clip(rt, pcm, raw):
             return f"小米录音与原句匹配不足（相关系数 {corr:.3f}{ht}{dur_note}{gap_note}）"
         return f'小米录音与原句匹配不足{dur_note}{gap_note}'
     return f'小米录音匹配原句（相关系数 {score:.3f}{dur_note}{gap_note}）'
+
+
+def needs_chunk_retry(clip_result):
+    """Return True only when Xiaomi capture shows a clear silent or mid-stream drop."""
+    if not isinstance(clip_result, str):
+        return False
+    if clip_result == '小米录音近静音':
+        return True
+    if '小米录音与原句匹配不足' not in clip_result:
+        return False
+    if '尾 0.00' in clip_result:
+        return True
+    match = re.search(r'相关系数\s+([0-9]+\.[0-9]+)', clip_result)
+    return bool(match and float(match.group(1)) < 0.70)
 
 
 def stream_packets(inject, data, make_packet, valid):

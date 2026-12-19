@@ -247,3 +247,17 @@ class RadioTests(unittest.TestCase):
                     return tx.PROBE_SHA if 'sha256sum' in args else b'Output thread x'
                 tx.preflight(profile, ['adb'], adb, self.fail, lambda:True)
             self.assertEqual(launch.call_args.kwargs['stdin'], subprocess.DEVNULL)
+
+    def test_needs_chunk_retry_only_on_severe_capture_drop(self):
+        import radio_tx
+        self.assertTrue(radio_tx.needs_chunk_retry('小米录音近静音'))
+        self.assertTrue(radio_tx.needs_chunk_retry(
+            '小米录音与原句匹配不足（相关系数 0.424，首 2.08/尾 0.00/增益 0.87，录 12.90s/原 10.86s，有声 0.78-1.70s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(
+            '小米录音与原句匹配不足（相关系数 0.783，首 0.02/尾 0.99/增益 1.77，录 9.46s/原 7.60s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(
+            '小米录音匹配原句（相关系数 0.927，录 10.04s/原 8.04s，有声 0.74-8.16s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(None))
