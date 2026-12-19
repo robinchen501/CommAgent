@@ -102,8 +102,8 @@ bash tools/commvm/setup_duplex.sh
 
 - **验收标准**：确认存在 `.ptt-runtime/grpc_gen/emulator_controller_pb2.py`、`$PROFILE/cert`、`$PROFILE/key`、`.ptt-runtime/voice-lab/test-minus3.pcm`；若第 4 步提示缺少 NDK，提示用户安装 Android NDK 后重跑 `setup_duplex.sh`。
 
-### 步骤 4：启动无头 4 核 CommVM 模拟器并推送探针
-建议使用 `-no-window -cores 4 -memory 2048 -no-audio` 无头模式（避免 macOS GUI 渲染线程抢占导致 20 ms ALSA 周期抖动）：
+### 步骤 4：启动无头 4 核 CommVM 模拟器、精简瘦身并推送探针
+建议使用 `-no-window -cores 4 -lowram -memory 1536 -no-audio` 无头低内存模式（避免 macOS GUI 渲染线程抢占导致 20 ms ALSA 周期抖动，同时避免模拟器自动上调至 2560 MB）：
 
 ```sh
 PROFILE="$PWD/.ptt-runtime/voice-lab/tx-profile"
@@ -116,17 +116,18 @@ env ANDROID_ADB_SERVER_PORT=5059 \
   -avd CommVM -port 5588 \
   -sysdir "$PROFILE/images" \
   -no-window -no-snapshot -no-audio -no-boot-anim -no-sim -no-metrics \
-  -gpu host -cores 4 -memory 2048 \
+  -gpu host -cores 4 -lowram -memory 1536 \
   -grpc 8568 \
   -grpc-tls-key "$PROFILE/key" \
   -grpc-tls-cer "$PROFILE/cert" \
   -grpc-tls-ca "$PROFILE/cert"
 ```
 
-（若尚未创建名为 `CommVM` 的 AVD，可用 `avdmanager` 或参考 [tools/commvm/smoke.sh](../tools/commvm/smoke.sh) 创建一个 2048 MiB、540×960、210 dpi 的独立 AVD。）
+（若尚未创建名为 `CommVM` 的 AVD，可用 `avdmanager` 或参考 [tools/commvm/smoke.sh](../tools/commvm/smoke.sh) 创建一个 1536 MiB、540×960、210 dpi 的独立 AVD。）
 
-模拟器启动就绪后，推入录音自检探针：
+模拟器启动就绪后，安全禁用无用 Google 预装应用与系统动画（可逆，随时可用 `pm enable` 恢复），并推入录音自检探针：
 ```sh
+bash tools/commvm/debloat_emulator.sh
 adb -P 5059 -s emulator-5588 push .ptt-runtime/voice-lab/commvm-local-probe-0849 /data/local/tmp/commvm-local-probe-0849
 adb -P 5059 -s emulator-5588 shell chmod 755 /data/local/tmp/commvm-local-probe-0849
 ```
