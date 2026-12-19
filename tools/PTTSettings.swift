@@ -1412,6 +1412,7 @@ final class TestSession: ObservableObject {
                         if let directInput = self.directInput {
                             let b64 = Data(text.utf8).base64EncodedString()
                             try? directInput.write(contentsOf: Data("CODEX_DOT_REPLY:\(nonce):\(b64)\n".utf8))
+                            self.log("Dot 收到回复（\(text.count) 字）· 正在合成播报")
                         }
                         followUpUntil = min(deadline, Date().addingTimeInterval(wasEmitted ? 35 : 45))
                         continue
