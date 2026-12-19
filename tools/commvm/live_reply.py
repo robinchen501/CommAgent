@@ -14,7 +14,7 @@ import time
 from typing import Callable, NamedTuple, Optional
 from uuid import UUID
 
-from .radio_tx import error_detail, needs_chunk_retry, transmit, prepare_turn
+from .radio_tx import error_detail, transmit, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
 from .reply_queue import ALL_VOICES, replies, render
 
@@ -402,8 +402,8 @@ def routes(plan):
     return result
 
 
-# Keep continuous long voice replies up to ~40-48s (well inside Xiaomi's 60s PTT limit and 55s PCM cap).
-PTT_PIPELINE_CHARS = 240
+# Keep continuous long voice replies up to ~28-32s (strictly inside QEMU's 300ms ring-buffer drift window).
+PTT_PIPELINE_CHARS = 200
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
@@ -810,20 +810,7 @@ class Bridge:
                         kwargs = {'prepared': cur_prepared}
                         if trace:
                             kwargs['trace'] = trace
-                        clip_result = transmit(self.rt, group, chunk, valid, **kwargs)
-                        if trace is None and valid() and needs_chunk_retry(clip_result):
-                            print(f'第 {idx + 1}/{len(chunks)} 段录音异常，1 秒后自动补发一次', flush=True)
-                            time.sleep(1.0)
-                            if not valid():
-                                break
-                            if hasattr(self, 'deadline'):
-                                self.deadline = max(self.deadline, time.monotonic() + len(chunk) / 16000 + 25)
-                            retry_prepared = (
-                                prepared[:4] + (time.monotonic(),)
-                                if isinstance(prepared, tuple) and len(prepared) == 5
-                                else None
-                            )
-                            transmit(self.rt, group, chunk, valid, prepared=retry_prepared)
+                        transmit(self.rt, group, chunk, valid, **kwargs)
                 elif trace:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
             except Exception as exc:

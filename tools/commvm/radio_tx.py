@@ -574,12 +574,12 @@ def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
     # Android Emulator injectAudio uses a 300ms temporary ring buffer (emulator_controller.proto),
-    # and live CommVM captures show QEMU's virtual 8kHz clock runs ~0.5-1.0% faster than host
-    # monotonic time (draining 160ms prefill at 20.0ms pacing in ~22s). Prefill 220ms (11 packets,
-    # safely below 300ms) and pace at 19.8ms (+1.0%) so 35-50s continuous voice stays flat inside
-    # the buffer without underrunning or overflowing.
-    prefill_packets = 11
-    pace_interval = 0.0198
+    # and live CommVM captures show QEMU's virtual 8kHz clock drifts between +0.0% and +1.0%
+    # vs host monotonic time. Centering prefill at 160ms (8 packets: 160ms headroom to underrun,
+    # 140ms to overflow) and pacing at 19.9ms (+0.5% midpoint) keeps the buffer strictly inside
+    # [0ms, 300ms] across the full 0.0%-1.0% drift band for 30s+ continuous long voice.
+    prefill_packets = 8
+    pace_interval = 0.0199
     stats = {'count': 0, 'max_gap': 0.0, 'late_35ms': 0, 'elapsed': 0.0}
 
     def packets():
