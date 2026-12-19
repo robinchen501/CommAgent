@@ -320,15 +320,19 @@ def controller(rt):
         yield stub, pb
 
 
-def padded_audio(pcm, *, local_capture=False):
+def padded_audio(pcm, *, local_capture=False, continuation=False):
     # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
     # reference. Reserve margin for capture warmup, state checks and gRPC drain.
-    # Live radio uses 800ms lead-in (300ms prefill + 500ms paced silence, plus 200ms
-    # from _normalize_pcm = 700ms paced silence on top of 200ms LIVE_CAPTURE_WARMUP)
-    # so Xiaomi PTT startup and radio squelch are fully open before syllable 1,
-    # and 600ms tail so the final syllables drain completely through Xiaomi's encoder
-    # and radio TX pipeline before PTT release.
-    before, after = (6400, 3200) if local_capture else (12800, 9600)
+    # First live chunk uses 800ms lead-in (+200ms from _normalize_pcm) so radio
+    # squelch opens cleanly; continuation chunks use a tighter 450ms lead-in
+    # (+200ms from _normalize_pcm = 650ms) and 300ms tail (+200ms = 500ms) for
+    # crisp transitions without clipping opening or ending syllables.
+    if local_capture:
+        before, after = (6400, 3200)
+    elif continuation:
+        before, after = (7200, 4800)
+    else:
+        before, after = (12800, 4800)
     data = bytes(before)+pcm+bytes(after)
     return data + bytes(-len(data)%320)
 
@@ -347,8 +351,8 @@ def transport(rt, valid):
     if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
     with controller(rt) as (stub, pb):
-        def inject(pcm, *, local_capture=False):
-            data = padded_audio(pcm, local_capture=local_capture)
+        def inject(pcm, *, local_capture=False, continuation=False):
+            data = padded_audio(pcm, local_capture=local_capture, continuation=continuation)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
             stream_packets(stub.injectAudio, data,
                            lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)
@@ -400,7 +404,7 @@ def prepare_turn(rt, group, valid):
         return (rt, group, valid, xy, time.monotonic())
 
 
-def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=True):
+def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=True, continuation=False):
     if trace:
         trace.stage = TxStage.PCM
     if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
@@ -452,12 +456,12 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=Tr
         clip_result = None
         try:
             if floor is not None:
-                hold(touch, recording, lambda: inject(pcm), valid, trace=trace,
+                hold(touch, recording, lambda: inject(pcm, continuation=continuation), valid, trace=trace,
                      arm_floor=lambda: floor.arm(adb), verify_floor=lambda: floor.ready(adb))
             elif trace:
-                hold(touch, recording, lambda: inject(pcm), valid, trace=trace)
+                hold(touch, recording, lambda: inject(pcm, continuation=continuation), valid, trace=trace)
             else:
-                hold(touch, recording, lambda: inject(pcm), valid)
+                hold(touch, recording, lambda: inject(pcm, continuation=continuation), valid)
         finally:
             if floor is not None:
                 floor.close()
@@ -605,7 +609,7 @@ def stream_packets(inject, data, make_packet, valid):
             last_sent = now
             stats['count'] += 1
         stats['elapsed'] = time.monotonic() - start
-        cancelled.wait(max(0, start + len(data)/16000 + .35 - time.monotonic()))
+        cancelled.wait(max(0, start + len(data)/16000 + .25 - time.monotonic()))
 
     duration = len(data) / 16000
     call = inject.future(packets(), timeout=max(duration * 1.15 + 4, duration + 5))

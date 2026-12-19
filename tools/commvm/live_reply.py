@@ -402,8 +402,8 @@ def routes(plan):
     return result
 
 
-# Keep continuous long voice replies up to ~28-32s (strictly inside QEMU's 300ms ring-buffer drift window).
-PTT_PIPELINE_CHARS = 200
+# Keep continuous long voice replies at ~22-26s (safely under QEMU's ~29s 300ms-buffer drift ceiling).
+PTT_PIPELINE_CHARS = 165
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
@@ -789,10 +789,9 @@ class Bridge:
                         if not valid():
                             break
                         if idx > 0:
-                            # Keep >= 1.2s cooldown between PTT release and next press so Xiaomi
-                            # finishes flushing its AMR cache and QEMU ALSA teardown never races
-                            # (0.45s triggered silent-chunk teardown race).
-                            time.sleep(1.2)
+                            # 0.85s cooldown + wait_capture_release (~0.15s) keeps >= 1.0s ALSA
+                            # teardown safety while minimizing inter-chunk pause.
+                            time.sleep(0.85)
                             if not valid():
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=45)
@@ -811,6 +810,8 @@ class Bridge:
                         kwargs = {'prepared': cur_prepared}
                         if idx < len(chunks) - 1:
                             kwargs['verify_clip'] = False
+                        if idx > 0:
+                            kwargs['continuation'] = True
                         if trace:
                             kwargs['trace'] = trace
                         transmit(self.rt, group, chunk, valid, **kwargs)
