@@ -440,19 +440,34 @@ struct DotSurface {
         guard isRow(node), has(node, "self") == user, wrap.count == 1,
               has(wrap[0], "message-bubble-wrap") else { throw Failure.ambiguous }
         let pair = kids(wrap[0])
-        guard pair.count == 2, has(pair[1], "message-content-stack") else { throw Failure.ambiguous }
-        let sender = heading(pair[0])
+        let stack: AXUIElement
+        var headingNode: AXUIElement?
+        if pair.count == 2, has(pair[1], "message-content-stack") {
+            headingNode = pair[0]
+            stack = pair[1]
+        } else if pair.count == 1, has(pair[0], "message-content-stack") {
+            stack = pair[0]
+        } else {
+            throw Failure.ambiguous
+        }
+        var body = stack
+        for name in ["message-content", "message-body"] {
+            let children = kids(body)
+            guard children.count == 1, has(children[0], name) else { throw Failure.ambiguous }
+            body = children[0]
+        }
+        if headingNode == nil {
+            let bodyChildren = kids(body)
+            guard bodyChildren.count == 2, role(bodyChildren[0]) == "AXHeading",
+                  has(bodyChildren[1], "message-surface") else { throw Failure.ambiguous }
+            headingNode = bodyChildren[0]
+        }
+        let sender = heading(headingNode!)
         guard !sender.isEmpty else { throw Failure.rendering }
         if user {
             guard ["你", "You"].contains(sender) else { throw Failure.sender }
         } else {
             guard !["你", "You"].contains(sender) else { throw Failure.sender }
-        }
-        var body = pair[1]
-        for name in ["message-content", "message-body"] {
-            let children = kids(body)
-            guard children.count == 1, has(children[0], name) else { throw Failure.ambiguous }
-            body = children[0]
         }
         return body
     }
@@ -471,11 +486,14 @@ struct DotSurface {
             lastAnswer = kids(try dotBody(rows[idx], user: false))
         }
         guard lastAnswer.count >= 2 else { return nil }
-        guard question.count == 1, lastAnswer.count == 2, has(question[0], "message-surface"),
-              has(lastAnswer[0], "message-surface"), has(lastAnswer[1], "message-inline-actions"),
+        let qSurface = question.first { has($0, "message-surface") }
+        let aSurface = lastAnswer.first { has($0, "message-surface") }
+        guard (question.count == 1 || (question.count == 2 && role(question[0]) == "AXHeading")),
+              lastAnswer.count == 2, let qSurface, let aSurface,
+              has(lastAnswer[1], "message-inline-actions"),
               kids(lastAnswer[1]).contains(where: {
                   role($0) == "AXButton" && ["回复","Reply"].contains(str($0, "AXDescription"))
-              }), let q = plain(question[0]), let a = plain(lastAnswer[0]) else { throw Failure.ambiguous }
+              }), let q = plain(qSurface), let a = plain(aSurface) else { throw Failure.ambiguous }
         return (q.trimmingCharacters(in: .whitespacesAndNewlines), a, rows.count - 1)
     }
 
