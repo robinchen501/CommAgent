@@ -675,18 +675,24 @@ class Bridge:
                     return
                 pieces = _split_long_text(text)
                 if len(pieces) > 1:
-                    print(f'长回复已按句分为 {len(pieces)} 段边合成边播报（共 {len(text)} 字）', flush=True)
-                    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='commvm-tts')
-                    futures = [pool.submit(_synth_pcm, piece, self.plan) for piece in pieces]
-                    first_pcm = futures[0].result(timeout=20)
-                    if not first_pcm or not valid():
+                    print(f'长回复已按句分为 {len(pieces)} 段（共 {len(text)} 字），先并发合成完再连播', flush=True)
+                    pool = ThreadPoolExecutor(max_workers=min(3, len(pieces)), thread_name_prefix='commvm-tts')
+                    try:
+                        futures = [pool.submit(_synth_pcm, piece, self.plan) for piece in pieces]
+                        all_pcms = []
+                        for fut in futures:
+                            if not valid():
+                                return
+                            piece_pcm = fut.result(timeout=25)
+                            if not piece_pcm or not valid():
+                                return
+                            all_pcms.append(piece_pcm)
+                    finally:
                         pool.shutdown(wait=False)
-                        return
                     prepared = probe.result(timeout=15)
                     if not valid():
-                        pool.shutdown(wait=False)
                         return
-                    payload = [first_pcm] + futures[1:]
+                    payload = all_pcms
                 else:
                     first_pcm = _synth_pcm(text, self.plan)
                     if not first_pcm or not valid():
@@ -783,7 +789,9 @@ class Bridge:
                         if not valid():
                             break
                         if idx > 0:
-                            time.sleep(1.0)
+                            # Previous chunk's verify_clip already drains >= 0.75s; add 0.5s buffer
+                            # to stay safely past ALSA teardown before opening the next capture.
+                            time.sleep(0.5)
                             if not valid():
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=25)
@@ -799,12 +807,9 @@ class Bridge:
                             cur_prepared = prepared[:4] + (time.monotonic(),)
                         else:
                             cur_prepared = None
-                        is_last = idx == len(chunks) - 1
                         kwargs = {'prepared': cur_prepared}
                         if trace:
                             kwargs['trace'] = trace
-                        if not is_last:
-                            kwargs['verify_clip'] = False
                         transmit(self.rt, group, chunk, valid, **kwargs)
                 elif trace:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)

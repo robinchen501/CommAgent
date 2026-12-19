@@ -507,15 +507,31 @@ def check_clip(rt, pcm, raw):
         raise ValueError('empty clip')
     if np.abs(np.frombuffer(audio, '<i2').astype(int)).max() < 330:
         return '小米录音近静音'
+    samples = np.frombuffer(audio, '<i2').astype(int)
+    frames = np.abs(samples[:len(samples)//160*160].reshape(-1, 160)).max(axis=1)
+    active = np.flatnonzero(frames >= 160)
+    max_gap_ms = 0
+    if len(active) > 1:
+        silent_frames = frames[active[0]:active[-1]+1] < 100
+        run = best = 0
+        for flag in silent_frames:
+            run = run + 1 if flag else 0
+            if run > best:
+                best = run
+        max_gap_ms = best * 20
+    gap_note = f'，内部最长静音 {max_gap_ms/1000:.2f}s' if max_gap_ms >= 300 else ''
     try:
         report = {}
         score = compare_audio(pcm, audio, report)
     except ValueError:
-        if (report.get('correlation', 0) >= .85 and report['gain'] >= .1
-                and report['head_ratio'] < .7):
-            return f"小米录音匹配原句，但句首偏弱（相对增益 {report['head_ratio']:.2f}）"
-        return '小米录音与原句匹配不足'
-    return f'小米录音匹配原句（相关系数 {score:.3f}）'
+        corr = report.get('correlation')
+        if (corr is not None and corr >= .85 and report.get('gain', 0) >= .1
+                and report.get('head_ratio', 1) < .7):
+            return f"小米录音匹配原句，但句首偏弱（相对增益 {report['head_ratio']:.2f}{gap_note}）"
+        if corr is not None:
+            return f"小米录音与原句匹配不足（相关系数 {corr:.3f}{gap_note}）"
+        return f'小米录音与原句匹配不足{gap_note}'
+    return f'小米录音匹配原句（相关系数 {score:.3f}{gap_note}）'
 
 
 def stream_packets(inject, data, make_packet, valid):
