@@ -545,7 +545,12 @@ def check_clip(rt, pcm, raw):
 
 
 def needs_chunk_retry(clip_result):
-    """Return True only when Xiaomi capture shows a clear silent or mid-stream drop."""
+    """Return True only when Xiaomi capture shows a clear silent or mid-stream cutoff.
+
+    On 20-50s continuous clips, tiny ~0.3-0.5% virtual-clock stretch lowers global rigid
+    Pearson correlation to ~0.55-0.65 even when speech is 100% intact (head/tail >= 1.0,
+    voiced span ~95% of source). Never repeat a healthy long clip on correlation alone.
+    """
     if not isinstance(clip_result, str):
         return False
     if clip_result == '小米录音近静音':
@@ -554,8 +559,15 @@ def needs_chunk_retry(clip_result):
         return False
     if '尾 0.00' in clip_result:
         return True
+    span = re.search(r'原\s+([0-9]+\.[0-9]+)s，有声\s+([0-9]+\.[0-9]+)-([0-9]+\.[0-9]+)s', clip_result)
+    if span:
+        src_dur = float(span.group(1))
+        voiced_dur = float(span.group(3)) - float(span.group(2))
+        if src_dur >= 2.0 and voiced_dur < src_dur * 0.55:
+            return True
+        return False
     match = re.search(r'相关系数\s+([0-9]+\.[0-9]+)', clip_result)
-    return bool(match and float(match.group(1)) < 0.70)
+    return bool(match and float(match.group(1)) < 0.45)
 
 
 def stream_packets(inject, data, make_packet, valid):

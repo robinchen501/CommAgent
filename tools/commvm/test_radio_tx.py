@@ -258,6 +258,9 @@ class RadioTests(unittest.TestCase):
             '小米录音与原句匹配不足（相关系数 0.783，首 0.02/尾 0.99/增益 1.77，录 9.46s/原 7.60s）'
         ))
         self.assertFalse(radio_tx.needs_chunk_retry(
+            '小米录音与原句匹配不足（相关系数 0.586，首 1.27/尾 1.00/增益 1.90，录 29.88s/原 27.86s，有声 1.00-28.20s，内部最长静音 0.30s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(
             '小米录音匹配原句（相关系数 0.927，录 10.04s/原 8.04s，有声 0.74-8.16s）'
         ))
         self.assertFalse(radio_tx.needs_chunk_retry(None))
