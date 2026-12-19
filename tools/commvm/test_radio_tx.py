@@ -127,6 +127,25 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(packets,[bytes(320)]*2)
         self.assertEqual(set(polls),{owner})
 
+    def test_stream_keeps_prefill_order_and_logs_pacing_stats(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import redirect_stdout
+        import io
+        from radio_tx import stream_packets
+        from unittest.mock import Mock
+        payload = b''.join(bytes([i % 256]) * 320 for i in range(50))  # 1.0 s (16000 bytes)
+        packets = []
+        buf = io.StringIO()
+        with ThreadPoolExecutor(1) as pool, redirect_stdout(buf):
+            inject = Mock()
+            inject.future.side_effect = lambda it, timeout: pool.submit(packets.extend, it)
+            stream_packets(inject, payload, lambda chunk: chunk, lambda: True)
+        self.assertEqual(b''.join(packets), payload)
+        out = buf.getvalue()
+        self.assertIn('发包节拍：50 包', out)
+        self.assertIn('最大间隔', out)
+        self.assertIn('>35ms', out)
+
     def test_capture_guard(self):
         import numpy as np
         from radio_tx import verify_capture
@@ -192,7 +211,7 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(len(local) % 320, 0)
         self.assertEqual(local[6400:6400+len(pcm)], pcm)
         self.assertLess(tx.CAPTURE_WARMUP + .15 + len(local)/16000 + .18, 5.8)
-        live = bytes(4800)+pcm+bytes(4800)
+        live = bytes(12800)+pcm+bytes(4800)
         self.assertEqual(tx.padded_audio(pcm), live + bytes(-len(live)%320))
 
     def test_capture_release_guard(self):
@@ -228,3 +247,20 @@ class RadioTests(unittest.TestCase):
                     return tx.PROBE_SHA if 'sha256sum' in args else b'Output thread x'
                 tx.preflight(profile, ['adb'], adb, self.fail, lambda:True)
             self.assertEqual(launch.call_args.kwargs['stdin'], subprocess.DEVNULL)
+
+    def test_needs_chunk_retry_only_on_severe_capture_drop(self):
+        import radio_tx
+        self.assertTrue(radio_tx.needs_chunk_retry('小米录音近静音'))
+        self.assertTrue(radio_tx.needs_chunk_retry(
+            '小米录音与原句匹配不足（相关系数 0.424，首 2.08/尾 0.00/增益 0.87，录 12.90s/原 10.86s，有声 0.78-1.70s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(
+            '小米录音与原句匹配不足（相关系数 0.783，首 0.02/尾 0.99/增益 1.77，录 9.46s/原 7.60s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(
+            '小米录音与原句匹配不足（相关系数 0.586，首 1.27/尾 1.00/增益 1.90，录 29.88s/原 27.86s，有声 1.00-28.20s，内部最长静音 0.30s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(
+            '小米录音匹配原句（相关系数 0.927，录 10.04s/原 8.04s，有声 0.74-8.16s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(None))

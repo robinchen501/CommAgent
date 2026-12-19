@@ -131,6 +131,8 @@ def button(xml, group, *, local_check=False):
 
 
 # AppOps can become active before the microphone actually consumes PCM.
+# Keep live warmup short so injectAudio feeds silence promptly before AudioRecord starves,
+# and rely on padded_audio()'s 500ms leading silence to cover startup.
 CAPTURE_WARMUP = .30
 LIVE_CAPTURE_WARMUP = .20
 # Keep a passed local loopback probe valid across Dot tool calls + cloud TTS.
@@ -273,26 +275,10 @@ def wait_capture_release(adb, valid):
     raise RuntimeError('previous capture not released')
 
 
-def _allowed_sha(lab_dir, filename, builtin):
-    allowed = {builtin}
-    path = lab_dir / filename
-    try:
-        raw = path.read_text(encoding='ascii')
-    except OSError:
-        return allowed
-    if isinstance(raw, str):
-        text = raw.strip().lower()
-        if re.fullmatch(r'[0-9a-f]{64}', text):
-            allowed.add(text.encode('ascii') if isinstance(builtin, bytes) else text)
-    return allowed
-
-
 def preflight(profile, command, adb, send, valid, report=None):
-    lab_dir = profile.resolve().parent
-    reference = (lab_dir/'test-minus3.pcm').read_bytes()
-    ref_ok = hashlib.sha256(reference).hexdigest() in _allowed_sha(lab_dir, 'reference.sha256', REFERENCE_SHA)
-    probe_ok = adb('shell','sha256sum',PROBE).split()[0] in _allowed_sha(lab_dir, 'probe.sha256', PROBE_SHA)
-    if not ref_ok or not probe_ok:
+    reference = (profile.resolve().parent/'test-minus3.pcm').read_bytes()
+    if (hashlib.sha256(reference).hexdigest() != REFERENCE_SHA or
+            adb('shell','sha256sum',PROBE).split()[0] != PROBE_SHA):
         raise ValueError('unknown probe')
     wait_capture_release(adb, valid)
     if not valid():
@@ -334,12 +320,19 @@ def controller(rt):
         yield stub, pb
 
 
-def padded_audio(pcm, *, local_capture=False):
+def padded_audio(pcm, *, local_capture=False, continuation=False):
     # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
     # reference. Reserve margin for capture warmup, state checks and gRPC drain.
-    # Live radio uses 300ms lead-in (on top of 200ms CAPTURE_WARMUP + 240ms prefill)
-    # and 200ms tail to minimize end-to-end reply latency without clipping.
-    before, after = (6400, 3200) if local_capture else (4800, 4800)
+    # First live chunk uses 800ms lead-in (+200ms from _normalize_pcm) so radio
+    # squelch opens cleanly; continuation chunks use a tighter 450ms lead-in
+    # (+200ms from _normalize_pcm = 650ms) and 300ms tail (+200ms = 500ms) for
+    # crisp transitions without clipping opening or ending syllables.
+    if local_capture:
+        before, after = (6400, 3200)
+    elif continuation:
+        before, after = (7200, 4800)
+    else:
+        before, after = (12800, 4800)
     data = bytes(before)+pcm+bytes(after)
     return data + bytes(-len(data)%320)
 
@@ -358,8 +351,8 @@ def transport(rt, valid):
     if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
     with controller(rt) as (stub, pb):
-        def inject(pcm, *, local_capture=False):
-            data = padded_audio(pcm, local_capture=local_capture)
+        def inject(pcm, *, local_capture=False, continuation=False):
+            data = padded_audio(pcm, local_capture=local_capture, continuation=continuation)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
             stream_packets(stub.injectAudio, data,
                            lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)
@@ -411,7 +404,7 @@ def prepare_turn(rt, group, valid):
         return (rt, group, valid, xy, time.monotonic())
 
 
-def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=True):
+def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=True, continuation=False):
     if trace:
         trace.stage = TxStage.PCM
     if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
@@ -460,14 +453,15 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=Tr
         wait_capture_release(adb, valid)
         before = cache_files(adb)
         floor = trace.floor if trace else None
+        clip_result = None
         try:
             if floor is not None:
-                hold(touch, recording, lambda: inject(pcm), valid, trace=trace,
+                hold(touch, recording, lambda: inject(pcm, continuation=continuation), valid, trace=trace,
                      arm_floor=lambda: floor.arm(adb), verify_floor=lambda: floor.ready(adb))
             elif trace:
-                hold(touch, recording, lambda: inject(pcm), valid, trace=trace)
+                hold(touch, recording, lambda: inject(pcm, continuation=continuation), valid, trace=trace)
             else:
-                hold(touch, recording, lambda: inject(pcm), valid)
+                hold(touch, recording, lambda: inject(pcm, continuation=continuation), valid)
         finally:
             if floor is not None:
                 floor.close()
@@ -477,7 +471,9 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=Tr
                     result = check_clip(rt, pcm, raw)
                 except Exception:
                     result = '缓存无法确认'
+                clip_result = result
                 print('CommVM 回传 · '+result+' · 未验证实体接收', flush=True)
+        return clip_result
 
 
 CACHE = '/sdcard/Android/data/com.ifengyu.intercom/cache/speech'
@@ -523,54 +519,113 @@ def check_clip(rt, pcm, raw):
         raise ValueError('empty clip')
     if np.abs(np.frombuffer(audio, '<i2').astype(int)).max() < 330:
         return '小米录音近静音'
+    samples = np.frombuffer(audio, '<i2').astype(int)
+    frames = np.abs(samples[:len(samples)//160*160].reshape(-1, 160)).max(axis=1)
+    active = np.flatnonzero(frames >= 160)
+    max_gap_ms = 0
+    if len(active) > 1:
+        silent_frames = frames[active[0]:active[-1]+1] < 100
+        run = best = 0
+        for flag in silent_frames:
+            run = run + 1 if flag else 0
+            if run > best:
+                best = run
+        max_gap_ms = best * 20
+    span_note = f'，有声 {active[0]*0.02:.2f}-{active[-1]*0.02:.2f}s' if len(active) > 1 else ''
+    dur_note = f'，录 {len(audio)/16000:.2f}s/原 {len(pcm)/16000:.2f}s{span_note}'
+    gap_note = f'，内部最长静音 {max_gap_ms/1000:.2f}s' if max_gap_ms >= 100 else ''
     try:
         report = {}
         score = compare_audio(pcm, audio, report)
     except ValueError:
-        if (report.get('correlation', 0) >= .85 and report['gain'] >= .1
-                and report['head_ratio'] < .7):
-            return f"小米录音匹配原句，但句首偏弱（相对增益 {report['head_ratio']:.2f}）"
-        return '小米录音与原句匹配不足'
-    return f'小米录音匹配原句（相关系数 {score:.3f}）'
+        corr = report.get('correlation')
+        if (corr is not None and corr >= .85 and report.get('gain', 0) >= .1
+                and report.get('head_ratio', 1) < .7):
+            return f"小米录音匹配原句，但句首偏弱（相对增益 {report['head_ratio']:.2f}{dur_note}{gap_note}）"
+        if corr is not None:
+            ht = f"，首 {report.get('head_ratio', 0):.2f}/尾 {report.get('tail_ratio', 0):.2f}/增益 {report.get('gain', 0):.2f}"
+            return f"小米录音与原句匹配不足（相关系数 {corr:.3f}{ht}{dur_note}{gap_note}）"
+        return f'小米录音与原句匹配不足{dur_note}{gap_note}'
+    return f'小米录音匹配原句（相关系数 {score:.3f}{dur_note}{gap_note}）'
+
+
+def needs_chunk_retry(clip_result):
+    """Return True only when Xiaomi capture shows a clear silent or mid-stream cutoff.
+
+    On 20-50s continuous clips, tiny ~0.3-0.5% virtual-clock stretch lowers global rigid
+    Pearson correlation to ~0.55-0.65 even when speech is 100% intact (head/tail >= 1.0,
+    voiced span ~95% of source). Never repeat a healthy long clip on correlation alone.
+    """
+    if not isinstance(clip_result, str):
+        return False
+    if clip_result == '小米录音近静音':
+        return True
+    if '小米录音与原句匹配不足' not in clip_result:
+        return False
+    if '尾 0.00' in clip_result:
+        return True
+    span = re.search(r'原\s+([0-9]+\.[0-9]+)s，有声\s+([0-9]+\.[0-9]+)-([0-9]+\.[0-9]+)s', clip_result)
+    if span:
+        src_dur = float(span.group(1))
+        voiced_dur = float(span.group(3)) - float(span.group(2))
+        if src_dur >= 2.0 and voiced_dur < src_dur * 0.55:
+            return True
+        return False
+    match = re.search(r'相关系数\s+([0-9]+\.[0-9]+)', clip_result)
+    return bool(match and float(match.group(1)) < 0.45)
 
 
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
-    # Keep a modest 100ms prefill (5 packets) to avoid underrunning QEMU's 20ms ALSA buffer
-    # without blasting a large t=0 burst into the physical radio's jitter buffer.
-    prefill_packets = 5
+    # Android Emulator injectAudio uses a 300ms temporary ring buffer (emulator_controller.proto),
+    # and live CommVM captures show QEMU's virtual 8kHz clock drifts between +0.0% and +1.0%
+    # vs host monotonic time. Centering prefill at 160ms (8 packets: 160ms headroom to underrun,
+    # 140ms to overflow) and pacing at 19.9ms (+0.5% midpoint) keeps the buffer strictly inside
+    # [0ms, 300ms] across the full 0.0%-1.0% drift band for 30s+ continuous long voice.
+    prefill_packets = 8
+    pace_interval = 0.0199
+    stats = {'count': 0, 'max_gap': 0.0, 'late_35ms': 0, 'elapsed': 0.0}
 
     def packets():
         start = time.monotonic()
+        last_sent = start
         for idx, i in enumerate(range(0, len(data), 320)):
             if cancelled.is_set():
                 return
             if idx >= prefill_packets:
-                due = start + (idx - prefill_packets) * 0.02
-                now = time.monotonic()
-                wait = due - now
-                if wait > 0.002:
-                    if cancelled.wait(wait - 0.002):
-                        return
-                    now = time.monotonic()
-                while now < due:
-                    if cancelled.is_set():
-                        return
-                    now = time.monotonic()
-                if now > due + 0.04:
-                    # Re-anchor after a scheduling stall instead of dumping catch-up bursts.
-                    start = now - (idx - prefill_packets) * 0.02
+                due = start + (idx - prefill_packets) * pace_interval
+                wait = due - time.monotonic()
+                if wait > 0 and cancelled.wait(wait):
+                    return
             yield make_packet(data[i:i+320])
-        cancelled.wait(max(0, start + len(data)/16000 + .18 - time.monotonic()))
+            now = time.monotonic()
+            if idx > prefill_packets:
+                gap = now - last_sent
+                if gap > stats['max_gap']:
+                    stats['max_gap'] = gap
+                if gap > 0.035:
+                    stats['late_35ms'] += 1
+            last_sent = now
+            stats['count'] += 1
+        stats['elapsed'] = time.monotonic() - start
+        cancelled.wait(max(0, start + len(data)/16000 + .25 - time.monotonic()))
 
-    call = inject.future(packets(),timeout=len(data)/16000+2)
+    duration = len(data) / 16000
+    call = inject.future(packets(), timeout=max(duration * 1.15 + 4, duration + 5))
     try:
         while not call.done():
             if not valid():
                 raise RuntimeError('stopped')
             time.sleep(.03)
         call.result()
+        if len(data) >= 16000 and stats['count'] > 0:
+            expected = len(data) / 16000
+            print(
+                f"发包节拍：{stats['count']} 包 · 最大间隔 {stats['max_gap']*1000:.1f} ms · "
+                f">35ms {stats['late_35ms']} 次 · 耗时 {stats['elapsed']:.2f}s（理论 {expected:.2f}s）",
+                flush=True,
+            )
     finally:
         cancelled.set()
         if not call.done():

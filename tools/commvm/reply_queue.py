@@ -40,12 +40,26 @@ def _normalize_pcm(raw, *, compress=False):
     if peak < 100:
         raise ValueError('silent output')
     if compress:
-        # Gentle radio speech DRC: lift soft consonants/breaths above Xiaomi AMR-NB VAD/DTX threshold
-        # while strictly capping peak at 14000 (zero clipping).
+        # Gentle radio speech DRC: lift soft consonants/breaths above Xiaomi AMR-NB VAD/DTX
+        # threshold while strictly capping peak at 14000 (zero clipping). Also apply a smooth
+        # +2.5 dB opening emphasis over the first 350ms of speech (tapering over 200ms) so
+        # the first 1-2 syllables punch cleanly through radio AGC/squelch ramp-up.
         drive = 2.0
         norm = 14000.0 / math.tanh(drive)
         inv_peak = drive / peak
-        raw = array.array('h', (round(math.tanh(v * inv_peak) * norm) for v in samples)).tobytes()
+        onset = next((i for i, v in enumerate(samples) if abs(v) >= 200), len(samples))
+        boost_end = onset + 2800   # 350 ms @ 8 kHz
+        taper_end = boost_end + 1600  # 200 ms smooth taper
+        out = array.array('h', [0] * len(samples))
+        for i, v in enumerate(samples):
+            if onset <= i < boost_end:
+                gain = 1.33
+            elif boost_end <= i < taper_end:
+                gain = 1.33 - 0.33 * (i - boost_end) / 1600.0
+            else:
+                gain = 1.0
+            out[i] = max(-14000, min(14000, round(math.tanh(v * gain * inv_peak) * norm)))
+        raw = out.tobytes()
     elif peak > 14000:
         raw = array.array('h', (round(v * 14000 / peak) for v in samples)).tobytes()
     return bytes(3200) + raw + bytes(4000)

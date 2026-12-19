@@ -86,6 +86,19 @@ class VolcengineTTSTests(unittest.TestCase):
         self.assertLessEqual(max(map(abs, body_samples)), 14000)
         self.assertGreaterEqual(max(map(abs, body_samples)), 13900)
 
+    def test_normalize_pcm_lifts_soft_opening_syllables_without_clipping(self):
+        # 350ms quiet opening (amp=3000) + 650ms normal body (amp=12000)
+        soft_head = _make_pcm(samples=2800, amplitude=3000)
+        loud_body = _make_pcm(samples=5200, amplitude=12000)
+        out = reply_queue._normalize_pcm(soft_head + loud_body, compress=True)
+        body = array.array("h", out[3200:-4000])
+        head_peak = max(map(abs, body[:2800]))
+        tail_peak = max(map(abs, body[4400:]))
+        # Opening boost lifts quiet onset significantly while staying strictly <= 14000
+        self.assertLessEqual(max(map(abs, body)), 14000)
+        self.assertGreater(head_peak, 8000)
+        self.assertGreaterEqual(tail_peak, 13900)
+
     def test_render_volcengine_rejects_incomplete_or_error_stream(self):
         pcm = _make_pcm(samples=1000, amplitude=8000)
         part = base64.b64encode(pcm).decode("ascii")
