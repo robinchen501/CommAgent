@@ -783,7 +783,7 @@ class Bridge:
                         if not valid():
                             break
                         if idx > 0:
-                            time.sleep(.65)
+                            time.sleep(1.0)
                             if not valid():
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=25)
