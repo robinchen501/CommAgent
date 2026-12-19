@@ -789,9 +789,10 @@ class Bridge:
                         if not valid():
                             break
                         if idx > 0:
-                            # Brief cooldown before next PTT press (transmit() also enforces
-                            # wait_capture_release so QEMU ALSA teardown is always complete).
-                            time.sleep(0.45)
+                            # Keep >= 1.2s cooldown between PTT release and next press so Xiaomi
+                            # finishes flushing its AMR cache and QEMU ALSA teardown never races
+                            # (0.45s triggered silent-chunk teardown race).
+                            time.sleep(1.2)
                             if not valid():
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=45)
