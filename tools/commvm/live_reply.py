@@ -402,8 +402,8 @@ def routes(plan):
     return result
 
 
-# Keep each streamed PTT chunk <= ~9s (well below 12s+ drift while avoiding tiny trailing chunks).
-PTT_PIPELINE_CHARS = 55
+# Keep continuous long voice replies up to ~40-48s (well inside Xiaomi's 60s PTT limit and 55s PCM cap).
+PTT_PIPELINE_CHARS = 240
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
@@ -794,7 +794,7 @@ class Bridge:
                             time.sleep(1.0)
                             if not valid():
                                 break
-                        chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=25)
+                        chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=45)
                         if not chunk or not valid():
                             break
                         # Keep long multi-chunk playback (e.g. 500-1000 chars) from hitting the initial 120s reply-wait deadline mid-sentence.
