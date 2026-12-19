@@ -1576,9 +1576,92 @@ final class TestSession: ObservableObject {
     private var desiredTargetApp: TypingApp?
     @Published private(set) var selectingTypingTarget = false
     @Published private(set) var offerManualTypingTarget = false
+    @Published private(set) var missingTargetApp: TypingApp?
+    @Published private(set) var missingTargetClosedMidSession = false
     @Published private(set) var typingMode = false
     @Published private(set) var savedDraft: String?
     @Published private(set) var activeChannelName: String?
+
+    static func isAppRunning(bundleIdentifier: String) -> Bool {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+            .contains { !$0.isTerminated }
+    }
+
+    func dismissMissingTargetAlert() {
+        missingTargetApp = nil
+        missingTargetClosedMidSession = false
+    }
+
+    private func clearMissingTargetAlert() {
+        if missingTargetApp != nil || missingTargetClosedMidSession {
+            missingTargetApp = nil
+            missingTargetClosedMidSession = false
+        }
+    }
+
+    private func alertMissingTarget(_ app: TypingApp, closedMidSession: Bool, statusMessage: String, logMessage: String? = nil) {
+        missingTargetApp = app
+        missingTargetClosedMidSession = closedMidSession
+        status = statusMessage
+        log(logMessage ?? statusMessage)
+        playFeedbackSound("Basso")
+        NSApp.requestUserAttention(closedMidSession ? .criticalRequest : .informationalRequest)
+    }
+
+    func openTargetApp(_ app: TypingApp) {
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleIdentifier) else {
+            status = "未找到 \(app.label) 安装路径 · 请手动打开"
+            log(status)
+            playFeedbackSound("Basso")
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] _, error in
+            Task { @MainActor in
+                guard let self else { return }
+                if let error {
+                    self.status = "打开 \(app.label) 失败：\(error.localizedDescription)"
+                    self.log(self.status)
+                    self.playFeedbackSound("Basso")
+                } else {
+                    self.log("正在打开 \(app.label) · 请进入目标聊天窗口")
+                }
+            }
+        }
+    }
+
+    func handleWorkspaceAppTerminated(_ app: NSRunningApplication) {
+        guard let bid = app.bundleIdentifier, !Self.isAppRunning(bundleIdentifier: bid) else { return }
+        guard running && typingMode else { return }
+        let activeApp = desiredTargetApp ?? typingTarget?.targetApp ?? TypingApp.matching(bundleIdentifier: typingTarget?.app.bundleIdentifier)
+        if let activeApp, activeApp.bundleIdentifier == bid {
+            alertMissingTarget(
+                activeApp,
+                closedMidSession: true,
+                statusMessage: "⚠️ \(activeApp.label) 已被关闭 · 请重新打开目标聊天",
+                logMessage: "⚠️ 检测到 \(activeApp.label) 已被关闭，请重新打开目标聊天后继续（打开后下次按键会自动重连）"
+            )
+        } else if let otherApp = TypingApp.matching(bundleIdentifier: bid) {
+            log("提示：\(otherApp.label) 已被关闭（切到对应群前请重新打开）")
+        }
+    }
+
+    func handleWorkspaceAppLaunched(_ app: NSRunningApplication) {
+        guard let bid = app.bundleIdentifier,
+              let missing = missingTargetApp,
+              missing.bundleIdentifier == bid else { return }
+        let wasMidSession = missingTargetClosedMidSession
+        clearMissingTargetAlert()
+        if running && typingMode {
+            status = "\(missing.label) 已重新打开 · 下次按键将自动重连输入框"
+            log("已检测到 \(missing.label) 重新打开 · 请打开目标聊天窗口，下次按键将自动重连")
+            playFeedbackSound("Pop")
+        } else if !wasMidSession {
+            status = "\(missing.label) 已打开 · 请进入目标聊天后点「启动」"
+            log("已检测到 \(missing.label) 启动 · 请进入目标聊天后点「启动」")
+        }
+    }
 
     func copySavedDraft() {
         guard let savedDraft else { return }
@@ -1613,6 +1696,7 @@ final class TestSession: ObservableObject {
         }
         selectingTypingTarget = true
         offerManualTypingTarget = false
+        clearMissingTargetAlert()
         let label = TypingApp.selectionLabel(for: selectionID)
         status = selectionID == "auto" ? "正在读取当前群名并定位目标输入框" : "正在定位当前 \(label) 聊天的输入框"
         Task { @MainActor in
@@ -1654,8 +1738,16 @@ final class TestSession: ObservableObject {
                 }
                 guard resolvedChannel == group, let pinned = await TypingTarget.openDot() else {
                     selectingTypingTarget = false
-                    status = resolvedChannel == group ? "Dot 未启动 · 请打开 Dot 并确认输入框为空" : "Dot 未启动 · 当前群与 Codex 设置不符"
-                    log(status)
+                    if resolvedChannel == group && !Self.isAppRunning(bundleIdentifier: app.bundleIdentifier) {
+                        alertMissingTarget(
+                            app,
+                            closedMidSession: false,
+                            statusMessage: "\(app.label) 未运行 · 请先打开 \(app.label)（Dot）并确认输入框为空"
+                        )
+                    } else {
+                        status = resolvedChannel == group ? "Dot 未启动 · 请打开 Dot 并确认输入框为空" : "Dot 未启动 · 当前群与 Codex 设置不符"
+                        log(status)
+                    }
                     release(.direct)
                     return
                 }
@@ -1673,8 +1765,12 @@ final class TestSession: ObservableObject {
                 onReady(target)
                 return
             case .unavailable:
-                status = "\(app.label) 未运行 · 请先打开目标聊天"
-                self.log(status)
+                alertMissingTarget(
+                    app,
+                    closedMidSession: false,
+                    statusMessage: "\(app.label) 未运行 · 请先打开目标聊天",
+                    logMessage: "⚠️ \(app.label) 未运行 · 请先打开 \(app.label) 目标聊天后再点「启动」"
+                )
             case .background:
                 status = "未能将 \(app.label) 窗口切到前台"
                 self.log(status)
@@ -1682,7 +1778,7 @@ final class TestSession: ObservableObject {
                 status = "\(app.label) 已在前台 · 未确认聊天输入框"
                 self.log("\(status)（\(TypingTarget.frontmostFocusDiagnostic())）")
             }
-            offerManualTypingTarget = true
+            offerManualTypingTarget = (missingTargetApp == nil)
             release(.direct)
         }
     }
@@ -1871,6 +1967,7 @@ final class TestSession: ObservableObject {
         task.arguments = mode + ["--end-phrase", phrase] + options.filter { !handsFree || $0 != "--long-capture" }
         typingTarget = typing
         desiredTargetApp = typing?.targetApp
+        clearMissingTargetAlert()
         nativeSegments.removeAll()
         lastNativeEdit = nil
         nativeShortcutOptions = []
@@ -1982,6 +2079,7 @@ final class TestSession: ObservableObject {
                 self.directInput = nil
                 self.typingTarget = nil
                 self.desiredTargetApp = nil
+                self.clearMissingTargetAlert()
                 try? self.transcriptInput?.close()
                 self.transcriptInput = nil
                 self.process = nil
@@ -2329,6 +2427,7 @@ final class TestSession: ObservableObject {
             }
             if case .ready(let newTarget) = result {
                 self.typingTarget = newTarget
+                self.clearMissingTargetAlert()
                 self.staleAntigravityDraft = nil
                 self.nativeSegments.removeAll()
                 self.lastNativeEdit = nil
@@ -2337,6 +2436,14 @@ final class TestSession: ObservableObject {
                 self.log("已自动切换上屏目标：\(nextApp.label)")
                 self.playFeedbackSound("Pop")
                 self.replyToCapture(true)
+            } else if case .unavailable = result {
+                self.alertMissingTarget(
+                    nextApp,
+                    closedMidSession: true,
+                    statusMessage: "⚠️ \(nextApp.label) 未运行 · 切群失败，请先打开目标聊天",
+                    logMessage: "⚠️ 切群到 \(nextApp.label) 失败：应用未运行，请打开 \(nextApp.label) 目标聊天后再试"
+                )
+                self.replyToCapture(false)
             } else {
                 let reason = Self.describeLookupFailure(result)
                 self.status = "切群后未能定位 \(nextApp.label) 输入框（\(reason)）"
@@ -2381,6 +2488,7 @@ final class TestSession: ObservableObject {
                 if case .ready(let newTarget) = retryResult {
                     target = newTarget
                     self.typingTarget = newTarget
+                    self.clearMissingTargetAlert()
                     self.staleAntigravityDraft = nil
                     self.nativeSegments.removeAll()
                     self.lastNativeEdit = nil
@@ -2388,6 +2496,15 @@ final class TestSession: ObservableObject {
                     self.status = "已自动补切到 \(desired.label)"
                     self.log("已自动补切上屏目标：\(desired.label)")
                     self.playFeedbackSound("Pop")
+                } else if case .unavailable = retryResult {
+                    self.alertMissingTarget(
+                        desired,
+                        closedMidSession: true,
+                        statusMessage: "⚠️ 目标 \(desired.label) 未运行 · 已跳过以防串台",
+                        logMessage: "⚠️ 目标 \(desired.label) 已被关闭（未运行）· 已跳过以防串台，请先重新打开目标聊天"
+                    )
+                    self.replyToCapture(false)
+                    return
                 } else {
                     let reason = Self.describeLookupFailure(retryResult)
                     self.skipNativeDictation("目标 \(desired.label) 仍未就绪（\(reason)）· 已跳过以防串台")
@@ -2431,6 +2548,7 @@ final class TestSession: ObservableObject {
                           !Task.isCancelled, !self.stopping {
                     target = rebound
                     self.typingTarget = rebound
+                    self.clearMissingTargetAlert()
                     self.staleAntigravityDraft = nil
                     self.nativeSegments.removeAll()
                     self.lastNativeEdit = nil
@@ -2443,11 +2561,25 @@ final class TestSession: ObservableObject {
                 return
             }
             guard target.isFocused, self.matchesDotList(target) else {
-                self.skipNativeDictation(self.manualDotRunning
-                    ? "原 Dot 输入框不再聚焦 · 跳过；请回到所选输入框，不会自动重绑"
-                    : "未能恢复或重新定位原窗口的输入框 · 本段已跳过")
+                if let bid = target.app.bundleIdentifier, !Self.isAppRunning(bundleIdentifier: bid) {
+                    if let closedApp = target.targetApp ?? TypingApp.matching(bundleIdentifier: bid) {
+                        self.alertMissingTarget(
+                            closedApp,
+                            closedMidSession: true,
+                            statusMessage: "⚠️ \(closedApp.label) 已被关闭（未运行）· 请先重新打开目标聊天"
+                        )
+                        self.replyToCapture(false)
+                    } else {
+                        self.skipNativeDictation("⚠️ \(target.name) 已被关闭（未运行）· 请先重新打开目标聊天")
+                    }
+                } else {
+                    self.skipNativeDictation(self.manualDotRunning
+                        ? "原 Dot 输入框不再聚焦 · 跳过；请回到所选输入框，不会自动重绑"
+                        : "未能恢复或重新定位原窗口的输入框 · 本段已跳过")
+                }
                 return
             }
+            self.clearMissingTargetAlert()
             if self.handsFreeActive {
                 let ended = await self.endNativeInput()
                 self.skipNativeDictation(ended
@@ -3665,6 +3797,40 @@ struct SettingsView: View {
                 }
                 .padding(22)
                 Divider()
+                if let missing = session.missingTargetApp {
+                    HStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.title3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(session.missingTargetClosedMidSession
+                                 ? "\(missing.label) 已被关闭（未运行）"
+                                 : "\(missing.label) 尚未运行")
+                                .font(.callout.weight(.semibold))
+                            Text(session.missingTargetClosedMidSession
+                                 ? "使用过程中检测到目标应用已退出，请重新打开目标聊天窗口（打开后下次按键会自动重连）。"
+                                 : "请先打开 \(missing.label) 并进入目标聊天窗口，然后再点「启动」。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button("打开 \(missing.label)") {
+                            session.openTargetApp(missing)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        Button("知道了") {
+                            session.dismissMissingTargetAlert()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+                    .padding(.horizontal, 22)
+                    .padding(.top, 12)
+                }
                 if page == .log {
                     VStack(spacing: 0) {
                         if session.needsAccessibility {
@@ -3677,7 +3843,7 @@ struct SettingsView: View {
                             .padding(.horizontal, 22)
                             .padding(.top, 16)
                         }
-                        if session.offerManualTypingTarget && !session.running {
+                        if session.offerManualTypingTarget && !session.running && session.missingTargetApp == nil {
                             HStack {
                                 Text("未能自动定位当前聊天的输入框。").foregroundStyle(.secondary)
                                 Spacer()
@@ -3787,17 +3953,23 @@ struct SettingsView: View {
         .sheet(isPresented: $showTargetManager) {
             targetManagerSheet
         }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { notification in
             let wasRunning = blueStacksRunning
             blueStacksRunning = Self.isBlueStacksRunning
             if !wasRunning && blueStacksRunning && page == .connection {
                 Task { await refreshChannel() }
             }
+            if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                session.handleWorkspaceAppLaunched(app)
+            }
         }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { notification in
             blueStacksRunning = Self.isBlueStacksRunning
             if !androidLiveEnabled && !blueStacksRunning {
                 groupChannel = GroupChannel(detail: "BlueStacks 尚未运行")
+            }
+            if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                session.handleWorkspaceAppTerminated(app)
             }
         }
         .onChange(of: session.doubaoFocusRequest) { _ in page = .log }
