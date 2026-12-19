@@ -326,8 +326,9 @@ def padded_audio(pcm, *, local_capture=False):
     # Live radio uses 800ms lead-in (300ms prefill + 500ms paced silence, plus 200ms
     # from _normalize_pcm = 700ms paced silence on top of 200ms LIVE_CAPTURE_WARMUP)
     # so Xiaomi PTT startup and radio squelch are fully open before syllable 1,
-    # and 300ms tail so the final syllable drains before PTT release.
-    before, after = (6400, 3200) if local_capture else (12800, 4800)
+    # and 600ms tail so the final syllables drain completely through Xiaomi's encoder
+    # and radio TX pipeline before PTT release.
+    before, after = (6400, 3200) if local_capture else (12800, 9600)
     data = bytes(before)+pcm+bytes(after)
     return data + bytes(-len(data)%320)
 
@@ -604,7 +605,7 @@ def stream_packets(inject, data, make_packet, valid):
             last_sent = now
             stats['count'] += 1
         stats['elapsed'] = time.monotonic() - start
-        cancelled.wait(max(0, start + len(data)/16000 + .25 - time.monotonic()))
+        cancelled.wait(max(0, start + len(data)/16000 + .35 - time.monotonic()))
 
     duration = len(data) / 16000
     call = inject.future(packets(), timeout=max(duration * 1.15 + 4, duration + 5))
