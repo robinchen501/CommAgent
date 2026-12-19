@@ -537,9 +537,9 @@ def check_clip(rt, pcm, raw):
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
-    # Verified 18s continuous zero-xrun sweet spot for CommVMInputV1 (20ms ALSA buffer):
-    # 200ms prefill (10 packets) then 20ms real-time pacing; larger bursts trigger pcm_readi I/O error.
-    prefill_packets = 10
+    # Keep a modest 100ms prefill (5 packets) to avoid underrunning QEMU's 20ms ALSA buffer
+    # without blasting a large t=0 burst into the physical radio's jitter buffer.
+    prefill_packets = 5
 
     def packets():
         start = time.monotonic()
@@ -548,9 +548,19 @@ def stream_packets(inject, data, make_packet, valid):
                 return
             if idx >= prefill_packets:
                 due = start + (idx - prefill_packets) * 0.02
-                wait = due - time.monotonic()
-                if wait > 0 and cancelled.wait(wait):
-                    return
+                now = time.monotonic()
+                wait = due - now
+                if wait > 0.002:
+                    if cancelled.wait(wait - 0.002):
+                        return
+                    now = time.monotonic()
+                while now < due:
+                    if cancelled.is_set():
+                        return
+                    now = time.monotonic()
+                if now > due + 0.04:
+                    # Re-anchor after a scheduling stall instead of dumping catch-up bursts.
+                    start = now - (idx - prefill_packets) * 0.02
             yield make_packet(data[i:i+320])
         cancelled.wait(max(0, start + len(data)/16000 + .18 - time.monotonic()))
 
