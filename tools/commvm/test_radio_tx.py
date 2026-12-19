@@ -211,7 +211,7 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(len(local) % 320, 0)
         self.assertEqual(local[6400:6400+len(pcm)], pcm)
         self.assertLess(tx.CAPTURE_WARMUP + .15 + len(local)/16000 + .18, 5.8)
-        live = bytes(8000)+pcm+bytes(4800)
+        live = bytes(12800)+pcm+bytes(4800)
         self.assertEqual(tx.padded_audio(pcm), live + bytes(-len(live)%320))
 
     def test_capture_release_guard(self):

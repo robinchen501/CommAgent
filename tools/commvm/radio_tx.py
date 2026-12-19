@@ -323,10 +323,11 @@ def controller(rt):
 def padded_audio(pcm, *, local_capture=False):
     # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
     # reference. Reserve margin for capture warmup, state checks and gRPC drain.
-    # Live radio uses 500ms lead-in (200ms prefill + 300ms paced silence on top of
-    # 350ms LIVE_CAPTURE_WARMUP) so Xiaomi AudioRecord never clips the opening syllables,
+    # Live radio uses 800ms lead-in (300ms prefill + 500ms paced silence, plus 200ms
+    # from _normalize_pcm = 700ms paced silence on top of 200ms LIVE_CAPTURE_WARMUP)
+    # so Xiaomi PTT startup and radio squelch are fully open before syllable 1,
     # and 300ms tail so the final syllable drains before PTT release.
-    before, after = (6400, 3200) if local_capture else (8000, 4800)
+    before, after = (6400, 3200) if local_capture else (12800, 4800)
     data = bytes(before)+pcm+bytes(after)
     return data + bytes(-len(data)%320)
 
