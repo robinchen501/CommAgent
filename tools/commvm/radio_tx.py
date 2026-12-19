@@ -131,8 +131,10 @@ def button(xml, group, *, local_check=False):
 
 
 # AppOps can become active before the microphone actually consumes PCM.
+# Keep live warmup short so injectAudio feeds silence promptly before AudioRecord starves,
+# and rely on padded_audio()'s 500ms leading silence to cover startup.
 CAPTURE_WARMUP = .30
-LIVE_CAPTURE_WARMUP = .35
+LIVE_CAPTURE_WARMUP = .20
 # Keep a passed local loopback probe valid across Dot tool calls + cloud TTS.
 PREPARED_TTL = 45
 
@@ -520,7 +522,8 @@ def check_clip(rt, pcm, raw):
             if run > best:
                 best = run
         max_gap_ms = best * 20
-    dur_note = f'，录 {len(audio)/16000:.2f}s/原 {len(pcm)/16000:.2f}s'
+    span_note = f'，有声 {active[0]*0.02:.2f}-{active[-1]*0.02:.2f}s' if len(active) > 1 else ''
+    dur_note = f'，录 {len(audio)/16000:.2f}s/原 {len(pcm)/16000:.2f}s{span_note}'
     gap_note = f'，内部最长静音 {max_gap_ms/1000:.2f}s' if max_gap_ms >= 100 else ''
     try:
         report = {}
@@ -540,11 +543,12 @@ def check_clip(rt, pcm, raw):
 def stream_packets(inject, data, make_packet, valid):
     """Only the caller polls validity. gRPC iterates packets on a separate thread."""
     cancelled = threading.Event()
-    # Keep the verified 200ms prefill (10 packets) inside QEMU's MODE_UNSPECIFIED
-    # blocking queue. The first 300ms (15 packets) of live audio are silence, so
-    # prefilling 200ms absorbs Mac/Python scheduling jitter without bursting speech
-    # into the radio jitter buffer or overflowing CommVMInputV1's ALSA ring buffer.
-    prefill_packets = 10
+    # Keep 300ms prefill (15 packets, all within padded_audio's 500ms leading silence)
+    # and pace slightly ahead (19.5ms per 20ms packet) under MODE_UNSPECIFIED so QEMU's
+    # virtual 8kHz clock never underruns to pcm_readi (-1) / zero-tail, while QEMU's
+    # blocking queue applies natural backpressure if it runs slower.
+    prefill_packets = 15
+    pace_interval = 0.0195
     stats = {'count': 0, 'max_gap': 0.0, 'late_35ms': 0, 'elapsed': 0.0}
 
     def packets():
@@ -554,9 +558,7 @@ def stream_packets(inject, data, make_packet, valid):
             if cancelled.is_set():
                 return
             if idx >= prefill_packets:
-                # Pace steadily on the original monotonic clock without re-anchoring,
-                # so brief OS/GIL stalls refill the blocking queue instead of creating gaps.
-                due = start + (idx - prefill_packets) * 0.02
+                due = start + (idx - prefill_packets) * pace_interval
                 wait = due - time.monotonic()
                 if wait > 0 and cancelled.wait(wait):
                     return
@@ -571,7 +573,7 @@ def stream_packets(inject, data, make_packet, valid):
             last_sent = now
             stats['count'] += 1
         stats['elapsed'] = time.monotonic() - start
-        cancelled.wait(max(0, start + len(data)/16000 + .18 - time.monotonic()))
+        cancelled.wait(max(0, start + len(data)/16000 + .25 - time.monotonic()))
 
     call = inject.future(packets(),timeout=len(data)/16000+2)
     try:
