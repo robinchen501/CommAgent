@@ -789,9 +789,9 @@ class Bridge:
                         if not valid():
                             break
                         if idx > 0:
-                            # Give Xiaomi + QEMU ALSA a full 1.0s cooldown after verify_clip
-                            # so consecutive chunks do not degrade on rapid capture reopen.
-                            time.sleep(1.0)
+                            # Brief cooldown before next PTT press (transmit() also enforces
+                            # wait_capture_release so QEMU ALSA teardown is always complete).
+                            time.sleep(0.45)
                             if not valid():
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=45)
@@ -808,6 +808,8 @@ class Bridge:
                         else:
                             cur_prepared = None
                         kwargs = {'prepared': cur_prepared}
+                        if idx < len(chunks) - 1:
+                            kwargs['verify_clip'] = False
                         if trace:
                             kwargs['trace'] = trace
                         transmit(self.rt, group, chunk, valid, **kwargs)

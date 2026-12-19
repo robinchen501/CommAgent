@@ -604,7 +604,7 @@ def stream_packets(inject, data, make_packet, valid):
             last_sent = now
             stats['count'] += 1
         stats['elapsed'] = time.monotonic() - start
-        cancelled.wait(max(0, start + len(data)/16000 + .35 - time.monotonic()))
+        cancelled.wait(max(0, start + len(data)/16000 + .25 - time.monotonic()))
 
     duration = len(data) / 16000
     call = inject.future(packets(), timeout=max(duration * 1.15 + 4, duration + 5))
