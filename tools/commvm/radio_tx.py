@@ -87,6 +87,7 @@ class TxTrace:
     audio_requested: bool = False
     release_requested: bool = False
     release_ack: bool = False
+    last_release_at: float = 0.0
 
     def failure(self, exc):
         reason = None
@@ -192,6 +193,7 @@ def hold(touch, recording, inject, valid, timeout=2, *, trace=None, arm_floor=No
         touch(0)
         if trace:
             trace.release_ack = True
+            trace.last_release_at = time.monotonic()
 
 
 def isolated_music(dump):
@@ -398,7 +400,7 @@ def prepare_turn(rt, group, valid):
                         f"head={report.get('head_ratio', 0):.2f} tail={report.get('tail_ratio', 0):.2f}）· 重测一次",
                         flush=True,
                     )
-                    time.sleep(0.5)
+                    time.sleep(1.0)
                     continue
                 raise
         return (rt, group, valid, xy, time.monotonic())

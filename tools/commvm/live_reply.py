@@ -14,7 +14,7 @@ import time
 from typing import Callable, NamedTuple, Optional
 from uuid import UUID
 
-from .radio_tx import error_detail, transmit, prepare_turn
+from .radio_tx import error_detail, needs_chunk_retry, transmit, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
 from .reply_queue import ALL_VOICES, replies, render
 
@@ -402,8 +402,8 @@ def routes(plan):
     return result
 
 
-# Keep continuous long voice replies at ~22-26s (safely under QEMU's ~29s 300ms-buffer drift ceiling).
-PTT_PIPELINE_CHARS = 165
+# Keep continuous long voice replies at ~20-24s even for slower news/number TTS (well under QEMU's ~26s drift-free ceiling).
+PTT_PIPELINE_CHARS = 145
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
@@ -789,9 +789,15 @@ class Bridge:
                         if not valid():
                             break
                         if idx > 0:
-                            # 0.85s cooldown + wait_capture_release (~0.15s) keeps >= 1.0s ALSA
-                            # teardown safety while minimizing inter-chunk pause.
-                            time.sleep(0.85)
+                            # Overlap verify_clip with the 0.85s ALSA teardown cooldown so
+                            # checking every chunk adds zero extra pause between healthy chunks.
+                            since_release = (
+                                time.monotonic() - trace.last_release_at
+                                if (trace and trace.last_release_at > 0) else 0.0
+                            )
+                            cooldown_left = max(0.0, 0.85 - since_release)
+                            if cooldown_left > 0:
+                                time.sleep(cooldown_left)
                             if not valid():
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=45)
@@ -808,13 +814,31 @@ class Bridge:
                         else:
                             cur_prepared = None
                         kwargs = {'prepared': cur_prepared}
-                        if idx < len(chunks) - 1:
-                            kwargs['verify_clip'] = False
                         if idx > 0:
                             kwargs['continuation'] = True
                         if trace:
                             kwargs['trace'] = trace
-                        transmit(self.rt, group, chunk, valid, **kwargs)
+                        clip_result = transmit(self.rt, group, chunk, valid, **kwargs)
+                        if needs_chunk_retry(clip_result) and valid():
+                            print(f'第 {idx + 1} 段录音异常，自动补发一次', flush=True)
+                            since_release = (
+                                time.monotonic() - trace.last_release_at
+                                if (trace and trace.last_release_at > 0) else 0.0
+                            )
+                            retry_wait = max(0.0, 1.0 - since_release)
+                            if retry_wait > 0:
+                                time.sleep(retry_wait)
+                            if valid():
+                                if hasattr(self, 'deadline'):
+                                    self.deadline = max(self.deadline, time.monotonic() + len(chunk) / 16000 + 25)
+                                retry_prepared = (
+                                    prepared[:4] + (time.monotonic(),)
+                                    if isinstance(prepared, tuple) and len(prepared) == 5 else None
+                                )
+                                retry_kwargs = {'prepared': retry_prepared, 'continuation': idx > 0}
+                                if trace:
+                                    retry_kwargs['trace'] = trace
+                                transmit(self.rt, group, chunk, valid, **retry_kwargs)
                 elif trace:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
             except Exception as exc:

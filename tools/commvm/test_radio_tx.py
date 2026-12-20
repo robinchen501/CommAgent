@@ -263,4 +263,23 @@ class RadioTests(unittest.TestCase):
         self.assertFalse(radio_tx.needs_chunk_retry(
             '小米录音匹配原句（相关系数 0.927，录 10.04s/原 8.04s，有声 0.74-8.16s）'
         ))
+        self.assertTrue(radio_tx.needs_chunk_retry(
+            '小米录音与原句匹配不足（相关系数 0.120，首 1.10/尾 0.00/增益 0.40，录 27.14s/原 26.00s，有声 0.58-1.02s）'
+        ))
+        self.assertFalse(radio_tx.needs_chunk_retry(
+            '小米录音与原句匹配不足（相关系数 0.531，首 0.99/尾 0.95/增益 1.90，录 27.32s/原 25.65s，有声 0.58-25.60s，内部最长静音 0.12s）'
+        ))
         self.assertFalse(radio_tx.needs_chunk_retry(None))
+
+    def test_hold_records_last_release_at_for_cooldown_overlap(self):
+        import radio_tx as tx
+        trace = tx.TxTrace(source_loss=lambda: None)
+        self.assertEqual(trace.last_release_at, 0.0)
+        original = tx.LIVE_CAPTURE_WARMUP
+        tx.LIVE_CAPTURE_WARMUP = 0.0
+        try:
+            events = []
+            tx.hold(lambda p: events.append(p), lambda: len(events) > 0, lambda: None, lambda: True, trace=trace)
+        finally:
+            tx.LIVE_CAPTURE_WARMUP = original
+        self.assertGreater(trace.last_release_at, 0.0)
