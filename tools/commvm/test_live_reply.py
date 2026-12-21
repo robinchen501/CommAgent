@@ -78,6 +78,28 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(follow(events(),digest('测试')),'完成')
         self.assertIsNone(follow(events(),digest('其他')))
 
+    def test_pack_whole_reply_across_synthesis_boundaries(self):
+        from commvm.live_reply import _pack_dot_pcm
+        durations = [1186, 1166, 1227, 1266, 1286, 1287, 1954, 1989]
+        # Synthetic speech with a 160 ms pause every two seconds.
+        parts = []
+        for i, duration in enumerate(durations):
+            phrase = bytes([i, 32]) * (184*80) + bytes(16*160)
+            parts.append((phrase*10)[:duration*160])
+        packed = _pack_dot_pcm(parts)
+        self.assertEqual(len(packed), 6)
+        self.assertEqual(b''.join(packed), b''.join(parts))
+        self.assertTrue(all(len(p) <= 22*16000 for p in packed))
+        for left, right in zip(packed, packed[1:]):
+            self.assertEqual(left[-960:] + right[:960], bytes(1920))
+
+    def test_pack_preserves_speech_without_quiet_cuts(self):
+        from commvm.live_reply import _pack_dot_pcm
+        sound = b'\x00\x80' * 8000
+        parts = [sound*12, sound*12, sound*12]
+        self.assertEqual(_pack_dot_pcm(parts), parts)
+        self.assertEqual(_pack_dot_pcm([sound*12, sound*10]), [sound*22])
+
     def test_news_audio_duration_and_lossless_pause_split(self):
         from commvm.live_reply import _bounded_dot_pcm
         sound = b'\x10\x27' * 8000

@@ -439,6 +439,54 @@ def _synth_pcm(text, plan):
     return prepare_pcm(raw)
 
 
+def _pack_dot_pcm(parts):
+    """Minimize transmissions, then balance durations, preserving every sample."""
+    if len(parts) < 2:
+        return parts
+    import numpy as np
+    pcm = b''.join(parts)
+    limit = 22 * 16000
+    if len(pcm) <= limit:
+        return [pcm]
+    # Existing synth boundaries are safe even when no internal pause qualifies.
+    cuts = {0}
+    offset = 0
+    for part in parts:
+        offset += len(part)
+        cuts.add(offset)
+    frames = np.frombuffer(pcm, '<i2', count=len(pcm)//160*80).reshape(-1, 80)
+    quiet = np.max(np.abs(frames.astype(np.int32)), axis=1) < 48
+    edges = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
+    for start, end in edges:
+        if start and end < len(quiet) and end-start >= 12:
+            cuts.add(int(start+end)*80)
+    points = sorted(cuts)
+    best = {0: (0, 0, None)}
+    for i, end in enumerate(points):
+        if not i:
+            continue
+        choices = []
+        for j in range(i-1, -1, -1):
+            start = points[j]
+            size = end-start
+            if size > limit:
+                break
+            if size >= 1600 and start in best:
+                count, cost, _ = best[start]
+                choices.append((count+1, cost+size*size, start))
+        if choices:
+            best[end] = min(choices)
+    end = len(pcm)
+    if end not in best or best[end][0] >= len(parts):
+        return parts
+    result = []
+    while end:
+        start = best[end][2]
+        result.append(pcm[start:end])
+        end = start
+    return result[::-1]
+
+
 def _quiet_split(pcm):
     """Keep every sample. Only split at an internal quiet run of at least 120 ms."""
     frames = memoryview(pcm).cast('h')
@@ -712,7 +760,7 @@ class Bridge:
                     return
                 pieces = _split_long_text(text)
                 if len(pieces) > 1:
-                    print(f'长回复已按句分为 {len(pieces)} 段（共 {len(text)} 字），先并发合成完再连播', flush=True)
+                    print(f'长回复共 {len(text)} 字 · 并发合成 {len(pieces)} 份，按实际时长安排连播', flush=True)
                     pool = ThreadPoolExecutor(max_workers=min(3, len(pieces)), thread_name_prefix='commvm-tts')
                     try:
                         futures = [pool.submit(_bounded_dot_pcm, piece, self.plan, valid) for piece in pieces]
@@ -729,7 +777,8 @@ class Bridge:
                     prepared = probe.result(timeout=15)
                     if not valid():
                         return
-                    payload = all_pcms
+                    payload = _pack_dot_pcm(all_pcms)
+                    print(f'Dot 合成 {len(all_pcms)} 份 · 连播 {len(payload)} 段', flush=True)
                 else:
                     first_pcm = _bounded_dot_pcm(text, self.plan, valid)
                     if not first_pcm or not valid():
