@@ -146,6 +146,34 @@ class RadioTests(unittest.TestCase):
         self.assertIn('最大间隔', out)
         self.assertIn('>35ms', out)
 
+    def test_exact_prefill_and_long_segment_clock_margin(self):
+        from unittest.mock import Mock, patch
+        from radio_tx import stream_packets
+        for count in (1070, 651, 551, 1090, 621, 610, 1081, 1156):
+            clock = Mock()
+            clock.now = 0.0
+            clock.monotonic.side_effect = lambda: clock.now
+            event = Mock()
+            event.is_set.return_value = False
+            event.wait.side_effect = lambda delay: setattr(clock, 'now', clock.now + delay)
+            inject = Mock()
+            sent = []
+
+            def consume(packets, timeout):
+                sent.extend(clock.now for _ in packets)
+                return Mock(done=lambda: True)
+
+            inject.future.side_effect = consume
+            with patch('radio_tx.time', clock), patch('radio_tx.threading.Event', return_value=event), patch('builtins.print'):
+                stream_packets(inject, bytes(count * 320), bytes, lambda: True)
+            self.assertEqual(len(sent), count)
+            self.assertEqual(sent[:8], [0.0] * 8)
+            for i in range(8, count):
+                self.assertAlmostEqual(sent[i] - sent[i-1], .0199)
+                # 300ms ring, fastest consumption before arrival and slowest after.
+                self.assertGreater(i * .020 - sent[i] * 1.01, .020)
+                self.assertLess((i + 1) * .020 - sent[i], .280)
+
     def test_capture_guard(self):
         import numpy as np
         from radio_tx import verify_capture

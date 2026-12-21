@@ -590,9 +590,8 @@ def stream_packets(inject, data, make_packet, valid):
     cancelled = threading.Event()
     # Android Emulator injectAudio uses a 300ms temporary ring buffer (emulator_controller.proto),
     # and live CommVM captures show QEMU's virtual 8kHz clock drifts between +0.0% and +1.0%
-    # vs host monotonic time. Centering prefill at 160ms (8 packets: 160ms headroom to underrun,
-    # 140ms to overflow) and pacing at 19.9ms (+0.5% midpoint) keeps the buffer strictly inside
-    # [0ms, 300ms] across the full 0.0%-1.0% drift band for 30s+ continuous long voice.
+    # vs host monotonic time. Start with 160ms and pace at the drift midpoint.
+    # The first paced packet must wait one interval after the initial burst.
     prefill_packets = 8
     pace_interval = 0.0199
     stats = {'count': 0, 'max_gap': 0.0, 'late_35ms': 0, 'elapsed': 0.0}
@@ -604,13 +603,13 @@ def stream_packets(inject, data, make_packet, valid):
             if cancelled.is_set():
                 return
             if idx >= prefill_packets:
-                due = start + (idx - prefill_packets) * pace_interval
+                due = start + (idx + 1 - prefill_packets) * pace_interval
                 wait = due - time.monotonic()
                 if wait > 0 and cancelled.wait(wait):
                     return
             yield make_packet(data[i:i+320])
             now = time.monotonic()
-            if idx > prefill_packets:
+            if idx >= prefill_packets:
                 gap = now - last_sent
                 if gap > stats['max_gap']:
                     stats['max_gap'] = gap
