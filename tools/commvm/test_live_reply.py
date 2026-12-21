@@ -87,33 +87,45 @@ class LiveTests(unittest.TestCase):
             phrase = bytes([i, 32]) * (184*80) + bytes(16*160)
             parts.append((phrase*10)[:duration*160])
         packed = _pack_dot_pcm(parts)
-        self.assertEqual(len(packed), 6)
+        self.assertEqual(len(packed), 3)
+        self.assertTrue(all(len(p) > 40*16000 for p in packed[:-1]))
         self.assertEqual(b''.join(packed), b''.join(parts))
-        self.assertTrue(all(len(p) <= 22*16000 for p in packed))
+        self.assertTrue(all(len(p) <= 42*16000 for p in packed))
         for left, right in zip(packed, packed[1:]):
             self.assertEqual(left[-960:] + right[:960], bytes(1920))
 
     def test_pack_preserves_speech_without_quiet_cuts(self):
         from commvm.live_reply import _pack_dot_pcm
         sound = b'\x00\x80' * 8000
-        parts = [sound*12, sound*12, sound*12]
+        parts = [sound*23, sound*23, sound*23]
         self.assertEqual(_pack_dot_pcm(parts), parts)
-        self.assertEqual(_pack_dot_pcm([sound*12, sound*10]), [sound*22])
+        self.assertEqual(_pack_dot_pcm([sound*20, sound*22]), [sound*42])
 
     def test_news_audio_duration_and_lossless_pause_split(self):
         from commvm.live_reply import _bounded_dot_pcm
         sound = b'\x10\x27' * 8000
-        original = sound*13 + bytes(3200) + sound*12
+        original = sound*24 + bytes(3200) + sound*23
         with patch('commvm.live_reply._synth_pcm', return_value=original) as synth:
             chunks = _bounded_dot_pcm('新闻', self.plan, lambda: True)
             self.assertEqual(len(chunks), 2)
             self.assertEqual(b''.join(chunks), original)
-            self.assertLessEqual(max(map(len, chunks)), 22*16000)
+            self.assertLessEqual(max(map(len, chunks)), 42*16000)
             synth.assert_called_once()
-        with patch('commvm.live_reply._synth_pcm', side_effect=[sound*25, sound*12, sound*13]) as synth:
+        with patch('commvm.live_reply._synth_pcm', side_effect=[sound*47, sound*23, sound*24]) as synth:
             chunks = _bounded_dot_pcm('第一句。第二句。', self.plan, lambda: True)
             self.assertEqual([c.args[0] for c in synth.call_args_list][1:], ['第一句。', '第二句。'])
-            self.assertEqual(chunks, [sound*12, sound*13])
+            self.assertEqual(chunks, [sound*23, sound*24])
+
+    def test_long_capture_failure_never_replays_or_continues(self):
+        self.bridge.group = 'A'
+        audio = bytes(42*16000)
+        self.bridge.ready = (lambda: True, lambda: None, [audio, b'b'], None)
+        with patch('commvm.live_reply.controller'), patch(
+                'commvm.live_reply.transmit', return_value='小米录音近静音') as tx:
+            self.assertTrue(self.bridge.busy('A'))
+            self.bridge.worker.join(2)
+            tx.assert_called_once()
+            self.assertIs(tx.call_args.args[2], audio)
 
     def test_two_segments_one_connection_and_no_duplicate_cooldown(self):
         self.bridge.group = 'A'

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
 import threading
 import time
 from typing import Callable, NamedTuple, Optional
@@ -403,8 +404,9 @@ def routes(plan):
     return result
 
 
-# Keep continuous long voice replies at ~20-24s even for slower news/number TTS (well under QEMU's ~26s drift-free ceiling).
+# Synthesis batches are independent of the duration of a radio transmission.
 PTT_PIPELINE_CHARS = 145
+DOT_TX_LIMIT = 42 * 16000
 
 
 def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
@@ -440,12 +442,12 @@ def _synth_pcm(text, plan):
 
 
 def _pack_dot_pcm(parts):
-    """Minimize transmissions, then balance durations, preserving every sample."""
+    """Minimize turns, favor full turns over 40s, and avoid a tiny last turn."""
     if len(parts) < 2:
         return parts
     import numpy as np
     pcm = b''.join(parts)
-    limit = 22 * 16000
+    limit = DOT_TX_LIMIT
     if len(pcm) <= limit:
         return [pcm]
     # Existing synth boundaries are safe even when no internal pause qualifies.
@@ -461,7 +463,7 @@ def _pack_dot_pcm(parts):
         if start and end < len(quiet) and end-start >= 12:
             cuts.add(int(start+end)*80)
     points = sorted(cuts)
-    best = {0: (0, 0, None)}
+    best = {0: (0, 0, 0, 0, None)}
     for i, end in enumerate(points):
         if not i:
             continue
@@ -472,16 +474,19 @@ def _pack_dot_pcm(parts):
             if size > limit:
                 break
             if size >= 1600 and start in best:
-                count, cost, _ = best[start]
-                choices.append((count+1, cost+size*size, start))
+                count, short, under, cost, _ = best[start]
+                choices.append((count+1, short + (size < 12*16000),
+                                under + ((2 if start == 0 else 1)
+                                         if end != len(pcm) and size <= 40*16000 else 0),
+                                cost+size*size, start))
         if choices:
             best[end] = min(choices)
     end = len(pcm)
-    if end not in best or best[end][0] >= len(parts):
+    if end not in best:
         return parts
     result = []
     while end:
-        start = best[end][2]
+        start = best[end][-1]
         result.append(pcm[start:end])
         end = start
     return result[::-1]
@@ -506,11 +511,11 @@ def _bounded_dot_pcm(text, plan, valid):
     pcm = _synth_pcm(text, plan)
     if not pcm or len(pcm) % 2:
         raise ValueError('invalid PCM')
-    if len(pcm) <= 22 * 16000:
+    if len(pcm) <= DOT_TX_LIMIT:
         return [pcm]
     pair = _quiet_split(pcm)
-    if pair and max(map(len, pair)) <= 22 * 16000:
-        print('Dot 音频超过 22s · 已在句间静音处分段', flush=True)
+    if pair and max(map(len, pair)) <= DOT_TX_LIMIT:
+        print('Dot 音频超过 42s · 已在句间静音处分段', flush=True)
         return pair
     if len(text) < 2:
         raise ValueError('oversized TTS')
@@ -518,7 +523,7 @@ def _bounded_dot_pcm(text, plan, valid):
     cuts = [i for i in range(max(1, len(text)//3), min(len(text), 2*len(text)//3+1))
             if text[i-1] in '。！？；，、,\n ']
     cut = min(cuts, key=lambda i: abs(i-mid), default=mid)
-    print(f'Dot 合成音频 {len(pcm)/16000:.2f}s · 超过 22s，重新分段', flush=True)
+    print(f'Dot 合成音频 {len(pcm)/16000:.2f}s · 超过 42s，重新分段', flush=True)
     return [part for piece in (text[:cut].strip(), text[cut:].strip()) if piece
             for part in _bounded_dot_pcm(piece, plan, valid)]
 
@@ -786,7 +791,8 @@ class Bridge:
                     prepared = probe.result(timeout=15)
                     if not valid():
                         return
-                    payload = first_pcm[0] if len(first_pcm) == 1 else first_pcm
+                    packed = _pack_dot_pcm(first_pcm)
+                    payload = packed[0] if len(packed) == 1 else packed
                 with self.lock:
                     if epoch == self.generation and valid():
                         self.ready = valid, self.check_plan, payload, prepared
@@ -873,6 +879,12 @@ class Bridge:
                 verify_source()
                 if valid():
                     chunks = pcm if isinstance(pcm, list) else [pcm]
+                    if any(isinstance(c, (bytes, bytearray)) and len(c) > 22*16000 for c in chunks):
+                        # Keep the host awake only for the active reply, including cancellation.
+                        awake = resources.enter_context(subprocess.Popen(
+                            ['/usr/bin/caffeinate', '-i', '-w', str(os.getpid())],
+                            stdin=subprocess.DEVNULL))
+                        resources.callback(awake.terminate)
                     connection = None
                     if len(chunks) > 1 and trace is None:
                         segment = '连播建连 · '
@@ -913,12 +925,16 @@ class Bridge:
                         if connection is not None:
                             trace = TxTrace(lambda: None)
                             kwargs['connection'] = connection
+                        if connection is not None or len(chunk) > 22*16000:
                             print(segment + f'准备发射 {len(chunk)/16000:.2f}s', flush=True)
                         if idx > 0:
                             kwargs['continuation'] = True
                         if trace:
                             kwargs['trace'] = trace
                         clip_result = transmit(self.rt, group, chunk, valid, **kwargs)
+                        if len(chunk) > 22*16000 and needs_chunk_retry(clip_result):
+                            print(segment + '长段回录异常，停止续播，不重复发射', flush=True)
+                            break
                         if needs_chunk_retry(clip_result) and valid():
                             print(f'第 {idx + 1} 段录音异常，自动补发一次', flush=True)
                             since_release = (
