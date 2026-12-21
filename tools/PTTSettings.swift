@@ -3127,7 +3127,15 @@ final class TestSession: ObservableObject {
         savedDraft = bodyExists ? expected : nil
         guard await removeEnding(range, from: original, target: target) else {
             guard !Task.isCancelled, !stopping else { return }
-            if bodyExists, target.isFocused,
+            // A web editor can expose the literal backspace as its entire value.
+            // Restore only this exact failed edit; never retry Enter or Backspace.
+            if bodyExists, !manualDotRunning, target.targetApp?.isCodex == true,
+               target.isFocused, target.liveText == "\u{08}",
+               let caret = target.selection, caret.location == 1, caret.length == 0,
+               await target.restoreDraft(expected, replacing: "\u{08}"),
+               target.isFocused, target.liveText == expected {
+                status = "退格异常 · 已恢复正文，未发送"
+            } else if bodyExists, target.isFocused,
                target.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true,
                await target.restoreEmptyDraft(expected) {
                 status = "已恢复正文 · 未发送"
@@ -3294,9 +3302,7 @@ final class TestSession: ObservableObject {
                 guard target.isFocused, textMatchesBefore,
                       let caret = verifiedCaret,
                       caret.length == 0, caret.location == location, !stopping, !Task.isCancelled else {
-                    let observedCaret = target.selection.map { "\($0.location)+\($0.length)" } ?? "nil"
-                    log(manualDotRunning ? "退格校验中断 · 草稿未通过核对"
-                        : "退格校验中断：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
+                    log("退格校验中断 · 草稿未通过核对")
                     return false
                 }
                 let length = character.utf16.count
@@ -3317,9 +3323,7 @@ final class TestSession: ObservableObject {
                     synced = await waitForEditorText(current, caretLocation: location, target: target)
                 }
                 if !synced {
-                    let observedCaret = target.selection.map { "\($0.location)+\($0.length)" } ?? "nil"
-                    log(manualDotRunning ? "退格后未同步 · 草稿未通过核对"
-                        : "退格后未同步：期望 \(current.debugDescription) 光标 \(location)+0，实际 \(target.liveText.debugDescription) 光标 \(observedCaret)")
+                    log(target.liveText == "\u{08}" ? "退格异常 · 输入框仅含控制字符" : "退格后未同步 · 草稿未通过核对")
                     return false
                 }
             }
