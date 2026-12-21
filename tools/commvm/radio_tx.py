@@ -1,5 +1,5 @@
 """Single-shot CommVM transport. No retries, no host audio output."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -111,6 +111,13 @@ class TxTrace:
         if self.release_requested:
             parts.append('松键请求已应答' if self.release_ack else '已请求松键，未确认')
         parts.append(error_class(exc))
+        try:
+            code = exc.code().name
+            if code in ('DEADLINE_EXCEEDED', 'UNAVAILABLE', 'CANCELLED', 'INTERNAL',
+                        'RESOURCE_EXHAUSTED', 'UNKNOWN', 'UNAUTHENTICATED', 'INVALID_ARGUMENT'):
+                parts.append('gRPC ' + code)
+        except Exception:
+            pass
         return ' · '.join(parts)
 
 
@@ -340,7 +347,7 @@ def padded_audio(pcm, *, local_capture=False, continuation=False):
 
 
 @contextmanager
-def transport(rt, valid):
+def transport(rt, valid, connection=None):
     lab = rt/'voice-lab'
     # Bind the exact isolated instance, never auto-pick the first connected device.
     profile = lab/'tx-profile'
@@ -352,7 +359,7 @@ def transport(rt, valid):
         raise ValueError('wrong AVD')
     if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
-    with controller(rt) as (stub, pb):
+    with (controller(rt) if connection is None else nullcontext(connection)) as (stub, pb):
         def inject(pcm, *, local_capture=False, continuation=False):
             data = padded_audio(pcm, local_capture=local_capture, continuation=continuation)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
@@ -406,14 +413,15 @@ def prepare_turn(rt, group, valid):
         return (rt, group, valid, xy, time.monotonic())
 
 
-def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=True, continuation=False):
+def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=True, continuation=False, connection=None):
     if trace:
         trace.stage = TxStage.PCM
     if not 1600 <= len(pcm) <= 55*16000 or len(pcm)%2:
         raise ValueError('invalid PCM')
     if trace:
         trace.stage = TxStage.TRANSPORT
-    with transport(rt, valid) as (profile, command, adb, inject, idle, stub, pb):
+    channel_scope = transport(rt, valid) if connection is None else transport(rt, valid, connection)
+    with channel_scope as (profile, command, adb, inject, idle, stub, pb):
         if trace:
             trace.stage = TxStage.TURN
         if prepared is not None:
@@ -620,7 +628,11 @@ def stream_packets(inject, data, make_packet, valid):
             if not valid():
                 raise RuntimeError('stopped')
             time.sleep(.03)
-        call.result()
+        try:
+            call.result()
+        except Exception:
+            print(f"注入异常 · 已提交 {stats['count']}/{len(data)//320} 包 · 未确认接收", flush=True)
+            raise
         if len(data) >= 16000 and stats['count'] > 0:
             expected = len(data) / 16000
             print(

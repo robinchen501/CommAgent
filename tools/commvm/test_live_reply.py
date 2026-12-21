@@ -77,6 +77,65 @@ class LiveTests(unittest.TestCase):
     def test_matching(self):
         self.assertEqual(follow(events(),digest('测试')),'完成')
         self.assertIsNone(follow(events(),digest('其他')))
+
+    def test_news_audio_duration_and_lossless_pause_split(self):
+        from commvm.live_reply import _bounded_dot_pcm
+        sound = b'\x10\x27' * 8000
+        original = sound*13 + bytes(3200) + sound*12
+        with patch('commvm.live_reply._synth_pcm', return_value=original) as synth:
+            chunks = _bounded_dot_pcm('新闻', self.plan, lambda: True)
+            self.assertEqual(len(chunks), 2)
+            self.assertEqual(b''.join(chunks), original)
+            self.assertLessEqual(max(map(len, chunks)), 22*16000)
+            synth.assert_called_once()
+        with patch('commvm.live_reply._synth_pcm', side_effect=[sound*25, sound*12, sound*13]) as synth:
+            chunks = _bounded_dot_pcm('第一句。第二句。', self.plan, lambda: True)
+            self.assertEqual([c.args[0] for c in synth.call_args_list][1:], ['第一句。', '第二句。'])
+            self.assertEqual(chunks, [sound*12, sound*13])
+
+    def test_two_segments_one_connection_and_no_duplicate_cooldown(self):
+        self.bridge.group = 'A'
+        self.bridge.ready = (lambda: True, lambda: None, [b'a', b'b'], None)
+        def send(*args, **kwargs):
+            kwargs['trace'].last_release_at = time.monotonic() - 1.6
+            return '小米录音与原句匹配不足（相关系数 0.779，首 1.03/尾 1.08）'
+        with patch('commvm.live_reply.controller') as conn, patch('commvm.live_reply.transmit', side_effect=send) as tx, patch('commvm.live_reply.time.sleep') as sleep:
+            self.assertTrue(self.bridge.busy('A'))
+            self.bridge.worker.join(2)
+            self.assertEqual([c.args[2] for c in tx.call_args_list], [b'a', b'b'])
+            self.assertTrue(tx.call_args.kwargs['continuation'])
+            conn.assert_called_once()
+            self.assertIs(tx.call_args_list[0].kwargs['connection'], tx.call_args.kwargs['connection'])
+            sleep.assert_not_called()
+            conn.return_value.__exit__.assert_called_once()
+
+    def test_second_segment_rpc_failure_is_scoped_and_not_replayed(self):
+        from commvm.radio_tx import TxStage
+        class BrokenCall(Exception):
+            def code(self):
+                return type('Code', (), {'name': 'DEADLINE_EXCEEDED'})
+        self.bridge.group = 'A'
+        self.bridge.ready = (lambda: True, lambda: None, [b'a', b'b', b'c'], None)
+        def send(*args, **kwargs):
+            trace = kwargs['trace']
+            if args[2] == b'a':
+                trace.last_release_at = time.monotonic() - 2
+                return '正常'
+            trace.stage = TxStage.INJECT
+            trace.audio_requested = True
+            raise BrokenCall('private details')
+        with patch('commvm.live_reply.controller') as conn, patch('commvm.live_reply.transmit', side_effect=send) as tx, patch('builtins.print') as log:
+            self.assertTrue(self.bridge.busy('A'))
+            self.bridge.worker.join(2)
+            self.assertEqual([c.args[2] for c in tx.call_args_list], [b'a', b'b'])
+            line = log.call_args.args[0]
+            self.assertIn('第 2/3 段', line)
+            self.assertIn('DEADLINE_EXCEEDED', line)
+            self.assertIn('注入', line)
+            self.assertNotIn('private details', line)
+            conn.return_value.__exit__.assert_called_once()
+
+    def test_matching_invalid_events(self):
         for rows in (events()[:-1],events()[:2]+events(),events()[:3]+events()[4:]):
             self.assertIsNone(follow(rows,digest('测试')))
         rows = events()

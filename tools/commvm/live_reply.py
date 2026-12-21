@@ -1,5 +1,6 @@
 """Opt-in group replies. Bind a fresh press, client, chat and final answer; never persist text."""
 import base64
+from contextlib import ExitStack
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 import hashlib
@@ -14,7 +15,7 @@ import time
 from typing import Callable, NamedTuple, Optional
 from uuid import UUID
 
-from .radio_tx import error_detail, needs_chunk_retry, transmit, prepare_turn
+from .radio_tx import TxTrace, controller, error_detail, needs_chunk_retry, transmit, prepare_turn
 from .reply_gain import prepare_pcm, soften_pauses
 from .reply_queue import ALL_VOICES, replies, render
 
@@ -438,6 +439,42 @@ def _synth_pcm(text, plan):
     return prepare_pcm(raw)
 
 
+def _quiet_split(pcm):
+    """Keep every sample. Only split at an internal quiet run of at least 120 ms."""
+    frames = memoryview(pcm).cast('h')
+    count = len(frames) // 160
+    mid = count // 2
+    for offset in range(count // 6):
+        for center in (mid-offset, mid+offset):
+            if all(abs(v) < 48 for v in frames[(center-3)*160:(center+3)*160]):
+                return [pcm[:center*320], pcm[center*320:]]
+    return None
+
+
+def _bounded_dot_pcm(text, plan, valid):
+    """Measure 8 kHz mono PCM before keying. Split text, never cut a spoken sample."""
+    if not valid():
+        raise RuntimeError('stopped')
+    pcm = _synth_pcm(text, plan)
+    if not pcm or len(pcm) % 2:
+        raise ValueError('invalid PCM')
+    if len(pcm) <= 22 * 16000:
+        return [pcm]
+    pair = _quiet_split(pcm)
+    if pair and max(map(len, pair)) <= 22 * 16000:
+        print('Dot 音频超过 22s · 已在句间静音处分段', flush=True)
+        return pair
+    if len(text) < 2:
+        raise ValueError('oversized TTS')
+    mid = len(text) // 2
+    cuts = [i for i in range(max(1, len(text)//3), min(len(text), 2*len(text)//3+1))
+            if text[i-1] in '。！？；，、,\n ']
+    cut = min(cuts, key=lambda i: abs(i-mid), default=mid)
+    print(f'Dot 合成音频 {len(pcm)/16000:.2f}s · 超过 22s，重新分段', flush=True)
+    return [part for piece in (text[:cut].strip(), text[cut:].strip()) if piece
+            for part in _bounded_dot_pcm(piece, plan, valid)]
+
+
 class Bridge:
     def __init__(self, rt, stop, monitor, plan, fingerprint=None):
         self.rt, self.stop, self.monitor = rt, stop, monitor
@@ -678,15 +715,15 @@ class Bridge:
                     print(f'长回复已按句分为 {len(pieces)} 段（共 {len(text)} 字），先并发合成完再连播', flush=True)
                     pool = ThreadPoolExecutor(max_workers=min(3, len(pieces)), thread_name_prefix='commvm-tts')
                     try:
-                        futures = [pool.submit(_synth_pcm, piece, self.plan) for piece in pieces]
+                        futures = [pool.submit(_bounded_dot_pcm, piece, self.plan, valid) for piece in pieces]
                         all_pcms = []
                         for fut in futures:
                             if not valid():
                                 return
-                            piece_pcm = fut.result(timeout=25)
+                            piece_pcm = fut.result(timeout=75)
                             if not piece_pcm or not valid():
                                 return
-                            all_pcms.append(piece_pcm)
+                            all_pcms.extend(piece_pcm)
                     finally:
                         pool.shutdown(wait=False)
                     prepared = probe.result(timeout=15)
@@ -694,13 +731,13 @@ class Bridge:
                         return
                     payload = all_pcms
                 else:
-                    first_pcm = _synth_pcm(text, self.plan)
+                    first_pcm = _bounded_dot_pcm(text, self.plan, valid)
                     if not first_pcm or not valid():
                         return
                     prepared = probe.result(timeout=15)
                     if not valid():
                         return
-                    payload = first_pcm
+                    payload = first_pcm[0] if len(first_pcm) == 1 else first_pcm
                 with self.lock:
                     if epoch == self.generation and valid():
                         self.ready = valid, self.check_plan, payload, prepared
@@ -780,13 +817,21 @@ class Bridge:
 
         def send():
             trace = None
+            resources = ExitStack()
+            segment = ''
             try:
                 trace = self.tx_trace(valid)
                 verify_source()
                 if valid():
                     chunks = pcm if isinstance(pcm, list) else [pcm]
+                    connection = None
+                    if len(chunks) > 1 and trace is None:
+                        segment = '连播建连 · '
+                        connection = resources.enter_context(controller(self.rt))
                     for idx, item in enumerate(chunks):
+                        segment = f'第 {idx+1}/{len(chunks)} 段 · '
                         if not valid():
+                            print(segment + '来源已失效，停止续播', flush=True)
                             break
                         if idx > 0:
                             # Overlap verify_clip with the 0.85s ALSA teardown cooldown so
@@ -799,9 +844,11 @@ class Bridge:
                             if cooldown_left > 0:
                                 time.sleep(cooldown_left)
                             if not valid():
+                                print(segment + '冷却期间来源失效，停止续播', flush=True)
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=45)
                         if not chunk or not valid():
+                            print(segment + '音频为空或来源失效，停止续播', flush=True)
                             break
                         # Keep long multi-chunk playback (e.g. 500-1000 chars) from hitting the initial 120s reply-wait deadline mid-sentence.
                         if hasattr(self, 'deadline'):
@@ -814,6 +861,10 @@ class Bridge:
                         else:
                             cur_prepared = None
                         kwargs = {'prepared': cur_prepared}
+                        if connection is not None:
+                            trace = TxTrace(lambda: None)
+                            kwargs['connection'] = connection
+                            print(segment + f'准备发射 {len(chunk)/16000:.2f}s', flush=True)
                         if idx > 0:
                             kwargs['continuation'] = True
                         if trace:
@@ -836,6 +887,9 @@ class Bridge:
                                     if isinstance(prepared, tuple) and len(prepared) == 5 else None
                                 )
                                 retry_kwargs = {'prepared': retry_prepared, 'continuation': idx > 0}
+                                if connection is not None:
+                                    retry_kwargs['connection'] = connection
+                                    trace = TxTrace(lambda: None)
                                 if trace:
                                     retry_kwargs['trace'] = trace
                                 transmit(self.rt, group, chunk, valid, **retry_kwargs)
@@ -843,9 +897,10 @@ class Bridge:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
             except Exception as exc:
                 detail = trace.failure(exc) if trace else type(exc).__name__
-                print('回传中止 · 不重发 · '+detail, flush=True)
+                print('回传中止 · 不重发 · '+segment+detail, flush=True)
             finally:
                 self.until = time.monotonic()+.8
+                resources.close()
 
         self.until = float('inf')
         self.worker = threading.Thread(target=send, daemon=True)
