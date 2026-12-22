@@ -116,6 +116,15 @@ class LiveTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in synth.call_args_list][1:], ['第一句。', '第二句。'])
             self.assertEqual(chunks, [sound*23, sound*24])
 
+    def test_short_capture_failure_does_not_repeat(self):
+        self.bridge.group = 'A'
+        self.bridge.ready = (lambda: True, lambda: None, bytes(1443*160), None)
+        failure = '小米录音与原句匹配不足（相关系数 0.314，首 0.54/尾 0.00）'
+        with patch('commvm.live_reply.transmit', return_value=failure) as tx:
+            self.assertTrue(self.bridge.busy('A'))
+            self.bridge.worker.join(3)
+            tx.assert_called_once()
+
     def test_long_capture_failure_never_replays_or_continues(self):
         self.bridge.group = 'A'
         audio = bytes(42*16000)

@@ -3,6 +3,18 @@ from radio_tx import button, hold
 
 
 class RadioTests(unittest.TestCase):
+    def test_hal_error_burst_only(self):
+        import threading
+        from radio_tx import watch_capture_errors
+        failed = threading.Event()
+        error = b"pcm_readi failed with I/O error"
+        watch_capture_errors([error]*4, failed, iter([0., 1., 2., 3.]).__next__)
+        self.assertFalse(failed.is_set())
+        watch_capture_errors([b'other']*10+[error]*3, failed)
+        self.assertFalse(failed.is_set())
+        watch_capture_errors([error]*4, failed, iter([0., .11, .22, .33]).__next__)
+        self.assertTrue(failed.is_set())
+
     def test_ready(self):
         edges = []
         states = iter([False, False, True, True])
@@ -200,7 +212,7 @@ class RadioTests(unittest.TestCase):
         import radio_tx
         modules = {name:MagicMock() for name in ('grpc','emulator_controller_pb2','emulator_controller_pb2_grpc')}
         replies = [b'CommVM', b'', b'', b'com.ifengyu.intercom.ui.talk.TalkActivity', b'']
-        with patch.dict(sys.modules,modules), patch.object(radio_tx.subprocess,'check_output',side_effect=replies), \
+        with patch.object(radio_tx,"capture_guard"), patch.dict(sys.modules,modules), patch.object(radio_tx.subprocess,'check_output',side_effect=replies), \
                 patch.object(radio_tx,'button',return_value=(12,34)), patch.object(radio_tx,'isolated_music',return_value=True), \
                 patch.object(radio_tx,'preflight',side_effect=ValueError('silent probe')), patch.object(radio_tx,'hold') as hold:
             with self.assertRaisesRegex(ValueError,'silent probe'):

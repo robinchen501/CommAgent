@@ -30,6 +30,8 @@ class TxStage(Enum):
 # Allowlist program-defined causes only. Never print tool output, user text,
 # device identifiers, group/chat names, exception payloads, or file paths.
 _TX_REASONS = {
+    (RuntimeError, 'capture I/O failure'): '模拟器录音驱动断流',
+    (RuntimeError, 'capture monitor unavailable'): '录音驱动监测中断',
     (RuntimeError, 'different turn'): '原回传凭证已失效',
     (RuntimeError, 'busy or cancelled'): '录音已占用或本轮已取消',
     (RuntimeError, 'recording not confirmed'): '未能持续确认录音',
@@ -346,6 +348,45 @@ def padded_audio(pcm, *, local_capture=False, continuation=False):
     return data + bytes(-len(data)%320)
 
 
+def watch_capture_errors(lines, failed, clock=time.monotonic):
+    # -T 1 can return a stale line. Require a sustained fault during this stream.
+    recent = []
+    for line in lines:
+        if b"pcm_readi failed" not in line or b"I/O error" not in line:
+            continue
+        now = clock()
+        recent = [t for t in recent if now - t <= .8]
+        recent.append(now)
+        if len(recent) >= 4:
+            failed.set()
+            return
+
+
+@contextmanager
+def capture_guard(command, valid):
+    failed = threading.Event()
+    with subprocess.Popen(command + ['logcat', '-T', '1', '-v', 'raw',
+                                     'android.hardware.audio@7.1-impl.ranchu:W', '*:S'],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        reader = threading.Thread(target=watch_capture_errors,
+                                  args=(proc.stdout, failed), daemon=True)
+        reader.start()
+        def healthy():
+            if failed.is_set():
+                print('CommVM 录音驱动连续读取失败 · 停止本次注入', flush=True)
+                raise RuntimeError('capture I/O failure')
+            if proc.poll() is not None:
+                raise RuntimeError('capture monitor unavailable')
+            return valid()
+        try:
+            yield healthy
+        finally:
+            proc.kill()
+            proc.wait()
+            reader.join(timeout=1)
+
+
 @contextmanager
 def transport(rt, valid, connection=None):
     lab = rt/'voice-lab'
@@ -359,12 +400,14 @@ def transport(rt, valid, connection=None):
         raise ValueError('wrong AVD')
     if not isolated_music(adb('shell','dumpsys audio')):
         raise ValueError('media not muted')
-    with (controller(rt) if connection is None else nullcontext(connection)) as (stub, pb):
+    # Start logcat before opening any recording. Never fork during audio startup.
+    channel = controller(rt) if connection is None else nullcontext(connection)
+    with channel as (stub, pb), capture_guard(command, valid) as healthy:
         def inject(pcm, *, local_capture=False, continuation=False):
             data = padded_audio(pcm, local_capture=local_capture, continuation=continuation)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
             stream_packets(stub.injectAudio, data,
-                           lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), valid)
+                           lambda chunk: pb.AudioPacket(format=fmt,audio=chunk), healthy)
         def idle():
             if not valid():
                 return False
@@ -399,11 +442,11 @@ def prepare_turn(rt, group, valid):
             try:
                 preflight(profile, command, adb, inject, idle, report=report)
                 break
-            except ValueError as exc:
-                if (attempt == 0 and str(exc) == 'weak or mismatched probe'
+            except (RuntimeError, ValueError) as exc:
+                if (attempt == 0 and str(exc) in ('weak or mismatched probe', 'silent probe')
                         and valid()):
                     print(
-                        f"Dot 本地自检波动（corr={report.get('correlation', 0):.2f} "
+                        f"本地自检波动（corr={report.get('correlation', 0):.2f} "
                         f"head={report.get('head_ratio', 0):.2f} tail={report.get('tail_ratio', 0):.2f}）· 重测一次",
                         flush=True,
                     )

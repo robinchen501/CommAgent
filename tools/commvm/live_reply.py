@@ -932,32 +932,9 @@ class Bridge:
                         if trace:
                             kwargs['trace'] = trace
                         clip_result = transmit(self.rt, group, chunk, valid, **kwargs)
-                        if len(chunk) > 22*16000 and needs_chunk_retry(clip_result):
-                            print(segment + '长段回录异常，停止续播，不重复发射', flush=True)
+                        if needs_chunk_retry(clip_result):
+                            print(segment + '回录断流，停止续播，不重复发射', flush=True)
                             break
-                        if needs_chunk_retry(clip_result) and valid():
-                            print(f'第 {idx + 1} 段录音异常，自动补发一次', flush=True)
-                            since_release = (
-                                time.monotonic() - trace.last_release_at
-                                if (trace and trace.last_release_at > 0) else 0.0
-                            )
-                            retry_wait = max(0.0, 1.0 - since_release)
-                            if retry_wait > 0:
-                                time.sleep(retry_wait)
-                            if valid():
-                                if hasattr(self, 'deadline'):
-                                    self.deadline = max(self.deadline, time.monotonic() + len(chunk) / 16000 + 25)
-                                retry_prepared = (
-                                    prepared[:4] + (time.monotonic(),)
-                                    if isinstance(prepared, tuple) and len(prepared) == 5 else None
-                                )
-                                retry_kwargs = {'prepared': retry_prepared, 'continuation': idx > 0}
-                                if connection is not None:
-                                    retry_kwargs['connection'] = connection
-                                    trace = TxTrace(lambda: None)
-                                if trace:
-                                    retry_kwargs['trace'] = trace
-                                transmit(self.rt, group, chunk, valid, **retry_kwargs)
                 elif trace:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
             except Exception as exc:
