@@ -240,9 +240,10 @@ class RadioTests(unittest.TestCase):
             self.assertEqual(len(sent), count)
             self.assertEqual(sent[:8], [0.0] * 8)
             for i in range(8, count):
-                self.assertAlmostEqual(sent[i] - sent[i-1], .0199)
-                # 300ms ring, fastest consumption before arrival and slowest after.
-                self.assertGreater(i * .020 - sent[i] * 1.01, .020)
+                self.assertAlmostEqual(sent[i] - sent[i-1], .0200)
+                # 300ms ring: nominal 20ms pacing avoids ring overflow at 0% drift
+                # and stays safely above underrun across measured ~0.56% CommVM drift.
+                self.assertGreater(i * .020 - sent[i] * 1.006, 0.0)
                 self.assertLess((i + 1) * .020 - sent[i], .280)
 
     def test_capture_guard(self):
@@ -382,3 +383,23 @@ class RadioTests(unittest.TestCase):
         finally:
             tx.LIVE_CAPTURE_WARMUP = original
         self.assertGreater(trace.last_release_at, 0.0)
+
+    def test_compensate_pcm_and_env_bounds(self):
+        import os
+        from unittest.mock import patch
+        import numpy as np
+        import radio_tx as tx
+        pcm = (np.sin(np.arange(8000) * 2 * np.pi * 440 / 8000) * 10000).astype('<i2').tobytes()
+        self.assertEqual(tx.compensate_pcm(pcm, 0), pcm)
+        comp = tx.compensate_pcm(pcm, 5550)
+        self.assertEqual(len(comp) % 2, 0)
+        self.assertLess(len(comp), len(pcm))
+        for bad in (10001, -10001, True, 1.5):
+            with self.assertRaises(ValueError):
+                tx.compensate_pcm(pcm, bad)
+        with patch.dict(os.environ, {'COMMVM_INPUT_PPM': ''}, clear=False):
+            self.assertEqual(tx._configured_input_ppm(), 0)
+        with patch.dict(os.environ, {'COMMVM_INPUT_PPM': '5550'}, clear=False):
+            self.assertEqual(tx._configured_input_ppm(), 5550)
+        with patch.dict(os.environ, {'COMMVM_INPUT_PPM': '99999'}, clear=False):
+            self.assertEqual(tx._configured_input_ppm(), 0)

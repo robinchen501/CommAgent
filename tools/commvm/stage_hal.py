@@ -11,14 +11,17 @@ from image_abi import partition, HAL, ALSA, abi, compare, artifact
 def _patch_multiplier(f, region, multiplier):
     if multiplier not in (1, 2, 4):
         raise ValueError('unsupported tinyalsa period_size_multiplier')
-    if multiplier == 1:
-        return
+    region.seek(0)
     fs = ExtFS(region)
     node = fs.get('/build.prop')
     data = node.open().read()
-    old = b'ro.hardware.audio.tinyalsa.period_size_multiplier=1'
     new = f'ro.hardware.audio.tinyalsa.period_size_multiplier={multiplier}'.encode('ascii')
-    if old not in data:
+    if new in data:
+        return
+    old = next((f'ro.hardware.audio.tinyalsa.period_size_multiplier={v}'.encode('ascii')
+                for v in (1, 2, 4)
+                if f'ro.hardware.audio.tinyalsa.period_size_multiplier={v}'.encode('ascii') in data), None)
+    if old is None:
         raise ValueError('tinyalsa period_size_multiplier property not found')
     patched = data.replace(old, new, 1)
     if len(patched) != len(data):
@@ -37,6 +40,7 @@ def _patch_multiplier(f, region, multiplier):
                 image[start:stop] = chunk
             cursor += size
         image.flush()
+    region.seek(0)
     if new not in ExtFS(region).get('/build.prop').open().read():
         raise ValueError('build.prop readback failed')
 

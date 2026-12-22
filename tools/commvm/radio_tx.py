@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -332,6 +333,32 @@ def controller(rt):
         yield stub, pb
 
 
+def compensate_pcm(pcm, ppm=0):
+    """Precompensate 8 kHz S16LE input PCM for measured linear clock drift only."""
+    if isinstance(ppm, bool) or not isinstance(ppm, int) or abs(ppm) > 10000:
+        raise ValueError('expected signed clock error within one percent')
+    if not ppm or not pcm:
+        return pcm
+    if len(pcm) % 2:
+        raise ValueError('invalid PCM')
+    import numpy as np
+    samples = np.frombuffer(pcm, '<i2')
+    scale = 1 + ppm / 1e6
+    positions = np.arange(round(len(samples) / scale)) * scale
+    return np.rint(np.interp(positions, np.arange(len(samples)), samples)).astype('<i2').tobytes()
+
+
+def _configured_input_ppm():
+    raw = os.environ.get('COMMVM_INPUT_PPM', '').strip()
+    if not raw:
+        return 0
+    try:
+        ppm = int(raw)
+    except ValueError:
+        return 0
+    return ppm if abs(ppm) <= 10000 else 0
+
+
 def padded_audio(pcm, *, local_capture=False, continuation=False):
     # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
     # reference. Reserve margin for capture warmup, state checks and gRPC drain.
@@ -418,6 +445,10 @@ def transport(rt, valid, connection=None, *, probe_sender=None):
                 if not local_capture or continuation:
                     raise ValueError('local probe only')
                 return probe_sender(stub, pb, pcm, healthy)
+            if not local_capture:
+                ppm = _configured_input_ppm()
+                if ppm:
+                    pcm = compensate_pcm(pcm, ppm)
             data = padded_audio(pcm, local_capture=local_capture, continuation=continuation)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
             stream_packets(stub.injectAudio, data,
@@ -722,7 +753,7 @@ def stream_packets(inject, data, make_packet, valid):
     # vs host monotonic time. Start with 160ms and pace at the drift midpoint.
     # The first paced packet must wait one interval after the initial burst.
     prefill_packets = 8
-    pace_interval = 0.0199
+    pace_interval = 0.0200
     stats = {'count': 0, 'max_gap': 0.0, 'late_35ms': 0, 'elapsed': 0.0}
 
     def packets():
