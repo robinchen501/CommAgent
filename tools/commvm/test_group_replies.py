@@ -268,6 +268,31 @@ class GroupReplies(unittest.TestCase):
         self.assertFalse(self.bridge.busy('A'))
         self.tx.assert_not_called()
 
+    def test_antigravity_tools_only_render_terminal_text(self):
+        self.plan['clients']['antigravity'] = dict(enabled=True, followActive=True)
+        self.load()
+        self.start('B')
+        user, final = antigravity()
+        call = dict(final, content='', tool_calls=[dict(name='search_web')])
+        result = dict(final, type='GENERIC', step_index=6, content='private result')
+        self.append(self.a, [user, call, result,
+                            dict(call, step_index=7, tool_calls=[dict(name='run_command')]),
+                            dict(result, status='RUNNING', step_index=8),
+                            dict(final, step_index=9)])
+        self.ack('antigravity')
+        self.send('B')
+        self.assertEqual([x.args[0] for x in self.render.call_args_list], ['收到'])
+
+    def test_antigravity_tools_abort_on_new_request(self):
+        self.start('B')
+        user, final = antigravity()
+        self.append(self.a, [user, dict(final, content='', tool_calls=[dict(name='search_web')]),
+                             dict(user, step_index=6), dict(final, step_index=7)])
+        self.ack('antigravity')
+        self.join()
+        self.assertFalse(self.bridge.busy('B'))
+        self.render.assert_not_called()
+
     def test_antigravity_untrusted_or_intermediate(self):
         for change in [dict(status='PENDING'), dict(step_index=6), dict(source='USER_EXPLICIT'),
                        dict(tool_calls=[{}]), dict(phase='commentary'), dict(is_final=False),

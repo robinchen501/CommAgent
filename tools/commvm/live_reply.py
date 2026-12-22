@@ -254,7 +254,7 @@ def recent_antigravity_sources(limit=8):
     return result
 
 
-def follow_antigravity_auto(cursors, valid, expected, deadline):
+def follow_antigravity_auto(cursors, valid, expected, deadline, submitted_at):
     """Locate whichever local Antigravity transcript receives the exact submitted USER_INPUT."""
     root = Path.home()/'.gemini'/'antigravity'/'brain'
     tracked = {p: c.position for p, c in cursors.items()}
@@ -290,8 +290,17 @@ def follow_antigravity_auto(cursors, valid, expected, deadline):
                                 r'<USER_REQUEST>(.*?)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>)?\s*',
                                 row.get('content', ''), re.DOTALL)
                             if match and digest(match[1]) == expected:
+                                if path not in cursors:
+                                    stamp = row.get('created_at')
+                                    if not isinstance(stamp, str) or not stamp.endswith('Z'):
+                                        continue
+                                    created = datetime.fromisoformat(stamp[:-1] + '+00:00').timestamp()
+                                    if not int(submitted_at) - 1 <= created <= submitted_at + 30:
+                                        continue
+                                else:
+                                    cursors[path].verify_file(f)
                                 start_cur = _cursor_at(f, st, row_offset)
-                                return follow_antigravity(path, start_cur, valid, expected)
+                                return path, start_cur
             except OSError:
                 continue
         time.sleep(.2)
@@ -299,12 +308,7 @@ def follow_antigravity_auto(cursors, valid, expected, deadline):
 
 
 def follow_antigravity(path, cursor, valid, expected):
-    """Only an explicit request followed by one completed, tool-free model answer.
-
-    Do not guess the final answer to a tool run or accept a pending/rewritten step.
-    The local transcript has no Codex-style task_complete, so require its terminal
-    row to remain the unchanged end of this exact transcript before handoff.
-    """
+    """Follow contiguous model steps. Never render tool arguments or results."""
     rows = tail(path, cursor, valid)
     try:
         user = next(rows, None)
@@ -315,18 +319,45 @@ def follow_antigravity(path, cursor, valid, expected):
                              user.get('content', ''), re.DOTALL)
         if not match or digest(match[1]) != expected:
             return
-        final = next(rows, None)
-        if (not final or final.get('source') != 'MODEL' or final.get('type') != 'PLANNER_RESPONSE'
-                or final.get('status') != 'DONE' or type(final.get('step_index')) is not int
-                or final['step_index'] != user['step_index'] + 1 or final.get('tool_calls')
-                or final.get('is_final', True) is not True or final.get('phase', 'final_answer') != 'final_answer'
-                or not isinstance(final.get('content'), str) or not final['content'].strip()):
+        seen = [user]
+        pending = 0
+        for step in range(1, 129):
+            final = next(rows, None)
+            if (not final or final.get('source') != 'MODEL'
+                    or type(final.get('step_index')) is not int
+                    or final['step_index'] != user['step_index'] + step):
+                return
+            seen.append(final)
+            if pending:
+                if (final.get('type') != 'GENERIC' or final.get('tool_calls')
+                        or final.get('status') not in ('DONE', 'RUNNING')):
+                    return
+                pending -= 1
+                continue
+            if final.get('type') != 'PLANNER_RESPONSE' or final.get('status') != 'DONE':
+                return
+            calls = final.get('tool_calls')
+            if calls:
+                if (not isinstance(calls, list) or final.get('content')
+                        or not all(isinstance(c, dict) and isinstance(c.get('name'), str)
+                                   and c['name'] for c in calls)):
+                    return
+                if step == 1:
+                    print('反重力正在调用工具 · 等待本轮最终正文', flush=True)
+                pending = len(calls)
+                continue
+            if (final.get('is_final', True) is not True
+                    or final.get('phase', 'final_answer') != 'final_answer'
+                    or not isinstance(final.get('content'), str) or not final['content'].strip()):
+                return
+            break
+        else:
             return
-        # A transcript update with another step is ambiguous even if it arrived in one write.
         snapshot = Cursor.at_end(path)
         with path.open('rb') as f:
+            cursor.verify_file(f)
             f.seek(cursor.position)
-            if ([json.loads(f.readline(2**22)) for _ in range(2)] != [user, final]
+            if (any(json.loads(f.readline(2**22)) != row for row in seen)
                     or f.tell() != snapshot.position):
                 return
         for _ in range(4):
@@ -678,6 +709,7 @@ class Bridge:
         path, cursor = (None, self.codex_auto_cursors or {}) if codex_auto else source
         print(f'回传等待 · {client} 已锁定本轮聊天', flush=True)
         submitted = time.monotonic()
+        submitted_wall = time.time()
         self.deadline = submitted + 180
         confirmation_deadline = submitted + CONFIRM_WINDOW
 
@@ -688,6 +720,7 @@ class Bridge:
         def wait():
             try:
                 snapshot = None
+                matched_path, matched_cursor = path, cursor
                 if client == 'codex':
                     if codex_auto:
                         answer = follow_codex_auto(cursor, valid, fingerprint, confirmation_deadline,
@@ -697,9 +730,13 @@ class Bridge:
                                         fingerprint, submitted_at=sent_at, accepted=confirmed)
                 else:
                     if path is None:
-                        answer, snapshot = follow_antigravity_auto(cursor, valid, fingerprint, confirmation_deadline) or (None, None)
-                    else:
-                        answer, snapshot = follow_antigravity(path, cursor, valid, fingerprint) or (None, None)
+                        match = follow_antigravity_auto(cursor, valid, fingerprint, submitted + 30, submitted_wall)
+                        if not match:
+                            print('反重力未确认本轮输入或已取消 · 不回传', flush=True)
+                            return
+                        matched_path, matched_cursor = match
+                    answer, snapshot = follow_antigravity(
+                        matched_path, matched_cursor, valid, fingerprint) or (None, None)
                 if not answer or not valid():
                     print('回传跳过 · 对话未匹配或已取消', flush=True)
                     return
@@ -720,9 +757,9 @@ class Bridge:
 
                 def verify_source():
                     self.check_plan()
-                    if path is not None:
-                        cursor.verify(path)
-                        if snapshot and Cursor.at_end(path) != snapshot:
+                    if matched_path is not None:
+                        matched_cursor.verify(matched_path)
+                        if snapshot and Cursor.at_end(matched_path) != snapshot:
                             raise ValueError('ambiguous reply')
 
                 with self.lock:
