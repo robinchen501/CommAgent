@@ -55,7 +55,7 @@ int main() {
         subprocess.run(['clang++','-target','aarch64-linux-android35','-std=c++17','-x','c++','-','-c','-o',str(exe)+'.o'],input=code,text=True,check=True)
         subprocess.run(['file',str(exe)+'.o'],check=True)
         patch = []
-        for name in ('primary_device.cpp','talsa.cpp'):
+        for name in ('primary_device.cpp','talsa.cpp','device_port_source.cpp'):
             path='device/generic/goldfish/audio/'+name
             patch.extend(difflib.unified_diff((src/name).read_text().splitlines(True),
                 (candidate/name).read_text().splitlines(True),'a/'+path,'b/'+path))

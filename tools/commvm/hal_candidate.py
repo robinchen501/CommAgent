@@ -8,6 +8,7 @@ import re
 
 def build(src, dest):
     hashes = {
+        'device_port_source.cpp': '8051d71ed5082d6fe206c11aaa4a79a343928f40a73547b6e10fe1771f7fcc51',
         'util.cpp': 'ade9ed108030cbac0914d16f24720c6ad94f27b2e92217f36a60608c72cc01ab',
         'primary_device.cpp': 'aa2e2eb82a690d0cc0329784902f6813ef0eb26d5d23963d25f4966bfe8d14f7',
         'talsa.cpp': '04e3d2d838949451f98aa1334d9cbe013df32fe0f6f81fc65bee052c9935954d',
@@ -53,7 +54,25 @@ int main() {
 '''
         subprocess.run(['clang++','-std=c++17','-x','c++','-','-o',program],input=code,text=True,check=True)
         subprocess.run([program],check=True)
+    source = (src/'device_port_source.cpp').read_text()
+    start = source.index('    size_t doRead(')
+    stop = source.index('    static std::unique_ptr<TinyalsaSource>', start)
+    source = source[:start] + '''    static void waitForRetry() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+''' + Path(__file__).with_name('recovery.inc').read_text() + source[stop:]
+    # create() runs concurrently with the producer. Snapshot initial readiness.
+    source = source.replace('false /* isOut */)) {', '''false /* isOut */))
+            , mCard(pcmCard), mDevice(pcmDevice), mOpened(bool(mPcm)) {''', 1)
+    source = source.replace('    talsa::PcmPtr mPcm;', '''    talsa::PcmPtr mPcm;
+    const unsigned mCard, mDevice;
+    const bool mOpened;
+    unsigned mFailures = 0;''')
+    source = source.replace('src->mPcm)', 'src->mOpened)')
+    source = source.replace('mRingBuffer.produce(readBuf.size())', 'mRingBuffer.produce(sz)')
     dest.mkdir()
+    (dest/'device_port_source.cpp').write_text(source)
     (dest/'primary_device.cpp').write_text(primary)
     (dest/'talsa.cpp').write_text(talsa)
     print('5 arithmetic checks passed. HAL module not built.')

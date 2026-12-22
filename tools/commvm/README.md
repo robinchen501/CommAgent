@@ -58,7 +58,7 @@ LAB 指向原项目忽略目录 .ptt-runtime/voice-lab 的绝对路径。运行 
 
 ## 8 kHz 输入周期候选
 
-参考 [LineageOS 22.2 goldfish audio](https://github.com/LineageOS/android_device_generic_goldfish/tree/7c7fcd2760a94e345b02844de3c79e1aff91b845/audio)。不是 SDK 镜像的已证实同版源码。将该目录内原始 primary_device.cpp、talsa.cpp、util.cpp 放在本地实验目录，用 python3 hal_candidate.py 源目录 不存在的输出目录。脚本校验三个文件并只在输出目录生成候选，保留上游版权头。不要提交生成文件。
+参考 [LineageOS 22.2 goldfish audio](https://github.com/LineageOS/android_device_generic_goldfish/tree/7c7fcd2760a94e345b02844de3c79e1aff91b845/audio)。不是 SDK 镜像的已证实同版源码。将该目录内原始 primary_device.cpp、talsa.cpp、device_port_source.cpp、util.cpp 放在本地实验目录，用 python3 hal_candidate.py 源目录 不存在的输出目录。脚本校验四个文件并只在输出目录生成候选，保留上游版权头。不要提交生成文件。
 
 默认请求帧数为零时，参考实现把采样率乘时长换算的点数向上对齐到 16 倍周期数。8 kHz 的 15 ms / 4 周期得 128 点，20 ms / 4 周期得 192 点，20 ms / 2 周期得 160 点。候选同步修改输入查询、开流及 TinyALSA 输入周期数。未改变输出参数。若上层指定非零帧数，需另查该分支。五项算术检查通过，仅编译了参考实现的两个计算函数。
 

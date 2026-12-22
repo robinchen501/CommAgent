@@ -11,7 +11,7 @@ audio=device/generic/goldfish/audio
 mod=android.hardware.audio@7.1-impl.ranchu
 test -x build/soong/soong_ui.bash
 grep -Fq "name: \"$mod\"" "$audio/Android.bp"
-test -z "$(git -C "$audio" status --porcelain -- primary_device.cpp talsa.cpp util.cpp)"
+test -z "$(git -C "$audio" status --porcelain -- primary_device.cpp talsa.cpp util.cpp device_port_source.cpp)"
 work=$(mktemp -d)
 PYTHONDONTWRITEBYTECODE=1 python3 "$src/verify_hal.py" "$PWD/$audio" "$work/input.patch"
 git -C "$audio" apply -p5 "$work/input.patch"
@@ -22,4 +22,5 @@ test -s "$artifact"
 readelf -h "$artifact" | grep -E 'Machine:.*AArch64'
 readelf -h "$artifact" | grep -E 'Type:.*DYN'
 grep -aFq 'CommVMInputV1 rate=' "$artifact"
+grep -aFq "CommVM capture failed" "$artifact"
 sha256sum "$artifact"
