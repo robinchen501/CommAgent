@@ -108,6 +108,44 @@ class LiveTests(unittest.TestCase):
             synth.assert_called_once()
             probe.result.assert_not_called()
 
+    def test_inline_out_of_order_and_failure(self):
+        import base64
+        for fail in ('', 'render', 'transmit'):
+            self.bridge.cancel()
+            self.bridge.until = 0
+            epoch = self.bridge.generation
+            self.bridge.group = 'A'
+            self.bridge.inline_dot = ('n', epoch, lambda: True, Mock(), 'A', set())
+            entered, release = threading.Event(), threading.Event()
+            def synth(text, *args):
+                if text == 'a':
+                    entered.set()
+                    release.wait(2)
+                    if fail == 'render':
+                        raise RuntimeError('failed')
+                return [text.encode()*320]
+            def enqueue(text):
+                data = base64.b64encode(text.encode()).decode()
+                self.bridge.inline_dot_reply('CODEX_DOT_REPLY:n:' + data, 'A')
+                return self.bridge.worker
+            with patch('commvm.live_reply._bounded_dot_pcm', side_effect=synth), \
+                    patch('commvm.live_reply.transmit', return_value=None) as tx:
+                first = enqueue('a')
+                self.assertTrue(entered.wait(1))
+                enqueue('b').join(1)
+                self.assertFalse(self.bridge.busy('A'))
+                release.set()
+                first.join(1)
+                if fail == 'transmit':
+                    tx.side_effect = RuntimeError('failed')
+                if self.bridge.busy('A'):
+                    self.bridge.worker.join(1)
+                self.bridge.until = 0
+                if self.bridge.busy('A'):
+                    self.bridge.worker.join(1)
+                expected = {'': [b'a', b'b'], 'render': [], 'transmit': [b'a']}
+                self.assertEqual([c.args[2][:1] for c in tx.call_args_list], expected[fail])
+
     def test_parallel_synthesis_preserves_order(self):
         from commvm.live_reply import _parallel_batches
         barrier = threading.Barrier(3)

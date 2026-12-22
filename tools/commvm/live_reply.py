@@ -590,6 +590,8 @@ class Bridge:
         self.routes = routes(plan)
         self.group = self.pending = self.ready = self.worker = None
         self.inline_dot = None
+        self.inline_slots = []
+        self.sender = None
         self.codex_auto_cursors = None
         self.generation = 0
         self.until = 0
@@ -624,6 +626,7 @@ class Bridge:
                 self.pending.probe.cancel()
             if self.inline_dot:
                 self.inline_dot[3].cancel()
+            self.inline_slots.clear()
             self.group = self.pending = self.ready = self.inline_dot = self.codex_auto_cursors = None
 
     def begin(self, group, press):
@@ -820,11 +823,19 @@ class Bridge:
             if len(parts[2]) > 8192:
                 raise ValueError('too long')
             text = base64.b64decode(parts[2], validate=True).decode('utf-8').strip()
-            if not text or len(text) > self.plan['limit'] or text in sent_texts:
+            if not text or len(text) > self.plan['limit']:
                 return
         except (ValueError, UnicodeError):
             return
-        sent_texts.add(text)
+        # A turn can have a first answer and up to three follow-ups. Reserve
+        # before starting TTS so completion order cannot reorder the answers.
+        with self.lock:
+            if (state is not self.inline_dot or epoch != self.generation or
+                    text in sent_texts or len(sent_texts) >= 4 or not valid()):
+                return
+            sent_texts.add(text)
+            slot = Future()
+            self.inline_slots.append(slot)
 
         def work():
             try:
@@ -853,9 +864,13 @@ class Bridge:
                     payload = packed[0] if len(packed) == 1 else packed
                 with self.lock:
                     if epoch == self.generation and valid():
-                        self.ready = valid, self.check_plan, payload, prepared
+                        slot.set_result((valid, self.check_plan, payload, prepared))
             except Exception as exc:
                 print('回传已跳过 · ' + error_detail(exc), flush=True)
+
+            finally:
+                if not slot.done():
+                    slot.cancel()
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
@@ -887,6 +902,8 @@ class Bridge:
         with self.lock:
             self.generation += 1
             epoch = self.generation
+            self.inline_slots.clear()
+            self.inline_dot = None
             self.group = codex_group
             self.ready = None
         valid = lambda: epoch == self.generation and not self.stop.is_set()
@@ -922,13 +939,30 @@ class Bridge:
             return True
         with self.lock:
             ready, self.ready = self.ready, None
+            inline = None
+            if not ready and self.inline_slots:
+                head = self.inline_slots[0]
+                if not head.done():
+                    return False
+                if head.cancelled():
+                    self.inline_slots.clear()
+                    self.inline_dot = None
+                    return False
+                inline = self.inline_dot
+                ready = self.inline_slots.pop(0).result()
         if not ready:
             return False
         valid, verify_source, pcm, prepared = ready
         if group != self.group or not valid():
+            if inline is not None:
+                with self.lock:
+                    if self.inline_dot is inline:
+                        self.inline_slots.clear()
+                        self.inline_dot = None
             return False
 
         def send():
+            completed = False
             trace = None
             resources = ExitStack()
             segment = ''
@@ -1021,25 +1055,33 @@ class Bridge:
                         if needs_chunk_retry(clip_result):
                             print(segment + '回录断流，停止续播，不重复发射', flush=True)
                             break
+                    else:
+                        completed = True
                 elif trace:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
             except Exception as exc:
                 detail = trace.failure(exc) if trace else type(exc).__name__
                 print('回传中止 · 不重发 · '+segment+detail, flush=True)
             finally:
+                if inline is not None and not completed:
+                    with self.lock:
+                        if self.inline_dot is inline:
+                            self.inline_slots.clear()
+                            self.inline_dot = None
                 self.until = time.monotonic()+.8
                 resources.close()
 
         self.until = float('inf')
-        self.worker = threading.Thread(target=send, daemon=True)
-        self.worker.start()
+        # A follow-up may replace worker while the previous audio is sending.
+        self.sender = self.worker = threading.Thread(target=send, daemon=True)
+        self.sender.start()
         return True
 
     def close(self):
         self.cancel()
         self.probes.shutdown(wait=False, cancel_futures=True)
-        if self.worker and self.until == float('inf'):
-            self.worker.join(timeout=6)
+        if self.sender and self.sender.is_alive():
+            self.sender.join(timeout=6)
 
 
 def load_bridge(rt, stop, monitor, fingerprint):
