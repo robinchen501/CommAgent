@@ -16,6 +16,19 @@ PACKAGES = (
     'com.google.android.apps.safetyhub',
 )
 
+EXTENDED_PACKAGES = PACKAGES + (
+    'com.google.android.as.oss',
+    'com.google.android.settings.intelligence',
+    'com.android.chrome',
+    'com.google.android.marvin.talkback',
+    'com.android.printspooler',
+    'com.google.android.apps.wallpaper',
+    'com.android.traceur',
+    'com.google.android.healthconnect.controller',
+    'com.google.android.partnersetup',
+    'com.google.android.cellbroadcastreceiver',
+)
+
 
 def blank(shell):
     packages = set(shell('pm list packages').splitlines())
@@ -35,10 +48,10 @@ def state(shell, package):
 
 
 @contextmanager
-def lean(shell, check):
+def lean(shell, check, *, packages=PACKAGES):
     check()
     available = blank(shell)
-    original = {p: state(shell, p) for p in PACKAGES if 'package:'+p in available}
+    original = {p: state(shell, p) for p in packages if 'package:'+p in available}
     changed = {}
     try:
         for package, previous in original.items():
@@ -67,7 +80,7 @@ def lean(shell, check):
             raise RuntimeError('restore failed: ' + ', '.join(failed))
 
 
-def run(adb, pid, images, samples):
+def run(adb, pid, images, samples, *, packages=PACKAGES):
     cmd = [str(adb), '-P', '5059', '-s', 'emulator-5588']
 
     def read(args):
@@ -104,7 +117,7 @@ def run(adb, pid, images, samples):
     check()
     blank(shell)
     measure('baseline')
-    with lean(shell, check) as count:
+    with lean(shell, check, packages=packages) as count:
         time.sleep(12)
         measure('lean packages=' + str(count))
     time.sleep(12)
@@ -117,5 +130,7 @@ if __name__ == '__main__':
     parser.add_argument('pid', type=int)
     parser.add_argument('images', type=Path)
     parser.add_argument('--samples', type=int, default=41, choices=range(21, 122))
+    parser.add_argument('--profile', choices=('standard', 'extended'), default='standard')
     args = parser.parse_args()
-    run(args.adb, args.pid, args.images, args.samples)
+    pkgs = EXTENDED_PACKAGES if args.profile == 'extended' else PACKAGES
+    run(args.adb, args.pid, args.images, args.samples, packages=pkgs)

@@ -61,3 +61,25 @@ class Trial(unittest.TestCase):
         with self.assertRaises(ValueError), lean(invalid, lambda: None):
             self.fail()
         self.assertEqual(self.changes, [])
+
+    def test_extended_profile_safety_and_restore(self):
+        from lean_trial import EXTENDED_PACKAGES
+        self.assertTrue(set(PACKAGES).issubset(set(EXTENDED_PACKAGES)))
+        self.assertEqual(len(EXTENDED_PACKAGES), len(set(EXTENDED_PACKAGES)))
+        for protected in ('android', 'com.android.systemui', 'com.ifengyu.intercom'):
+            self.assertNotIn(protected, EXTENDED_PACKAGES)
+        states = {p: 0 for p in EXTENDED_PACKAGES}
+        orig = states.copy()
+        def ext_shell(cmd):
+            if cmd == 'pm list packages':
+                return '\n'.join('package:' + p for p in ('android', *EXTENDED_PACKAGES))
+            if cmd.startswith('getprop '):
+                return '1' if cmd.endswith('qemu') else '35'
+            pkg = cmd.split()[-1]
+            if cmd.startswith('dumpsys'):
+                return ' User 0: installed=true enabled=%d' % states[pkg]
+            states[pkg] = {'disable-user': 3, 'default-state': 0, 'enable': 1}[cmd.split()[1]]
+        with lean(ext_shell, lambda: None, packages=EXTENDED_PACKAGES) as count:
+            self.assertEqual(count, len(EXTENDED_PACKAGES))
+            self.assertTrue(all(v == 3 for v in states.values()))
+        self.assertEqual(states, orig)

@@ -8,7 +8,42 @@ from dissect.extfs import ExtFS
 from image_abi import partition, HAL, ALSA, abi, compare, artifact
 
 
-def stage(sdk, candidate, digest, dest):
+def _patch_multiplier(f, region, multiplier):
+    if multiplier not in (1, 2, 4):
+        raise ValueError('unsupported tinyalsa period_size_multiplier')
+    if multiplier == 1:
+        return
+    fs = ExtFS(region)
+    node = fs.get('/build.prop')
+    data = node.open().read()
+    old = b'ro.hardware.audio.tinyalsa.period_size_multiplier=1'
+    new = f'ro.hardware.audio.tinyalsa.period_size_multiplier={multiplier}'.encode('ascii')
+    if old not in data:
+        raise ValueError('tinyalsa period_size_multiplier property not found')
+    patched = data.replace(old, new, 1)
+    if len(patched) != len(data):
+        raise ValueError('build.prop length changed')
+    with mmap.mmap(f.fileno(), 0) as image:
+        stream = node.open()
+        cursor = 0
+        for block, count in stream.runlist:
+            size = count * stream.block_size
+            chunk = patched[cursor:cursor+size]
+            if block is not None:
+                start = region.offset + block*stream.block_size
+                stop = start + len(chunk)
+                if stop > region.offset+region.size or image[start:stop] != data[cursor:cursor+size]:
+                    raise ValueError('build.prop extent mismatch')
+                image[start:stop] = chunk
+            cursor += size
+        image.flush()
+    if new not in ExtFS(region).get('/build.prop').open().read():
+        raise ValueError('build.prop readback failed')
+
+
+def stage(sdk, candidate, digest, dest, *, multiplier=1):
+    if multiplier not in (1, 2, 4):
+        raise ValueError('unsupported tinyalsa period_size_multiplier')
     data = candidate.read_bytes()
     artifact(data, digest)
     dest.mkdir(mode=0o700)
@@ -42,7 +77,8 @@ def stage(sdk, candidate, digest, dest):
                 image.flush()
             if ExtFS(region).get(HAL).open().read() != padded:
                 raise ValueError('readback failed')
-            print(name, hashlib.sha256(padded).hexdigest())
+            _patch_multiplier(f, region, multiplier)
+            print(name, hashlib.sha256(padded).hexdigest(), f'mult={multiplier}')
     subprocess.run(['cp','-c','-n',sdk/'encryptionkey.img',dest/'encryptionkey.img'],check=True)
 
 
@@ -51,5 +87,6 @@ if __name__ == '__main__':
     for arg in ('sdk','candidate','dest'):
         p.add_argument(arg, type=Path)
     p.add_argument('digest')
+    p.add_argument('--multiplier', type=int, default=1, choices=(1, 2, 4))
     a = p.parse_args()
-    stage(a.sdk, a.candidate, a.digest, a.dest)
+    stage(a.sdk, a.candidate, a.digest, a.dest, multiplier=a.multiplier)
