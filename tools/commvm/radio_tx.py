@@ -90,6 +90,7 @@ class TxTrace:
     release_requested: bool = False
     release_ack: bool = False
     last_release_at: float = 0.0
+    resume_offset: int = 0
 
     def failure(self, exc):
         reason = None
@@ -417,6 +418,21 @@ def transport(rt, valid, connection=None):
 
 
 def prepare_turn(rt, group, valid):
+    # A capture guard latches faults. Close the entire local probe transport
+    # before retrying, and recheck the UI and group on the fresh connection.
+    for attempt in range(2):
+        try:
+            return _prepare_once(rt, group, valid)
+        except RuntimeError as exc:
+            if attempt or str(exc) != 'capture I/O failure' or not valid():
+                raise
+            print('本地录音断流 · 释放连接并重新自检一次', flush=True)
+            time.sleep(1.0)
+            if not valid():
+                raise RuntimeError('cancelled')
+
+
+def _prepare_once(rt, group, valid):
     """Check local capture during reception. The send button may still be disabled."""
     with transport(rt, valid) as (profile, command, adb, inject, idle, _, _):
         xy = None
@@ -521,7 +537,7 @@ def transmit(rt, group, pcm, valid, *, prepared=None, trace=None, verify_clip=Tr
             if verify_clip and valid() and (floor is None or trace.audio_requested):
                 try:
                     raw = new_clip(adb, before)
-                    result = check_clip(rt, pcm, raw)
+                    result = check_clip(rt, pcm, raw, trace=trace)
                 except Exception:
                     result = '缓存无法确认'
                 clip_result = result
@@ -554,7 +570,42 @@ def new_clip(adb, before):
     return raw
 
 
-def check_clip(rt, pcm, raw):
+def verified_tail_offset(pcm, audio):
+    """Match the last voiced window to the source, then rewind at most 2s."""
+    import numpy as np
+    def frames(data):
+        return np.frombuffer(data, '<i2', count=len(data)//320*160).reshape(-1,160).astype(float)
+    src, rec = frames(pcm), frames(audio)
+    if len(src) < 250 or len(rec) < 150 or len(rec) >= len(src):
+        return 0
+    live = np.flatnonzero(np.abs(rec).max(axis=1) >= 160)
+    if not len(live):
+        return 0
+    end = int(live[-1])+1
+    if end < 150 or len(rec)-end > 75:
+        return 0
+    window = rec[end-100:end].std(axis=1)
+    ref = src.std(axis=1)
+    if window.std() < 50:
+        return 0
+    windows = np.lib.stride_tricks.sliding_window_view(ref, 100)
+    centered = windows - windows.mean(axis=1, keepdims=True)
+    w = window - window.mean()
+    scores = (centered*w).sum(axis=1)/np.maximum(1, np.linalg.norm(centered,axis=1)*np.linalg.norm(w))
+    pos = int(scores.argmax())
+    if scores[pos] < .85 or np.any((scores >= scores[pos]-.05) & (np.abs(np.arange(len(scores))-pos)>3)):
+        return 0
+    cut = pos+100
+    if not 0 <= end-cut <= 100 or len(src)-cut < 25 or cut < len(src)//2:
+        return 0
+    quiet = np.abs(src).max(axis=1) < 48
+    for i in range(cut-3, cut-101, -1):
+        if i >= 100 and quiet[i-3:i+3].all():
+            return i*320
+    return 0
+
+
+def check_clip(rt, pcm, raw, *, trace=None):
     import tempfile
     import wave
     from pathlib import Path
@@ -572,6 +623,8 @@ def check_clip(rt, pcm, raw):
         raise ValueError('empty clip')
     if np.abs(np.frombuffer(audio, '<i2').astype(int)).max() < 330:
         return '小米录音近静音'
+    if trace is not None and trace.release_ack and len(audio) < len(pcm):
+        trace.resume_offset = verified_tail_offset(pcm, audio)
     samples = np.frombuffer(audio, '<i2').astype(int)
     frames = np.abs(samples[:len(samples)//160*160].reshape(-1, 160)).max(axis=1)
     active = np.flatnonzero(frames >= 160)

@@ -3,6 +3,36 @@ from radio_tx import button, hold
 
 
 class RadioTests(unittest.TestCase):
+    def test_verified_tail_never_replays_from_start(self):
+        from radio_tx import verified_tail_offset
+        import numpy as np
+        rng = np.random.default_rng(42)
+        frames = (rng.normal(size=(1500,160))*rng.uniform(100,4000,(1500,1))).astype('<i2')
+        frames[1040:1050] = 0
+        src = frames.tobytes()
+        captured = bytes(30*320)+src[:1100*320]+bytes(15*320)
+        self.assertEqual(verified_tail_offset(src, captured), 1047*320)
+        self.assertEqual(verified_tail_offset(src, src[:300*320]), 0)
+        self.assertEqual(verified_tail_offset(src, bytes(900*320)), 0)
+        self.assertEqual(verified_tail_offset(src, src[:900*320]), 0)
+        self.assertEqual(verified_tail_offset(src+src, captured), 0)
+
+    def test_local_reconnect_once_only_before_transmit(self):
+        from unittest.mock import patch
+        import radio_tx as tx
+        fault = RuntimeError('capture I/O failure')
+        with patch.object(tx, '_prepare_once', side_effect=[fault, 'ok']) as check, patch.object(tx.time, 'sleep'):
+            self.assertEqual(tx.prepare_turn(None, 'A', lambda: True), 'ok')
+            self.assertEqual(check.call_count, 2)
+        with patch.object(tx, '_prepare_once', side_effect=fault) as check, patch.object(tx.time, 'sleep'):
+            with self.assertRaises(RuntimeError):
+                tx.prepare_turn(None, 'A', lambda: True)
+            self.assertEqual(check.call_count, 2)
+        with patch.object(tx, '_prepare_once', side_effect=fault) as check:
+            with self.assertRaises(RuntimeError):
+                tx.prepare_turn(None, 'A', lambda: False)
+            check.assert_called_once()
+
     def test_hal_error_burst_only(self):
         import threading
         from radio_tx import watch_capture_errors

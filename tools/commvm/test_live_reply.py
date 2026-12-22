@@ -78,6 +78,17 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(follow(events(),digest('测试')),'完成')
         self.assertIsNone(follow(events(),digest('其他')))
 
+    def test_parallel_synthesis_preserves_order(self):
+        from commvm.live_reply import _parallel_batches
+        barrier = threading.Barrier(3)
+        def synth(text, plan, valid):
+            if text != 'd':
+                barrier.wait(timeout=2)
+            return [text.encode()]
+        with patch('commvm.live_reply._bounded_dot_pcm', side_effect=synth):
+            self.assertEqual(_parallel_batches(list('abcd'), {}, lambda: True),
+                             [b'a', b'b', b'c', b'd'])
+
     def test_pack_whole_reply_across_synthesis_boundaries(self):
         from commvm.live_reply import _pack_dot_pcm
         durations = [1186, 1166, 1227, 1266, 1286, 1287, 1954, 1989]
@@ -115,6 +126,24 @@ class LiveTests(unittest.TestCase):
             chunks = _bounded_dot_pcm('第一句。第二句。', self.plan, lambda: True)
             self.assertEqual([c.args[0] for c in synth.call_args_list][1:], ['第一句。', '第二句。'])
             self.assertEqual(chunks, [sound*23, sound*24])
+
+    def test_resume_only_verified_tail_once(self):
+        self.bridge.group = 'A'
+        check = Mock(can_resume=True)
+        audio = bytes(240000)+b'x'*64000
+        self.bridge.ready = (lambda: True, check, audio, None)
+        def fail(*args, **kwargs):
+            trace = kwargs['trace']
+            trace.audio_requested = trace.release_ack = True
+            trace.resume_offset = 240000 if args[2] == audio else 32000
+            raise RuntimeError('capture I/O failure')
+        with patch('commvm.live_reply.transmit', side_effect=fail) as tx, patch(
+                'commvm.live_reply.prepare_turn', return_value='checked') as probe:
+            self.assertTrue(self.bridge.busy('A'))
+            self.bridge.worker.join(3)
+            self.assertEqual([c.args[2] for c in tx.call_args_list], [audio, audio[240000:]])
+            probe.assert_called_once()
+            self.assertEqual(check.call_count, 3)
 
     def test_short_capture_failure_does_not_repeat(self):
         self.bridge.group = 'A'

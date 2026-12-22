@@ -566,6 +566,23 @@ def _bounded_dot_pcm(text, plan, valid):
             for part in _bounded_dot_pcm(piece, plan, valid)]
 
 
+def _parallel_batches(batches, plan, valid):
+    """Preserve sentence order and cancel queued renders if the turn changes."""
+    if len(batches) == 1:
+        return _bounded_dot_pcm(batches[0], plan, valid)
+    pool = ThreadPoolExecutor(max_workers=min(3, len(batches)), thread_name_prefix='commvm-tts')
+    try:
+        futures = [pool.submit(_bounded_dot_pcm, text, plan, valid) for text in batches]
+        parts = []
+        for future in futures:
+            if not valid():
+                raise RuntimeError('stopped')
+            parts.extend(future.result(timeout=75))
+        return parts
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 class Bridge:
     def __init__(self, rt, stop, monitor, plan, fingerprint=None):
         self.rt, self.stop, self.monitor = rt, stop, monitor
@@ -757,12 +774,12 @@ class Bridge:
                     text = (text[:cut + 1] if cut >= max(12, cap // 3) else window).strip()
                 if client == 'antigravity':
                     batches = _split_long_text(text)
-                    parts = []
-                    for batch in batches:
-                        parts.extend(_bounded_dot_pcm(batch, self.plan, valid))
+                    started_tts = time.monotonic()
+                    print(f'反重力收到正文 · 提交后 {started_tts-submitted:.2f} 秒', flush=True)
+                    parts = _parallel_batches(batches, self.plan, valid)
                     packed = _pack_dot_pcm(parts)
                     pcm = packed[0] if len(packed) == 1 else packed
-                    print(f'反重力合成 {len(batches)} 份 · 连播 {len(packed)} 段', flush=True)
+                    print(f'反重力合成 {len(batches)} 份用时 {time.monotonic()-started_tts:.2f} 秒 · 连播 {len(packed)} 段', flush=True)
                 else:
                     pcm = _synth_pcm(text, self.plan)
                 rendered = time.monotonic()
@@ -777,6 +794,7 @@ class Bridge:
 
                 with self.lock:
                     if valid():
+                        verify_source.can_resume = client == 'antigravity' and snapshot is not None
                         self.ready = valid, verify_source, pcm, prepared
                         now = time.monotonic()
                         print(f'回传准备完成 · 提交到合成 {rendered-submitted:.2f} 秒 · 额外等待自检 {now-rendered:.2f} 秒', flush=True)
@@ -816,19 +834,9 @@ class Bridge:
                 pieces = _split_long_text(text)
                 if len(pieces) > 1:
                     print(f'长回复共 {len(text)} 字 · 并发合成 {len(pieces)} 份，按实际时长安排连播', flush=True)
-                    pool = ThreadPoolExecutor(max_workers=min(3, len(pieces)), thread_name_prefix='commvm-tts')
-                    try:
-                        futures = [pool.submit(_bounded_dot_pcm, piece, self.plan, valid) for piece in pieces]
-                        all_pcms = []
-                        for fut in futures:
-                            if not valid():
-                                return
-                            piece_pcm = fut.result(timeout=75)
-                            if not piece_pcm or not valid():
-                                return
-                            all_pcms.extend(piece_pcm)
-                    finally:
-                        pool.shutdown(wait=False)
+                    all_pcms = _parallel_batches(pieces, self.plan, valid)
+                    if not valid():
+                        return
                     prepared = probe.result(timeout=15)
                     if not valid():
                         return
@@ -939,6 +947,7 @@ class Bridge:
                     if len(chunks) > 1 and trace is None:
                         segment = '连播建连 · '
                         connection = resources.enter_context(controller(self.rt))
+                    resumed = False
                     for idx, item in enumerate(chunks):
                         segment = f'第 {idx+1}/{len(chunks)} 段 · '
                         if not valid():
@@ -974,6 +983,8 @@ class Bridge:
                         else:
                             cur_prepared = None
                         kwargs = {'prepared': cur_prepared}
+                        if getattr(verify_source, 'can_resume', False) is True:
+                            trace = TxTrace(lambda: None)
                         if connection is not None:
                             trace = TxTrace(lambda: None)
                             kwargs['connection'] = connection
@@ -983,7 +994,25 @@ class Bridge:
                             kwargs['continuation'] = True
                         if trace:
                             kwargs['trace'] = trace
-                        clip_result = transmit(self.rt, group, chunk, valid, **kwargs)
+                        try:
+                            clip_result = transmit(self.rt, group, chunk, valid, **kwargs)
+                        except RuntimeError as exc:
+                            if (resumed or exc.args != ('capture I/O failure',)
+                                    or getattr(verify_source, 'can_resume', False) is not True
+                                    or not trace or not trace.audio_requested or not trace.release_ack
+                                    or not 0 < trace.resume_offset < len(chunk) or not valid()):
+                                raise
+                            resumed = True
+                            verify_source()
+                            rest = chunk[trace.resume_offset:]
+                            print(segment + '已核对断点 · 新连接自检后仅续读尾部', flush=True)
+                            ticket = prepare_turn(self.rt, group, valid)
+                            verify_source()
+                            if not valid():
+                                break
+                            trace = TxTrace(lambda: None)
+                            clip_result = transmit(self.rt, group, rest, valid,
+                                                   prepared=ticket, trace=trace)
                         if needs_chunk_retry(clip_result):
                             print(segment + '回录断流，停止续播，不重复发射', flush=True)
                             break
