@@ -398,7 +398,7 @@ def capture_guard(command, valid):
 
 
 @contextmanager
-def transport(rt, valid, connection=None):
+def transport(rt, valid, connection=None, *, probe_sender=None):
     lab = rt/'voice-lab'
     # Bind the exact isolated instance, never auto-pick the first connected device.
     profile = lab/'tx-profile'
@@ -414,6 +414,10 @@ def transport(rt, valid, connection=None):
     channel = controller(rt) if connection is None else nullcontext(connection)
     with channel as (stub, pb), capture_guard(command, valid) as healthy:
         def inject(pcm, *, local_capture=False, continuation=False):
+            if probe_sender is not None:
+                if not local_capture or continuation:
+                    raise ValueError('local probe only')
+                return probe_sender(stub, pb, pcm, healthy)
             data = padded_audio(pcm, local_capture=local_capture, continuation=continuation)
             fmt = pb.AudioFormat(samplingRate=8000,channels=0,format=1)
             stream_packets(stub.injectAudio, data,

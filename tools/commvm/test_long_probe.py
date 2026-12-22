@@ -26,3 +26,59 @@ class LongProbeTests(unittest.TestCase):
         for data in (b'', bytes(816000)):
             with self.assertRaises(ValueError):
                 diagnose(data)
+
+    def test_demand_blocks_without_extra_pacing(self):
+        from long_probe import demand_send, padded_audio
+        from unittest.mock import Mock
+        stub, pb = Mock(), Mock()
+        pb.AudioPacket.side_effect = lambda format, audio: audio
+        call = Mock()
+        call.done.return_value = True
+        sent = []
+        def consume(it, timeout):
+            sent.extend(it)
+            return call
+        stub.injectAudio.future.side_effect = consume
+        signal = bytes(range(256))*7
+        demand_send(stub, pb, signal, lambda: True)
+        self.assertEqual(b''.join(sent), padded_audio(signal, local_capture=True))
+        self.assertEqual(pb.AudioFormat.call_args.kwargs['mode'], pb.AudioFormat.MODE_UNSPECIFIED)
+        call.cancel.assert_not_called()
+
+    def test_cancel_stops_queue_and_partial_is_rejected(self):
+        from long_probe import demand_send
+        from unittest.mock import Mock
+        stub, pb = Mock(), Mock()
+        call = stub.injectAudio.future.return_value
+        call.done.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+            demand_send(stub, pb, b'xx', iter([True, False]).__next__)
+        call.cancel.assert_called_once()
+        self.assertEqual(list(stub.injectAudio.future.call_args.args[0]), [])
+        call.done.return_value = True
+        with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+            demand_send(stub, pb, b'xx', lambda: True)
+
+    def test_refuse_installed_intercom_and_non_capture_sender(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from long_probe import capture
+        from radio_tx import transport
+        adb = Mock(return_value=b'package:android\npackage:com.ifengyu.intercom\n')
+        inject = Mock()
+        with patch('long_probe.transport', return_value=nullcontext(
+                (None, None, adb, inject, None, None, None))):
+            with self.assertRaisesRegex(RuntimeError, 'blank'):
+                capture(Path('.'), demand=True)
+        inject.assert_not_called()
+        with patch('radio_tx.subprocess.check_output', side_effect=[b'CommVM\n', b'']), \
+                patch('radio_tx.isolated_music', return_value=True), \
+                patch('radio_tx.capture_guard', return_value=nullcontext(lambda: True)):
+            with transport(Path('.'), lambda: True, (None, None), probe_sender=inject) as ctx:
+                for options in ({}, dict(local_capture=True, continuation=True)):
+                    with self.assertRaisesRegex(ValueError, 'local probe only'):
+                        ctx[3](b'xx', **options)
+                inject.assert_not_called()
+                ctx[3](b'xx', local_capture=True)
+                inject.assert_called_once()

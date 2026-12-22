@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 import subprocess
 import time
+import threading
 
 import numpy as np
 
-from radio_tx import compare_audio, isolated_music, transport, wait_capture_release
+from radio_tx import (compare_audio, isolated_music, padded_audio,
+                      preflight, transport, wait_capture_release)
 
 PROBE = '/data/local/tmp/longcheck'
 PROBE_SHA = b'8045601503d04b6e39370938a04573ecc64e53e47f5523a1031826bbff120538'
@@ -56,8 +58,44 @@ def diagnose(raw):
     return report
 
 
-def capture(runtime):
-    with transport(runtime, lambda: True) as (_, cmd, adb, send, _, _, _):
+def demand_send(stub, pb, signal, healthy):
+    """Use only the emulator's blocking queue for pacing. Blank AVD only."""
+    data = padded_audio(signal, local_capture=True)
+    fmt = pb.AudioFormat(samplingRate=8000, channels=0, format=1,
+                         mode=pb.AudioFormat.MODE_UNSPECIFIED)
+    stop = threading.Event()
+    count = 0
+
+    def packets():
+        nonlocal count
+        for pos in range(0, len(data), 320):
+            if stop.is_set():
+                return
+            yield pb.AudioPacket(format=fmt, audio=data[pos:pos+320])
+            count += 1
+
+    if not healthy():
+        raise RuntimeError('cancelled')
+    started = time.monotonic()
+    call = stub.injectAudio.future(packets(), timeout=len(data)/16000 + 6)
+    try:
+        while not call.done():
+            if not healthy():
+                raise RuntimeError('cancelled')
+            time.sleep(.03)
+        call.result()
+        if count * 320 != len(data) or not healthy():
+            raise RuntimeError('incomplete injection')
+        return round(time.monotonic() - started, 3)
+    finally:
+        stop.set()
+        if not call.done():
+            call.cancel()
+
+
+def capture(runtime, *, demand=False, short=False):
+    sender = demand_send if demand else None
+    with transport(runtime, lambda: True, probe_sender=sender) as (profile, cmd, adb, send, _, _, _):
         def blank():
             packages = adb('shell', 'pm list packages').splitlines()
             return (b'package:android' in packages
@@ -65,6 +103,17 @@ def capture(runtime):
                     and isolated_music(adb('shell', 'dumpsys audio')))
         if not blank() or adb('shell', 'sha256sum', PROBE).split()[:1] != [PROBE_SHA]:
             raise RuntimeError('requires muted blank AVD and pinned probe')
+        timing = {}
+        def deliver(pcm, *, local_capture):
+            if not local_capture:
+                raise ValueError('local probe only')
+            elapsed = send(pcm, local_capture=True)
+            if demand:
+                timing['rpc_s'] = elapsed
+
+        if short:
+            preflight(profile, cmd, adb, deliver, blank, timing)
+            return timing
         wait_capture_release(adb, blank)
         signal = reference()
         with ThreadPoolExecutor(max_workers=1) as pool, subprocess.Popen(
@@ -75,23 +124,29 @@ def capture(runtime):
                 time.sleep(.3)
                 if proc.poll() is not None or not blank():
                     raise RuntimeError('probe unavailable')
-                send(signal, local_capture=True)
+                deliver(signal, local_capture=True)
                 raw, err = result.result()
             finally:
                 if proc.poll() is None:
                     proc.kill()
         if proc.returncode or b'xruns=0' not in err.splitlines() or not blank():
             raise RuntimeError('invalid capture')
-        return diagnose(raw)
+        return dict(diagnose(raw), **timing)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('runtime', type=Path)
+    parser.add_argument('--demand', action='store_true')
+    parser.add_argument('--short-first', action='store_true')
     args = parser.parse_args()
+    if args.short_first:
+        for attempt in range(10):
+            result = capture(args.runtime.resolve(), demand=args.demand, short=True)
+            print(json.dumps(dict(short=attempt+1, **result)), flush=True)
     passed = True
     for attempt in range(3):
-        metrics = capture(args.runtime.resolve())
+        metrics = capture(args.runtime.resolve(), demand=args.demand)
         print(json.dumps(dict(attempt=attempt+1, **metrics)), flush=True)
         passed &= (metrics['global_match'] and metrics['window_min'] >= .85
                    and metrics['max_gap_ms'] == 0 and abs(metrics['span_ms']-42000) <= 250)
