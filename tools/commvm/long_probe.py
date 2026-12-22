@@ -72,7 +72,8 @@ def diagnose(raw):
     report.update(timing_model(offsets, scores))
     if gap:
         report.update(timing='gap', rate_ppm=None)
-    report.update(max_gap_ms=gap,
+    report.update(max_gap_ms=gap, first_ms=int(active[0])*10,
+                  end_ms=int(active[-1]+1)*10, window_scores=scores,
                   span_ms=int(active[-1]-active[0]+1)*10,
                   window_min=min(scores), offsets_ms=offsets,
                   drift_ms=offsets[-1]-offsets[0] if report["timing"] == "linear" else None)
@@ -114,7 +115,7 @@ def demand_send(stub, pb, signal, healthy):
             call.cancel()
 
 
-def capture(runtime, *, demand=False, short=False):
+def capture(runtime, *, demand=False, short=False, drain=False):
     sender = demand_send if demand else None
     with transport(runtime, lambda: True, probe_sender=sender) as (profile, cmd, adb, send, _, _, _):
         def blank():
@@ -136,7 +137,9 @@ def capture(runtime, *, demand=False, short=False):
             preflight(profile, cmd, adb, deliver, blank, timing)
             return timing
         wait_capture_release(adb, blank)
-        signal = reference()
+        # Extra trailing silence tests whether queued PCM is lost at RPC close.
+        # Keep the reference, 51-second capture and all pass criteria fixed.
+        signal = reference() + (bytes(16000) if drain else b'')
         with ThreadPoolExecutor(max_workers=1) as pool, subprocess.Popen(
                 cmd+['shell', '-T', PROBE], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -159,6 +162,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('runtime', type=Path)
     parser.add_argument('--demand', action='store_true')
+    parser.add_argument('--drain', action='store_true',
+                        help='append one second of silence to the long stimulus only')
     parser.add_argument('--short-first', action='store_true')
     args = parser.parse_args()
     if args.short_first:
@@ -167,7 +172,7 @@ if __name__ == '__main__':
             print(json.dumps(dict(short=attempt+1, **result)), flush=True)
     passed = True
     for attempt in range(3):
-        metrics = capture(args.runtime.resolve(), demand=args.demand)
+        metrics = capture(args.runtime.resolve(), demand=args.demand, drain=args.drain)
         print(json.dumps(dict(attempt=attempt+1, **metrics)), flush=True)
         passed &= (metrics['global_match'] and metrics['window_min'] >= .85
                    and metrics['max_gap_ms'] == 0 and abs(metrics['span_ms']-42000) <= 250)
