@@ -82,3 +82,18 @@ class LongProbeTests(unittest.TestCase):
                 inject.assert_not_called()
                 ctx[3](b'xx', local_capture=True)
                 inject.assert_called_once()
+
+    def test_linear_clock_vs_jump_and_ambiguous_alignment(self):
+        from long_probe import timing_model
+        # Three-second windows, offsets quantized to 10 ms.
+        offsets = [560, 570, 590, 610, 620, 640, 650, 670, 690, 710, 720, 740, 760, 780]
+        scores = [.95]*len(offsets)
+        result = timing_model(offsets, scores)
+        self.assertEqual(result['timing'], 'linear')
+        self.assertAlmostEqual(result['rate_ppm'], 5600, delta=200)
+        offsets[7:] = [v-120 for v in offsets[7:]]
+        result = timing_model(offsets, scores)
+        self.assertEqual(result['timing'], 'discontinuity')
+        self.assertIsNone(result['rate_ppm'])
+        scores[7] = .4
+        self.assertEqual(timing_model(offsets, scores)['timing'], 'unmatched')

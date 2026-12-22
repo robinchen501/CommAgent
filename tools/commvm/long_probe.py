@@ -22,6 +22,23 @@ def reference():
     return (tone * np.repeat(levels, 800)).astype('<i2').tobytes()
 
 
+def timing_model(offsets_ms, scores):
+    """Fit only reliable windows. Never infer drift across a gap or lost match."""
+    if len(offsets_ms) != len(scores) or len(scores) < 3:
+        raise ValueError('incomplete timing windows')
+    if not np.isfinite(scores).all() or min(scores) < .85:
+        return dict(timing='unmatched', rate_ppm=None)
+    offsets = np.array(offsets_ms, dtype=float)
+    index = np.arange(len(offsets))
+    slope, intercept = np.polyfit(index, offsets, 1)
+    residual = np.max(np.abs(offsets - (intercept + slope * index)))
+    # Offsets are quantized in 10 ms steps. A jump beyond two bins is
+    # inconsistent with one stable clock even if every window matched.
+    if residual > 20 or np.max(np.abs(np.diff(offsets) - slope)) > 20:
+        return dict(timing='discontinuity', rate_ppm=None)
+    return dict(timing='linear', rate_ppm=round(slope * 1e6 / 3000))
+
+
 def diagnose(raw):
     """Only for the continuous synthetic tone. Speech has natural silences."""
     if len(raw) != 51 * 16000:
@@ -51,10 +68,14 @@ def diagnose(raw):
         corr = (w*y).sum(axis=1) / np.maximum(1, np.linalg.norm(w, axis=1)*np.linalg.norm(y))
         offsets.append(int(corr.argmax())*10)
         scores.append(float(corr.max()))
-    report.update(max_gap_ms=int(np.diff(active).max()-1)*10,
+    gap = int(np.diff(active).max()-1)*10
+    report.update(timing_model(offsets, scores))
+    if gap:
+        report.update(timing='gap', rate_ppm=None)
+    report.update(max_gap_ms=gap,
                   span_ms=int(active[-1]-active[0]+1)*10,
                   window_min=min(scores), offsets_ms=offsets,
-                  drift_ms=offsets[-1]-offsets[0] if min(scores) >= .85 else None)
+                  drift_ms=offsets[-1]-offsets[0] if report["timing"] == "linear" else None)
     return report
 
 
