@@ -124,3 +124,111 @@ class LongProbeTests(unittest.TestCase):
                 self.assertEqual(diagnose(raw)['timing'], 'gap')
                 raw[650000:] = bytes(len(raw)-650000)
                 self.assertFalse(diagnose(raw)['global_match'])
+
+    def test_offline_fault_separation_and_independent_calibration(self):
+        from long_probe import calibrate_rate_ppm, stimulus
+
+        def sim_drift(source, ppm, lead_bytes=8000):
+            x = np.frombuffer(source, '<i2')
+            n = round(len(x) * (1 + ppm / 1e6))
+            y = x[np.arange(n) * len(x) // n]
+            return bytearray((bytes(lead_bytes) + y.tobytes()).ljust(816000, b'\0'))
+
+        # 1. Zero drift: uncompensated passes; fixed +5600 ppm degrades match.
+        zero_ok = diagnose(sim_drift(reference(), 0))
+        self.assertTrue(zero_ok['global_match'])
+        self.assertEqual(zero_ok['timing'], 'linear')
+        self.assertEqual(zero_ok['failure_modes'], [])
+        self.assertEqual(zero_ok['tail_loss_ms'], 0)
+        zero_overcomp = diagnose(sim_drift(stimulus(5600), 0))
+        self.assertFalse(zero_overcomp['global_match'])
+        self.assertEqual(zero_overcomp['timing'], 'linear')
+        self.assertLess(zero_overcomp['rate_ppm'], -5000)
+
+        # 2. Abrupt sample drop (without silence):
+        #    - at a 3s window boundary (18.0s = 144000 samples) -> discontinuity, rate_ppm=None
+        #    - mid-window (20.0s = 160000 samples) -> unmatched, rate_ppm=None
+        src = np.frombuffer(reference(), '<i2')
+        dropped_boundary = np.concatenate([src[:144000], src[144000 + 960:]])  # drop 120 ms at 18s
+        drop_rep = diagnose((bytes(8000) + dropped_boundary.tobytes()).ljust(816000, b'\0'))
+        self.assertEqual(drop_rep['timing'], 'discontinuity')
+        self.assertIsNone(drop_rep['rate_ppm'])
+        self.assertTrue(any(j['delta_ms'] <= -100 for j in drop_rep['jumps']))
+        self.assertIn('discontinuity', drop_rep['failure_modes'])
+        dropped_mid = np.concatenate([src[:160000], src[160000 + 960:]])  # drop 120 ms at 20s
+        mid_rep = diagnose((bytes(8000) + dropped_mid.tobytes()).ljust(816000, b'\0'))
+        self.assertEqual(mid_rep['timing'], 'unmatched')
+        self.assertIsNone(mid_rep['rate_ppm'])
+
+        # 3. Mid-stream sample duplication (120 ms repeat at 18.0s) -> discontinuity, positive jump.
+        duped = np.concatenate([src[:144000], src[144000 - 960:144000], src[144000:]])
+        dup_rep = diagnose((bytes(8000) + duped.tobytes()).ljust(816000, b'\0'))
+        self.assertEqual(dup_rep['timing'], 'discontinuity')
+        self.assertIsNone(dup_rep['rate_ppm'])
+        self.assertTrue(any(j['delta_ms'] >= 100 for j in dup_rep['jumps']))
+
+        # 4. Mid-stream silence gap (130 ms) -> gap list populated, rate_ppm=None.
+        gapped = bytearray((bytes(8000) + reference()).ljust(816000, b'\0'))
+        gapped[160000:162080] = bytes(2080)
+        gap_rep = diagnose(gapped)
+        self.assertEqual(gap_rep['timing'], 'gap')
+        self.assertIsNone(gap_rep['rate_ppm'])
+        self.assertEqual(len(gap_rep['gaps']), 1)
+        self.assertEqual(gap_rep['gaps'][0]['duration_ms'], 130)
+        self.assertIn('gap', gap_rep['failure_modes'])
+
+        # 5. Tail truncation (last 350 ms dropped at RPC close) -> tail_loss detected.
+        trunc = bytearray((bytes(8000) + reference()[:-5600]).ljust(816000, b'\0'))
+        trunc_rep = diagnose(trunc)
+        self.assertFalse(trunc_rep['global_match'])
+        self.assertIn('tail_loss', trunc_rep['failure_modes'])
+        self.assertGreaterEqual(trunc_rep['tail_loss_ms'], 300)
+
+        # 6. Calibrate from clean linear runs only (rejecting gap/jump/trunc/spread),
+        # then validate on an independent waveform (different seed and frequency).
+        clean_runs = [diagnose(sim_drift(reference(), p)) for p in (5421, 5626, 5685)]
+        for r in clean_runs:
+            self.assertEqual(r['failure_modes'], ['clock_drift'])
+        cal_ppm = calibrate_rate_ppm(clean_runs + [drop_rep, dup_rep, gap_rep, trunc_rep])
+        self.assertIsNotNone(cal_ppm)
+        self.assertAlmostEqual(cal_ppm, 5600, delta=150)
+        # Inconsistent clock spread (> 500 ppm) must refuse calibration.
+        self.assertIsNone(calibrate_rate_ppm([zero_ok, clean_runs[0]]))
+
+        indep_ref = reference(seed=91, freq_hz=631)
+        indep_stim = stimulus(cal_ppm, ref=indep_ref)
+        for ppm in (5421, 5626, 5685):
+            with self.subTest(independent_ppm=ppm):
+                uncomp = diagnose(sim_drift(indep_ref, ppm), ref=indep_ref)
+                self.assertFalse(uncomp['global_match'])
+                comp = diagnose(sim_drift(indep_stim, ppm), ref=indep_ref)
+                self.assertTrue(comp['global_match'])
+                self.assertEqual(comp['max_gap_ms'], 0)
+                self.assertEqual(comp['tail_loss_ms'], 0)
+                self.assertGreater(comp['window_min'], .85)
+
+    def test_hal_event_parser_and_send_telemetry(self):
+        from long_probe import demand_send, paced_send, parse_hal_event
+        from unittest.mock import Mock
+
+        self.assertEqual(parse_hal_event(b'CommVM capture failed, reopening PCM'), 'reopen')
+        self.assertEqual(parse_hal_event(b'CommVM capture resumed backoff stage 2'), 'resume')
+        self.assertEqual(parse_hal_event(b'pcm_readi failed: I/O error'), 'io_err')
+        self.assertEqual(parse_hal_event(b'CommVMInputV1 rate=8000 frames=80'), 'open')
+        self.assertIsNone(parse_hal_event(b'unrelated chat or system line'))
+
+        for sender in (demand_send, lambda s, p, sig, h, **kw: paced_send(
+                s, p, sig, h, pace_interval=0.0, **kw)):
+            stub, pb = Mock(), Mock()
+            pb.AudioPacket.side_effect = lambda format, audio: audio
+            call = Mock()
+            call.done.return_value = True
+            stub.injectAudio.future.side_effect = lambda it, timeout: (list(it), call)[1]
+            stats = {}
+            sender(stub, pb, bytes(640), lambda: True, stats=stats)
+            self.assertGreater(stats['packets_sent'], 0)
+            self.assertIn('max_send_gap_ms', stats)
+            self.assertIn('late_35ms', stats)
+            self.assertIn('iter_done_ms', stats)
+            self.assertIn('rpc_done_ms', stats)
+            self.assertGreaterEqual(stats['rpc_done_ms'], stats['iter_done_ms'])
