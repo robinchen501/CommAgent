@@ -427,7 +427,7 @@ def prepare_turn(rt, group, valid):
             if attempt or str(exc) != 'capture I/O failure' or not valid():
                 raise
             print('本地录音断流 · 释放连接并重新自检一次', flush=True)
-            time.sleep(1.0)
+            time.sleep(3.0)
             if not valid():
                 raise RuntimeError('cancelled')
 
@@ -570,7 +570,7 @@ def new_clip(adb, before):
     return raw
 
 
-def verified_tail_offset(pcm, audio):
+def verified_tail_offset(pcm, audio, *, report=None):
     """Match the last voiced window to the source, then rewind at most 2s."""
     import numpy as np
     def frames(data):
@@ -585,24 +585,40 @@ def verified_tail_offset(pcm, audio):
     if end < 150 or len(rec)-end > 75:
         return 0
     window = rec[end-100:end].std(axis=1)
-    ref = src.std(axis=1)
     if window.std() < 50:
         return 0
-    windows = np.lib.stride_tricks.sliding_window_view(ref, 100)
+    # Search 5 ms phases because AMR delay need not align to a 20 ms frame.
+    samples = src.ravel()
+    ref = np.lib.stride_tricks.sliding_window_view(samples, 160)[::40].std(axis=1)
+    windows = np.lib.stride_tricks.sliding_window_view(ref, 397)[:, ::4]
     centered = windows - windows.mean(axis=1, keepdims=True)
     w = window - window.mean()
     scores = (centered*w).sum(axis=1)/np.maximum(1, np.linalg.norm(centered,axis=1)*np.linalg.norm(w))
     pos = int(scores.argmax())
-    if scores[pos] < .85 or np.any((scores >= scores[pos]-.05) & (np.abs(np.arange(len(scores))-pos)>3)):
+    if scores[pos] < .85 or np.any((scores >= scores[pos]-.05) & (np.abs(np.arange(len(scores))-pos)>12)):
         return 0
-    cut = pos+100
+    cut = (pos+3)//4+100
     if not 0 <= end-cut <= 100 or len(src)-cut < 25 or cut < len(src)//2:
         return 0
-    quiet = np.abs(src).max(axis=1) < 48
+    if report is not None:
+        report['matched'] = True
+    # First prefer true silence. Compressed voices may retain low-level noise
+    # between syllables: allow a 40 ms valley only below both absolute and
+    # relative energy ceilings, with a separate transient peak limit.
+    peaks = np.abs(src).max(axis=1)
     for i in range(cut-3, cut-101, -1):
-        if i >= 100 and quiet[i-3:i+3].all():
+        if i >= 100 and (peaks[i-3:i+3] < 48).all():
             return i*320
-    return 0
+    rms = np.sqrt(np.mean(src**2, axis=1))
+    ceiling = min(128., np.percentile(rms[cut-100:cut], 90)*.075)
+    start = max(100, cut-100)*160
+    quiet = np.lib.stride_tricks.sliding_window_view(samples[start:(cut-1)*160], 320)[::40]
+    levels = np.sqrt(np.mean(quiet**2, axis=1))
+    safe = np.flatnonzero((levels < ceiling) & (np.abs(quiet).max(axis=1) < 512))
+    if not safe.size:
+        return 0
+    best = int(safe[levels[safe].argmin()])
+    return (start + best*40 + 160)*2
 
 
 def check_clip(rt, pcm, raw, *, trace=None):
@@ -624,7 +640,11 @@ def check_clip(rt, pcm, raw, *, trace=None):
     if np.abs(np.frombuffer(audio, '<i2').astype(int)).max() < 330:
         return '小米录音近静音'
     if trace is not None and trace.release_ack and len(audio) < len(pcm):
-        trace.resume_offset = verified_tail_offset(pcm, audio)
+        alignment = {}
+        trace.resume_offset = verified_tail_offset(pcm, audio, report=alignment)
+        if not trace.resume_offset:
+            why = '两秒内没有安全停顿' if alignment else '回录断点未能唯一匹配'
+            print('尾部续读跳过 · '+why, flush=True)
     samples = np.frombuffer(audio, '<i2').astype(int)
     frames = np.abs(samples[:len(samples)//160*160].reshape(-1, 160)).max(axis=1)
     active = np.flatnonzero(frames >= 160)

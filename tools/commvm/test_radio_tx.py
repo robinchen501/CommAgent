@@ -17,6 +17,19 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(verified_tail_offset(src, src[:900*320]), 0)
         self.assertEqual(verified_tail_offset(src+src, captured), 0)
 
+    def test_resume_with_amr_phase_and_noisy_pause(self):
+        import radio_tx as tx
+        import numpy as np
+        rng = np.random.default_rng(5588)
+        f = (rng.normal(size=(1600,160))*rng.uniform(600,3000,(1600,1))).astype('<i2')
+        f[1150:1152] = rng.choice([-85, 85], (2,160))
+        src = f.tobytes()
+        rec = bytes(13040)+src[:1200*320]+bytes(9600)
+        offset = tx.verified_tail_offset(src, rec)
+        self.assertEqual(offset, 1151*320)
+        self.assertLessEqual(1200*320-offset, 32000)
+        self.assertEqual(tx.verified_tail_offset(src, bytes(20000)+src[:1000*320]), 0)
+
     def test_local_reconnect_once_only_before_transmit(self):
         from unittest.mock import patch
         import radio_tx as tx

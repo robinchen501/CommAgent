@@ -1006,6 +1006,11 @@ class Bridge:
                             verify_source()
                             rest = chunk[trace.resume_offset:]
                             print(segment + '已核对断点 · 新连接自检后仅续读尾部', flush=True)
+                            wait = 3.0 - (time.monotonic() - trace.last_release_at)
+                            if wait > 0:
+                                time.sleep(wait)
+                            if not valid():
+                                break
                             ticket = prepare_turn(self.rt, group, valid)
                             verify_source()
                             if not valid():
