@@ -54,6 +54,17 @@ int main() {
         subprocess.run([exe],check=True)
         subprocess.run(['clang++','-target','aarch64-linux-android35','-std=c++17','-x','c++','-','-c','-o',str(exe)+'.o'],input=code,text=True,check=True)
         subprocess.run(['file',str(exe)+'.o'],check=True)
+        # Run the generated producer, including both ring-buffer paths.
+        source = (candidate/'device_port_source.cpp').read_text()
+        producer = source[source.index('    void producerThread()'):source.index(
+            '    static std::unique_ptr<TinyalsaSource>')]
+        producer = producer.replace('static void waitForRetry()', 'static void realWaitForRetry()')
+        (candidate/'producer.inc').write_text(producer)
+        subprocess.run(['clang++', '-Wall', '-Werror', '-std=c++17', '-DGENERATED_PRODUCER',
+                        '-I', candidate, Path(__file__).with_name('test_recovery.cpp'),
+                        '-o', exe], check=True)
+        subprocess.run([exe], check=True)
+        print('Generated producer recovery and short-read checks passed')
         patch = []
         for name in ('primary_device.cpp','talsa.cpp','device_port_source.cpp'):
             path='device/generic/goldfish/audio/'+name
