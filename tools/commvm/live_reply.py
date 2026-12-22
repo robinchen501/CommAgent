@@ -539,14 +539,21 @@ def _bounded_dot_pcm(text, plan, valid):
     """Measure 8 kHz mono PCM before keying. Split text, never cut a spoken sample."""
     if not valid():
         raise RuntimeError('stopped')
-    pcm = _synth_pcm(text, plan)
+    try:
+        pcm = _synth_pcm(text, plan)
+    except ValueError as exc:
+        if str(exc) != 'invalid format or duration' or len(text) < 16:
+            raise
+        mid = len(text) // 2
+        return [part for half in (text[:mid], text[mid:])
+                for part in _bounded_dot_pcm(half, plan, valid)]
     if not pcm or len(pcm) % 2:
         raise ValueError('invalid PCM')
     if len(pcm) <= DOT_TX_LIMIT:
         return [pcm]
     pair = _quiet_split(pcm)
     if pair and max(map(len, pair)) <= DOT_TX_LIMIT:
-        print('Dot 音频超过 42s · 已在句间静音处分段', flush=True)
+        print('音频超过 42s · 已在句间静音处分段', flush=True)
         return pair
     if len(text) < 2:
         raise ValueError('oversized TTS')
@@ -554,7 +561,7 @@ def _bounded_dot_pcm(text, plan, valid):
     cuts = [i for i in range(max(1, len(text)//3), min(len(text), 2*len(text)//3+1))
             if text[i-1] in '。！？；，、,\n ']
     cut = min(cuts, key=lambda i: abs(i-mid), default=mid)
-    print(f'Dot 合成音频 {len(pcm)/16000:.2f}s · 超过 42s，重新分段', flush=True)
+    print(f'合成音频 {len(pcm)/16000:.2f}s · 超过 42s，重新分段', flush=True)
     return [part for piece in (text[:cut].strip(), text[cut:].strip()) if piece
             for part in _bounded_dot_pcm(piece, plan, valid)]
 
@@ -748,10 +755,16 @@ class Bridge:
                     window = text[:cap]
                     cut = max((window.rfind(ch) for ch in '。！？；\n'), default=-1)
                     text = (text[:cut + 1] if cut >= max(12, cap // 3) else window).strip()
-                raw = render(text, self.plan['voice'], self.plan['rate'])
-                if self.plan.get('soften') is True:
-                    raw = soften_pauses(raw)
-                pcm = prepare_pcm(raw)
+                if client == 'antigravity':
+                    batches = _split_long_text(text)
+                    parts = []
+                    for batch in batches:
+                        parts.extend(_bounded_dot_pcm(batch, self.plan, valid))
+                    packed = _pack_dot_pcm(parts)
+                    pcm = packed[0] if len(packed) == 1 else packed
+                    print(f'反重力合成 {len(batches)} 份 · 连播 {len(packed)} 段', flush=True)
+                else:
+                    pcm = _synth_pcm(text, self.plan)
                 rendered = time.monotonic()
                 prepared = probe.result(timeout=15)
 
@@ -951,6 +964,8 @@ class Bridge:
                         # Keep long multi-chunk playback (e.g. 500-1000 chars) from hitting the initial 120s reply-wait deadline mid-sentence.
                         if hasattr(self, 'deadline'):
                             self.deadline = max(self.deadline, time.monotonic() + len(chunk) / 16000 + 25)
+                        if idx:
+                            verify_source()
                         if idx == 0:
                             cur_prepared = prepared
                         elif isinstance(prepared, tuple) and len(prepared) == 5:

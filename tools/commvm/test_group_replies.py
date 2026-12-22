@@ -268,6 +268,20 @@ class GroupReplies(unittest.TestCase):
         self.assertFalse(self.bridge.busy('A'))
         self.tx.assert_not_called()
 
+    def test_antigravity_long_text_bounded_before_synthesis(self):
+        self.plan['limit'] = 1000
+        self.load()
+        self.start('B')
+        rows = antigravity()
+        text = '新闻。' * 151
+        rows[1]['content'] = text
+        self.render.side_effect = lambda t, *_: bytes(1600) if len(t) <= 145 else self.fail()
+        self.append(self.a, rows)
+        self.ack('antigravity')
+        self.send('B')
+        self.assertEqual(''.join(c.args[0] for c in self.render.call_args_list), text)
+        self.tx.assert_called_once()
+
     def test_antigravity_tools_only_render_terminal_text(self):
         self.plan['clients']['antigravity'] = dict(enabled=True, followActive=True)
         self.load()
