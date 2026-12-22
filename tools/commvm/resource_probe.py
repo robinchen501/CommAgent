@@ -8,7 +8,7 @@ import time
 
 def sample(rows, expected=None):
     matches = [line.split(None, 3) for line in rows.splitlines()
-               if line.rstrip().endswith('/qemu-system-aarch64')]
+               if line.rstrip().endswith(('/qemu-system-aarch64', '/qemu-system-aarch64-headless'))]
     if len(matches) != 1:
         raise ValueError('expected one ARM64 emulator')
     pid, rss, cpu, _ = matches[0]
