@@ -78,6 +78,36 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(follow(events(),digest('测试')),'完成')
         self.assertIsNone(follow(events(),digest('其他')))
 
+    def test_inline_reply_duplicate_and_late_completion(self):
+        import base64
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def blocked(*args):
+            entered.set()
+            release.wait(3)
+            return [bytes(3200)]
+        epoch = self.bridge.generation
+        valid = lambda: self.bridge.generation == epoch
+        probe = Mock()
+        self.bridge.inline_dot = ('nonce', epoch, valid, probe, 'A', set())
+        msg = 'CODEX_DOT_REPLY:nonce:' + base64.b64encode('重复测试'.encode()).decode()
+        with patch('commvm.live_reply._bounded_dot_pcm', side_effect=blocked) as synth:
+            self.bridge.inline_dot_reply(msg, 'B')
+            self.bridge.inline_dot_reply(msg.replace('nonce', 'older'), 'A')
+            synth.assert_not_called()
+            self.bridge.inline_dot_reply(msg, 'A')
+            self.assertTrue(entered.wait(1))
+            worker = self.bridge.worker
+            self.bridge.inline_dot_reply(msg, 'A')
+            self.assertIs(self.bridge.worker, worker)
+            self.bridge.cancel()
+            release.set()
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertIsNone(self.bridge.ready)
+            synth.assert_called_once()
+            probe.result.assert_not_called()
+
     def test_parallel_synthesis_preserves_order(self):
         from commvm.live_reply import _parallel_batches
         barrier = threading.Barrier(3)
