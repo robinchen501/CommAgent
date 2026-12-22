@@ -458,13 +458,21 @@ def ensure_submix_volume(min_level=13):
     return current
 
 
+# One immutable silent frame has the same byte length in both formats.
+_SILENT_FRAME = bytes(RAW_FRAME_BYTES)
+
+
 def s16_stereo_to_f32_mono(raw_bytes, gain=PCM_GAIN):
     """Convert 48 kHz stereo s16le bytes into 48 kHz mono float32 array, bytes, and rms."""
-    stereo = np.frombuffer(raw_bytes, dtype="<i2").reshape(-1, 2).astype(np.float32)
-    mono = stereo.mean(axis=1) * (gain / 32768.0)
+    if raw_bytes == _SILENT_FRAME and gain == PCM_GAIN:
+        return np.zeros(FRAME_SAMPLES, dtype=np.float32), _SILENT_FRAME, 0.0
+    stereo = np.frombuffer(raw_bytes, dtype="<i2").reshape(-1, 2)
+    # Widen before addition so two full-scale samples cannot overflow int16.
+    mono = np.add(stereo[:, 0], stereo[:, 1], dtype=np.float32)
+    mono *= gain / 65536.0
     np.clip(mono, -0.95, 0.95, out=mono)
     rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
-    return mono, mono.astype("<f4").tobytes(), rms
+    return mono, mono.astype("<f4", copy=False).tobytes(), rms
 
 
 @contextmanager
