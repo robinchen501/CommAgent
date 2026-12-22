@@ -22,6 +22,19 @@ def reference():
     return (tone * np.repeat(levels, 800)).astype('<i2').tobytes()
 
 
+def stimulus(compensate_ppm=0):
+    """Precompensate the synthetic tone only, never rescale the captured audio."""
+    if not isinstance(compensate_ppm, int) or abs(compensate_ppm) > 10000:
+        raise ValueError('expected signed clock error within one percent')
+    raw = reference()
+    if not compensate_ppm:
+        return raw
+    samples = np.frombuffer(raw, '<i2')
+    scale = 1 + compensate_ppm / 1e6
+    positions = np.arange(round(len(samples) / scale)) * scale
+    return np.rint(np.interp(positions, np.arange(len(samples)), samples)).astype('<i2').tobytes()
+
+
 def timing_model(offsets_ms, scores):
     """Fit only reliable windows. Never infer drift across a gap or lost match."""
     if len(offsets_ms) != len(scores) or len(scores) < 3:
@@ -115,7 +128,7 @@ def demand_send(stub, pb, signal, healthy):
             call.cancel()
 
 
-def capture(runtime, *, demand=False, short=False, drain=False):
+def capture(runtime, *, demand=False, short=False, drain=False, compensate_ppm=0):
     sender = demand_send if demand else None
     with transport(runtime, lambda: True, probe_sender=sender) as (profile, cmd, adb, send, _, _, _):
         def blank():
@@ -139,7 +152,7 @@ def capture(runtime, *, demand=False, short=False, drain=False):
         wait_capture_release(adb, blank)
         # Extra trailing silence tests whether queued PCM is lost at RPC close.
         # Keep the reference, 51-second capture and all pass criteria fixed.
-        signal = reference() + (bytes(16000) if drain else b'')
+        signal = stimulus(compensate_ppm) + (bytes(16000) if drain else b'')
         with ThreadPoolExecutor(max_workers=1) as pool, subprocess.Popen(
                 cmd+['shell', '-T', PROBE], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -161,19 +174,24 @@ def capture(runtime, *, demand=False, short=False, drain=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('runtime', type=Path)
+    parser.add_argument('--compensate-ppm', type=int, default=0,
+                        help='signed clock drift for the synthetic input only')
     parser.add_argument('--demand', action='store_true')
     parser.add_argument('--drain', action='store_true',
                         help='append one second of silence to the long stimulus only')
     parser.add_argument('--short-first', action='store_true')
     args = parser.parse_args()
+    if abs(args.compensate_ppm) > 10000:
+        parser.error('expected signed clock error within one percent')
     if args.short_first:
         for attempt in range(10):
             result = capture(args.runtime.resolve(), demand=args.demand, short=True)
             print(json.dumps(dict(short=attempt+1, **result)), flush=True)
     passed = True
     for attempt in range(3):
-        metrics = capture(args.runtime.resolve(), demand=args.demand, drain=args.drain)
-        print(json.dumps(dict(attempt=attempt+1, **metrics)), flush=True)
+        metrics = capture(args.runtime.resolve(), demand=args.demand, drain=args.drain,
+                          compensate_ppm=args.compensate_ppm)
+        print(json.dumps(dict(attempt=attempt+1, input_ppm=args.compensate_ppm, **metrics)), flush=True)
         passed &= (metrics['global_match'] and metrics['window_min'] >= .85
                    and metrics['max_gap_ms'] == 0 and abs(metrics['span_ms']-42000) <= 250)
     raise SystemExit(0 if passed else 1)

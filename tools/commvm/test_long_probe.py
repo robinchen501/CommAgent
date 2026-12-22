@@ -97,3 +97,30 @@ class LongProbeTests(unittest.TestCase):
         self.assertIsNone(result['rate_ppm'])
         scores[7] = .4
         self.assertEqual(timing_model(offsets, scores)['timing'], 'unmatched')
+
+    def test_input_compensation_against_measured_clock_range(self):
+        from long_probe import stimulus
+        self.assertEqual(stimulus(), reference())
+        for invalid in (10001, -10001, float('nan')):
+            with self.assertRaises(ValueError):
+                stimulus(invalid)
+
+        def simulate(source, ppm):
+            x = np.frombuffer(source, '<i2')
+            n = round(len(x)*(1+ppm/1e6))
+            y = x[np.arange(n)*len(x)//n]
+            return bytearray((bytes(8000)+y.tobytes()).ljust(816000, b'\0'))
+
+        signal = stimulus(5600)
+        for ppm in (5421, 5626, 5685):
+            with self.subTest(ppm=ppm):
+                self.assertFalse(diagnose(simulate(reference(), ppm))['global_match'])
+                raw = simulate(signal, ppm)
+                report = diagnose(raw)
+                self.assertTrue(report['global_match'])
+                self.assertGreater(report['window_min'], .85)
+                self.assertEqual(report['max_gap_ms'], 0)
+                raw[160000:162080] = bytes(2080)
+                self.assertEqual(diagnose(raw)['timing'], 'gap')
+                raw[650000:] = bytes(len(raw)-650000)
+                self.assertFalse(diagnose(raw)['global_match'])
