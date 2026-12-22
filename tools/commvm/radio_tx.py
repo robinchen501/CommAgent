@@ -353,7 +353,16 @@ def watch_capture_errors(lines, failed, clock=time.monotonic):
     # -T 1 can return a stale line. Require a sustained fault during this stream.
     recent = []
     for line in lines:
-        if b"pcm_readi failed" not in line or b"I/O error" not in line:
+        # A closed capture handle no longer emits read errors. Include failed
+        # reopens, but never count speaker or other sample-rate failures.
+        read_error = b"pcm_readi failed" in line and b"I/O error" in line
+        reopen_error = (
+            b" sampleRateHz=8000 " in line and b" isOut=0" in line
+            and any(msg in line for msg in (
+                b"pcm_open failed for ", b"pcm_open returned nullptr for ",
+                b"pcm_prepare failed for "))
+        )
+        if not (read_error or reopen_error):
             continue
         now = clock()
         recent = [t for t in recent if now - t <= .8]

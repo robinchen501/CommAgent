@@ -58,6 +58,22 @@ class RadioTests(unittest.TestCase):
         watch_capture_errors([error]*4, failed, iter([0., .11, .22, .33]).__next__)
         self.assertTrue(failed.is_set())
 
+    def test_reopen_failure_after_read_error(self):
+        import threading
+        from radio_tx import watch_capture_errors
+        failed = threading.Event()
+        suffix = b" for nChannels=1 sampleRateHz=8000 period_count=2 period_size=80 isOut=0"
+        errors = [msg + suffix for msg in (b"pcm_open failed",
+                  b"pcm_open returned nullptr", b"pcm_prepare failed")]
+        watch_capture_errors([e.replace(b"isOut=0", b"isOut=1") for e in errors]*3 +
+                             [e.replace(b"8000", b"48000") for e in errors]*3, failed)
+        self.assertFalse(failed.is_set())
+        watch_capture_errors(errors, failed)
+        self.assertFalse(failed.is_set())
+        watch_capture_errors([b"pcm_readi failed with I/O error"] + errors,
+                             failed, iter([0., .005, .015, .035]).__next__)
+        self.assertTrue(failed.is_set())
+
     def test_ready(self):
         edges = []
         states = iter([False, False, True, True])
