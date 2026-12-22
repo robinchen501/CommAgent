@@ -86,7 +86,7 @@ build_hal.sh 会核对产物中的 CommVMInputV1 字符串。需另行将构建�
 
 ### Linux 租机准备
 
-本机 bash pack_hal.sh 仅打包 HEAD 的四个脚本。传输压缩包和校验文件后，在独立目录执行 sha256sum -c hal.tar.gz.sha256 再解压。Ubuntu 22.04 使用系统 Python、Git、Repo、clang++、file、binutils 及 AOSP 构建依赖。先检查实际数据卷配额、容器内存限制、可执行挂载和网络。清华镜像的 Repo 启动仓库可设置 REPO_URL=https://mirrors.tuna.tsinghua.edu.cn/git/git-repo 。不在系统盘同步。以下路径按实际数据盘替换。
+本机 bash pack_hal.sh 仅打包 HEAD 的驱动生成器、恢复代码、测试与构建脚本。传输压缩包和校验文件后，在独立目录执行 sha256sum -c hal.tar.gz.sha256 再解压。Ubuntu 22.04 使用系统 Python、Git、Repo、clang++、file、binutils 及 AOSP 构建依赖。先检查实际数据卷配额、容器内存限制、可执行挂载和网络。清华镜像的 Repo 启动仓库可设置 REPO_URL=https://mirrors.tuna.tsinghua.edu.cn/git/git-repo 。不在系统盘同步。以下路径按实际数据盘替换。
 
     bash linux_stage.sh check /data/commvm
     bash linux_stage.sh probe /data/commvm

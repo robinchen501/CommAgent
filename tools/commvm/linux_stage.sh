@@ -30,7 +30,10 @@ if disk < 400*10**9 or mem < 56*10**9: sys.exit('Insufficient experimental resou
 if mem < 64*10**9: print('Below 64 GB recommendation. Limited parallelism, OOM possible.')
 with tempfile.TemporaryDirectory(dir=p) as d:
     a=pathlib.Path(d)/'a'
-    a.touch()
+    a.write_text("#!/bin/sh\nexit 0\n")
+    a.chmod(0o700)
+    import subprocess
+    subprocess.run([str(a)], check=True)
     if a.with_name('A').exists(): sys.exit('Case-sensitive disk needed')
 PY
  for cmd in git repo file clang++ readelf make; do command -v "$cmd" || exit 1; done

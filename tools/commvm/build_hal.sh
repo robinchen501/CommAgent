@@ -5,6 +5,8 @@ set -eo pipefail
 : "${ANDROID_BUILD_TOP:?source build/envsetup.sh and select a product}"
 : "${TARGET_PRODUCT:?select an emulator product}"
 : "${ANDROID_PRODUCT_OUT:?missing product output}"
+jobs=${COMMVM_JOBS:-6}
+case "$jobs" in 3|6) ;; *) exit 2 ;; esac
 src="$(cd "$(dirname "$0")" && pwd)"
 cd "$ANDROID_BUILD_TOP"
 audio=device/generic/goldfish/audio
@@ -16,7 +18,7 @@ work=$(mktemp -d)
 PYTHONDONTWRITEBYTECODE=1 python3 "$src/verify_hal.py" "$PWD/$audio" "$work/input.patch"
 git -C "$audio" apply -p5 "$work/input.patch"
 trap 'git -C "$audio" apply -R -p5 "$work/input.patch"' EXIT
-build/soong/soong_ui.bash --make-mode -j6 "$mod"
+build/soong/soong_ui.bash --make-mode -j"$jobs" "$mod"
 artifact="$ANDROID_PRODUCT_OUT/vendor/lib64/hw/$mod.so"
 test -s "$artifact"
 readelf -h "$artifact" | grep -E 'Machine:.*AArch64'
