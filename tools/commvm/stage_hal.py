@@ -4,7 +4,8 @@ import hashlib
 import mmap
 import subprocess
 from pathlib import Path
-from image_abi import partition, ExtFS, HAL, ALSA, abi, compare, artifact
+from dissect.extfs import ExtFS
+from image_abi import partition, HAL, ALSA, abi, compare, artifact
 
 
 def stage(sdk, candidate, digest, dest):
