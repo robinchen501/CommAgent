@@ -522,7 +522,7 @@ def scrcpy_raw_pcm_stream():
             time.sleep(0.15)
         if stream is None:
             raise RuntimeError("未能从 emulator-5588 建立 scrcpy 实时 PCM 流")
-        yield stream, bytearray(initial)
+        yield stream, LivePCMBuffer(initial)
     finally:
         if stream is not None:
             try:
@@ -547,8 +547,28 @@ def scrcpy_raw_pcm_stream():
         )
 
 
+class LivePCMBuffer(bytearray):
+    """Track actual socket waits per session, excluding time spent in other work."""
+
+    waited = 0.0
+    warned = False
+
+    def observe(self, complete, seconds):
+        if complete:
+            if self.warned:
+                print("CommVM 入站音频帧已恢复", flush=True)
+            self.waited = 0.0
+            self.warned = False
+        else:
+            self.waited += seconds
+            if not self.warned and self.waited >= 2.0:
+                self.warned = True
+                print("CommVM 入站等待超过 2 秒 · 未收到完整音频帧", flush=True)
+
+
 def drain_raw_frames(stream, raw_pending, timeout=0.05):
     """Read available bytes from scrcpy socket and return list of complete 20 ms raw frames."""
+    started = time.monotonic()
     readable, _, _ = select.select([stream], [], [], timeout)
     if readable:
         chunk = stream.recv(32768)
@@ -559,6 +579,8 @@ def drain_raw_frames(stream, raw_pending, timeout=0.05):
     while len(raw_pending) >= RAW_FRAME_BYTES:
         frames.append(bytes(raw_pending[:RAW_FRAME_BYTES]))
         del raw_pending[:RAW_FRAME_BYTES]
+    if isinstance(raw_pending, LivePCMBuffer):
+        raw_pending.observe(bool(frames), min(timeout, time.monotonic() - started))
     return frames
 
 
