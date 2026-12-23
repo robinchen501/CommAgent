@@ -397,7 +397,7 @@ def padded_audio(pcm, *, local_capture=False, continuation=False):
     if local_capture:
         before, after = (6400, 3200)
     elif continuation:
-        before, after = (7200, 4800)
+        before, after = (4800, 2400)
     else:
         before, after = (12800, 4800)
     data = bytes(before)+pcm+bytes(after)
@@ -625,8 +625,8 @@ def cache_files(adb):
 
 
 def new_clip(adb, before):
-    for _ in range(5):
-        time.sleep(.25)
+    for _ in range(7):
+        time.sleep(.15)
         added = cache_files(adb) - before
         if added:
             break
@@ -636,7 +636,7 @@ def new_clip(adb, before):
     def read():
         return adb('exec-out', 'cat', CACHE+'/'+name.decode('ascii'))
     raw = read()
-    time.sleep(.5)
+    time.sleep(.20)
     if not raw or raw != read() or cache_files(adb)-before != added:
         raise ValueError('unstable cache')
     return raw
@@ -808,7 +808,7 @@ def stream_packets(inject, data, make_packet, valid):
             last_sent = now
             stats['count'] += 1
         stats['elapsed'] = time.monotonic() - start
-        cancelled.wait(max(0, start + len(data)/16000 + .25 - time.monotonic()))
+        cancelled.wait(max(0, start + len(data)/16000 + .10 - time.monotonic()))
 
     duration = len(data) / 16000
     call = inject.future(packets(), timeout=max(duration * 1.15 + 4, duration + 5))
