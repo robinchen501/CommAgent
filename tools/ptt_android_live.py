@@ -352,14 +352,17 @@ class GroupFollowMonitor:
             self._last_switch_at = time.monotonic()
             # pop_switch_request already consumed its own sid. Keep any newer press.
 
-    def wait_current_group(self, target_group, since_ts, timeout=1.2):
+    def wait_current_group(self, target_group, since_ts, timeout=1.2, fail_fast_other=False):
         wanted = target_group.strip().lower()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:
                 evt = self._current_group_event
-            if evt and evt[1] >= since_ts and wanted == evt[0].strip().lower():
-                return True
+            if evt and evt[1] >= since_ts:
+                if wanted == evt[0].strip().lower():
+                    return True
+                if fail_fast_other:
+                    return False
             time.sleep(0.03)
         return False
 
@@ -698,13 +701,15 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         skip_confirm=True,
                         use_cache=True,
                     )
-                    confirmed = tapped and monitor.wait_current_group(target_group, switch_started_at, timeout=0.7)
+                    confirmed = tapped and monitor.wait_current_group(
+                        target_group, switch_started_at, timeout=0.7, fail_fast_other=True
+                    )
                     if not confirmed:
                         invalidate_group_tap_cache()
                         retry_started_at = time.monotonic()
                         tapped = switch_lab_group(
                             target_group,
-                            known_in_group=False,
+                            known_in_group=bool(tapped),
                             skip_confirm=True,
                             use_cache=False,
                         )

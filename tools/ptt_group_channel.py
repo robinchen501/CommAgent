@@ -43,7 +43,7 @@ uiautomator dump "$p" >/dev/null && cat "$p"
 
 
 def adb(*args, timeout=5):
-    return subprocess.run([ADB, *args], capture_output=True, text=True,
+    return subprocess.run([ADB, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                           check=True, timeout=timeout).stdout
 
 
@@ -74,7 +74,7 @@ BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 def _lab_dump():
     return subprocess.run(
         [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", DUMP],
-        capture_output=True, text=True, check=True, timeout=8,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=8,
     ).stdout
 
 
@@ -130,7 +130,7 @@ def _tap_bounds(bounds_str):
     cx, cy = center
     subprocess.run(
         [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "tap", str(cx), str(cy)],
-        capture_output=True, text=True, check=True, timeout=5,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5,
     )
     return True
 
@@ -172,7 +172,7 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False,
                     str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
                     f"input keyevent 4 && sleep 0.15 && input tap {cx} {cy}",
                 ],
-                capture_output=True, text=True, check=True, timeout=5,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5,
             )
             if skip_confirm:
                 return True
@@ -182,7 +182,7 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False,
                 str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
                 f"input keyevent 4 && sleep 0.12 && {DUMP}",
             ],
-            capture_output=True, text=True, check=True, timeout=8,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=8,
         ).stdout
     else:
         layout = _lab_dump()
@@ -192,7 +192,7 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False,
                 return True
             subprocess.run(
                 [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "keyevent", "4"],
-                capture_output=True, text=True, check=True, timeout=5,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5,
             )
             time.sleep(0.25)
             layout = _lab_dump()
@@ -202,7 +202,7 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False,
                 str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
                 "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1",
             ],
-            capture_output=True, text=True, timeout=8,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8,
         )
         for _ in range(5):
             time.sleep(0.5)
@@ -248,7 +248,7 @@ def open_lab_intercom_and_group(target_name=None):
             str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
             "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1",
         ],
-        capture_output=True, text=True, timeout=8,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8,
     )
     for _ in range(5):
         time.sleep(0.8)
@@ -266,7 +266,7 @@ def read_lab_channel():
     for attempt in range(3):
         out = subprocess.run(
             [str(LAB_ADB), "-P", LAB_PORT, "devices"],
-            capture_output=True, text=True, check=True, timeout=8,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=8,
         ).stdout
         if re.search(rf"^{re.escape(LAB_SERIAL)}\s+device(?:\s|$)", out, flags=re.M):
             found = True
@@ -296,7 +296,7 @@ def read_channel():
         return {"detail": "未找到 BlueStacks 的设备连接工具"}
     devices = connected_devices()
     if not devices:
-        subprocess.run([ADB, "connect", "127.0.0.1:5555"], capture_output=True, text=True, timeout=4)
+        subprocess.run([ADB, "connect", "127.0.0.1:5555"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
         devices = connected_devices()
     if not devices:
         return {"detail": "未连接到本机 BlueStacks 模拟器"}
