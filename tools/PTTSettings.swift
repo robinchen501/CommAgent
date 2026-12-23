@@ -1412,18 +1412,21 @@ final class TestSession: ObservableObject {
             var budget = DotRenderBudget(remaining: 240)
             var reportedInterim = false
             var seenQuestion = false
+            var lastDiag = "等待页面更新"
             var followUpUntil = deadline
             while !Task.isCancelled, Date() < min(deadline, followUpUntil) {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, self.running, !self.stopping, !self.manualDotRunning else { return }
                 do {
                     let row = try surface.readWithCount(target.field)
+                    if row == nil { lastDiag = "等待回复完成" }
                     let rowMatches = row.map {
                         $0.0 == gate.question || (!targetNorm.isEmpty && Self.normalizeDotQuestion($0.0) == targetNorm)
                     } ?? false
                     if rowMatches { seenQuestion = true }
                     if row != nil, !rowMatches {
                         if seenQuestion { return }
+                        lastDiag = "等待新问题气泡渲染"
                         // Dot has not rendered the newly submitted user bubble yet; keep waiting.
                         continue
                     }
@@ -1449,6 +1452,7 @@ final class TestSession: ObservableObject {
                     }
                 } catch {
                     let failure = error as? DotSurface.Failure ?? .ambiguous
+                    lastDiag = failure.rawValue
                     if budget.retry(failure) {
                         if !gate.emittedAny { gate = DotFinalGate(question) }
                         continue
@@ -1456,6 +1460,9 @@ final class TestSession: ObservableObject {
                     self.log("Dot 动态提取已停止 · \(failure.rawValue)")
                     return
                 }
+            }
+            if !Task.isCancelled, let self, self.running, !self.stopping, !gate.emittedAny {
+                self.log("Dot 等待回复超时（\(lastDiag)）")
             }
         }
     }

@@ -458,8 +458,8 @@ struct DotSurface {
         }
         if headingNode == nil {
             let bodyChildren = kids(body)
-            guard bodyChildren.count == 2, role(bodyChildren[0]) == "AXHeading",
-                  has(bodyChildren[1], "message-surface") else { throw Failure.ambiguous }
+            guard bodyChildren.count >= 2, role(bodyChildren[0]) == "AXHeading",
+                  bodyChildren.contains(where: { has($0, "message-surface") }) else { throw Failure.ambiguous }
             headingNode = bodyChildren[0]
         }
         let sender = heading(headingNode!)
@@ -488,10 +488,9 @@ struct DotSurface {
         guard lastAnswer.count >= 2 else { return nil }
         let qSurface = question.first { has($0, "message-surface") }
         let aSurface = lastAnswer.first { has($0, "message-surface") }
-        guard (question.count == 1 || (question.count == 2 && role(question[0]) == "AXHeading")),
-              lastAnswer.count == 2, let qSurface, let aSurface,
-              has(lastAnswer[1], "message-inline-actions"),
-              kids(lastAnswer[1]).contains(where: {
+        let inlineActions = lastAnswer.first { has($0, "message-inline-actions") }
+        guard let qSurface, let aSurface, let inlineActions,
+              kids(inlineActions).contains(where: {
                   role($0) == "AXButton" && ["回复","Reply"].contains(str($0, "AXDescription"))
               }), let q = plain(qSurface), let a = plain(aSurface) else { throw Failure.ambiguous }
         return (q.trimmingCharacters(in: .whitespacesAndNewlines), a, rows.count - 1)
@@ -565,30 +564,33 @@ struct DotSurface {
         guard let row = all.last(where: isRow), !has(row, "self") else { return nil }
         guard let body = try? dotBody(row, user: false) else { return nil }
         let parts = kids(body)
-        guard parts.count == 2, has(parts[0], "message-surface"), has(parts[1], "message-inline-actions"),
-              kids(parts[1]).contains(where: {
+        guard let surface = parts.first(where: { has($0, "message-surface") }),
+              let actions = parts.first(where: { has($0, "message-inline-actions") }),
+              kids(actions).contains(where: {
                   role($0) == "AXButton" && ["回复", "Reply"].contains(str($0, "AXDescription"))
               }),
-              let text = plain(parts[0])?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let text = plain(surface)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else { return nil }
         return (row, text)
     }
 
     static func plain(_ node: AXUIElement, depth: Int = 0) -> String? {
-        guard depth < 12 else { return nil }
+        guard depth < 20 else { return "" }
         let kind = role(node)
-        if kind == "AXStaticText" { return attr(node, "AXValue") as? String }
-        // Skip bullet markers and trailing source-citation links so voice playback stays clean.
-        if kind == "AXListMarker" || kind == "AXLink" { return "" }
-        guard ["AXGroup", "AXList", "AXHeading", "AXListItem"].contains(kind) else { return nil }
+        if kind == "AXStaticText" { return attr(node, "AXValue") as? String ?? "" }
+        // Skip bullet markers, source-citation links/buttons, images, and dividers so voice playback stays clean.
+        if ["AXListMarker", "AXLink", "AXButton", "AXPopUpButton", "AXMenuButton",
+            "AXImage", "AXSplitter", "AXCheckBox", "AXDisclosureTriangle",
+            "AXProgressIndicator"].contains(kind) { return "" }
         let parts = kids(node)
-        guard (1...64).contains(parts.count) else { return nil }
+        if parts.isEmpty { return "" }
         var pieces: [String] = []
-        for part in parts {
-            guard let value = plain(part, depth: depth + 1) else { return nil }
-            if !value.isEmpty { pieces.append(value) }
+        for part in parts.prefix(256) {
+            if let value = plain(part, depth: depth + 1), !value.isEmpty {
+                pieces.append(value)
+            }
         }
-        let sep = (kind == "AXList") ? "\n" : ""
+        let sep = ["AXList", "AXTable", "AXRow"].contains(kind) ? "\n" : ""
         return pieces.joined(separator: sep)
     }
     enum Failure: String, Error {
