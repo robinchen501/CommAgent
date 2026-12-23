@@ -78,12 +78,56 @@ def _lab_dump():
     ).stdout
 
 
-def _tap_bounds(bounds_str):
+_GROUP_TAP_CACHE = {}
+
+
+def invalidate_group_tap_cache():
+    _GROUP_TAP_CACHE.clear()
+
+
+def _bounds_center(bounds_str):
     match = BOUNDS_RE.fullmatch(bounds_str or "")
     if not match:
-        return False
+        return None
     x1, y1, x2, y2 = map(int, match.groups())
-    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def _update_group_tap_cache(layout):
+    if not layout.strip().startswith("<"):
+        return
+    try:
+        root = XML.fromstring(layout.strip())
+    except XML.ParseError:
+        return
+    updated = {}
+    for node in root.iter("node"):
+        if node.get("resource-id") == RESOURCE + "tv_name":
+            text = (node.get("text") or "").strip().lower()
+            center = _bounds_center(node.get("bounds") or "")
+            if text and center:
+                updated[text] = center
+    if updated:
+        _GROUP_TAP_CACHE.clear()
+        _GROUP_TAP_CACHE.update(updated)
+
+
+def _cached_group_center(wanted):
+    if not wanted or not _GROUP_TAP_CACHE:
+        return None
+    if wanted in _GROUP_TAP_CACHE:
+        return _GROUP_TAP_CACHE[wanted]
+    for name, center in _GROUP_TAP_CACHE.items():
+        if wanted in name:
+            return center
+    return None
+
+
+def _tap_bounds(bounds_str):
+    center = _bounds_center(bounds_str)
+    if not center:
+        return False
+    cx, cy = center
     subprocess.run(
         [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "tap", str(cx), str(cy)],
         capture_output=True, text=True, check=True, timeout=5,
@@ -114,11 +158,24 @@ def _ensure_talk_tab(layout):
     return layout
 
 
-def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False):
+def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False, use_cache=True):
     """Switch Android 35 Xiaomi Intercom to target_name (or first recent group if None)."""
     if not LAB_ADB.is_file():
         return False
     wanted = (target_name or "").strip().lower()
+    if use_cache and known_in_group and wanted:
+        cached = _cached_group_center(wanted)
+        if cached is not None:
+            cx, cy = cached
+            subprocess.run(
+                [
+                    str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
+                    f"input keyevent 4 && sleep 0.15 && input tap {cx} {cy}",
+                ],
+                capture_output=True, text=True, check=True, timeout=5,
+            )
+            if skip_confirm:
+                return True
     if known_in_group and wanted:
         layout = subprocess.run(
             [
@@ -153,6 +210,7 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False)
             if PACKAGE in layout:
                 break
     layout = _ensure_talk_tab(layout)
+    _update_group_tap_cache(layout)
     target_bounds = None
     for attempt in range(2):
         if wanted:
@@ -167,6 +225,7 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False)
         if attempt == 0:
             time.sleep(0.25)
             layout = _ensure_talk_tab(_lab_dump())
+            _update_group_tap_cache(layout)
     if not target_bounds or not _tap_bounds(target_bounds):
         return False
     if skip_confirm:

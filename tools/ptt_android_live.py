@@ -20,7 +20,7 @@ import time
 import numpy as np
 
 from commvm.own_floor import ExactFloor, FloorPermit, frame as floor_frame, member as floor_member, scope_and_clock
-from ptt_group_channel import read_lab_channel, switch_lab_group
+from ptt_group_channel import invalidate_group_tap_cache, read_lab_channel, switch_lab_group
 from ptt_telemic import CACHE, PCM_BYTES_PER_SECOND, PCM_HEADER, app_message, app_reply, decode_clip, dictate, wait_for_app
 from ptt_to_codex import PTTChime, PTT_RELEASE_GUARD_FRAMES
 
@@ -69,7 +69,7 @@ CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
 GROUP_SWITCH_DEBOUNCE_SECONDS = 0.25
-CHANNEL_SWITCH_COALESCE_SECONDS = 0.85
+CHANNEL_SWITCH_COALESCE_SECONDS = 0.35
 SPEAK_STARTED_RE = re.compile(
     r"onSpeakEvent\s*:SpeakEvent\{.*?_groupName='([^']+)'.*?sid=(\d+).*?_speakType=MEMBER_STARTED"
 )
@@ -686,20 +686,37 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         bridge.cancel()
                     target_group, first_sid = switch_req
                     monitor.set_active_group(target_group)
+                    reason_label = "新语音" if first_sid else "频道切入"
+                    # Switch the macOS target app in parallel with Android group UI switching
+                    # so window focus follows the walkie-talkie knob without waiting for uiautomator.
+                    print(f"检测到「{target_group}」群{reason_label} · 正在切换群聊", flush=True)
+                    print(f"PTT_SWITCH_GROUP:{target_group}", flush=True)
                     switch_started_at = time.monotonic()
-                    tapped = switch_lab_group(target_group, known_in_group=bool(current_group), skip_confirm=True)
-                    confirmed = tapped and monitor.wait_current_group(target_group, switch_started_at, timeout=1.2)
-                    if not confirmed and tapped:
-                        confirmed = (read_lab_channel().get("name") or "").strip().lower() == target_group.strip().lower()
+                    tapped = switch_lab_group(
+                        target_group,
+                        known_in_group=bool(current_group),
+                        skip_confirm=True,
+                        use_cache=True,
+                    )
+                    confirmed = tapped and monitor.wait_current_group(target_group, switch_started_at, timeout=0.7)
+                    if not confirmed:
+                        invalidate_group_tap_cache()
+                        retry_started_at = time.monotonic()
+                        tapped = switch_lab_group(
+                            target_group,
+                            known_in_group=False,
+                            skip_confirm=True,
+                            use_cache=False,
+                        )
+                        confirmed = tapped and monitor.wait_current_group(target_group, retry_started_at, timeout=1.0)
+                        if not confirmed and tapped:
+                            confirmed = (read_lab_channel().get("name") or "").strip().lower() == target_group.strip().lower()
+                    switched = wait_for_app_draining(stream, raw_pending, stopping, 8.0)
                     if confirmed:
                         monitor.mark_switch_succeeded()
                         current_group = target_group
                         pre_roll.clear()
                         active_streak = 0
-                        reason_label = "新语音" if first_sid else "频道切入"
-                        print(f"检测到「{target_group}」群{reason_label} · 已自动切换群聊", flush=True)
-                        print(f"PTT_SWITCH_GROUP:{target_group}", flush=True)
-                        switched = wait_for_app_draining(stream, raw_pending, stopping, 8.0)
                         if switched and first_sid and first_sid != "0":
                             # Wait briefly for Xiaomi Intercom to finish caching the first utterance,
                             # but break immediately if user already started a new press in the target group.
