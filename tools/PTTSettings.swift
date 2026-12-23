@@ -1979,10 +1979,29 @@ final class TestSession: ObservableObject {
                 onReady(pinned)
                 return
             }
-            let result = await TypingTarget.currentComposer(for: app)
+            var result = await TypingTarget.currentComposer(for: app)
+            if case .unavailable = result {
+                switch autoLaunchTargetAppIfNeeded(app) {
+                case .launched, .coolingDown:
+                    status = "正在自动打开 \(app.label) · 等待聊天窗口就绪…"
+                    log("检测到 \(app.label) 未运行 · 正在自动打开并等待窗口就绪…")
+                    for _ in 0..<12 {
+                        try? await Task.sleep(for: .milliseconds(500))
+                        guard !Task.isCancelled else { break }
+                        let retry = await TypingTarget.currentComposer(for: app)
+                        if case .ready = retry {
+                            result = retry
+                            break
+                        }
+                    }
+                case .notInstalled:
+                    break
+                }
+            }
             selectingTypingTarget = false
             switch result {
             case .ready(let target):
+                clearMissingTargetAlert()
                 if target.clipboardCompat {
                     self.log("\(app.label) 未暴露标准输入框，已启用兼容模式（请确保光标停留在聊天输入框内）")
                 }
@@ -1992,8 +2011,8 @@ final class TestSession: ObservableObject {
                 alertMissingTarget(
                     app,
                     closedMidSession: false,
-                    statusMessage: "\(app.label) 未运行 · 请先打开目标聊天",
-                    logMessage: "⚠️ \(app.label) 未运行 · 请先打开 \(app.label) 目标聊天后再点「启动」"
+                    statusMessage: "\(app.label) 正在启动或未就绪 · 请待窗口打开后再点「启动」",
+                    logMessage: "⚠️ \(app.label) 尚未就绪 · 请待 \(app.label) 聊天窗口打开后再点「启动」"
                 )
             case .background:
                 status = "未能将 \(app.label) 窗口切到前台"
