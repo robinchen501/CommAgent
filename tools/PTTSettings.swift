@@ -2640,7 +2640,8 @@ final class TestSession: ObservableObject {
         }
         desiredTargetApp = nextApp
         if nextApp.isMuse { noteMuseActivity() }
-        if typingTarget?.targetApp == nextApp {
+        if let existing = typingTarget, existing.targetApp == nextApp,
+           !existing.app.isTerminated, Self.isAppRunning(bundleIdentifier: nextApp.bundleIdentifier) {
             replyToCapture(true)
             return
         }
@@ -2825,11 +2826,22 @@ final class TestSession: ObservableObject {
             guard target.isFocused, self.matchesDotList(target) else {
                 if let bid = target.app.bundleIdentifier, !Self.isAppRunning(bundleIdentifier: bid) {
                     if let closedApp = target.targetApp ?? TypingApp.matching(bundleIdentifier: bid) {
-                        self.alertMissingTarget(
-                            closedApp,
-                            closedMidSession: true,
-                            statusMessage: "⚠️ \(closedApp.label) 已被关闭（未运行）· 请先重新打开目标聊天"
-                        )
+                        self.missingTargetApp = closedApp
+                        self.missingTargetClosedMidSession = true
+                        switch self.autoLaunchTargetAppIfNeeded(closedApp) {
+                        case .launched:
+                            self.status = "正在自动打开 \(closedApp.label) · 启动就绪后下次按键自动上屏"
+                            self.log("检测到 \(closedApp.label) 已被关闭 · 正在自动重新打开，启动就绪后下次按键自动上屏")
+                        case .coolingDown:
+                            self.status = "正在等待 \(closedApp.label) 启动就绪 · 本段已跳过"
+                            self.log("正在等待 \(closedApp.label) 启动就绪 · 本段已跳过")
+                        case .notInstalled:
+                            self.alertMissingTarget(
+                                closedApp,
+                                closedMidSession: true,
+                                statusMessage: "⚠️ \(closedApp.label) 已被关闭（未运行）· 请先重新打开目标聊天"
+                            )
+                        }
                         self.replyToCapture(false)
                     } else {
                         self.skipNativeDictation("⚠️ \(target.name) 已被关闭（未运行）· 请先重新打开目标聊天")
