@@ -170,7 +170,7 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False,
             subprocess.run(
                 [
                     str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
-                    f"input keyevent 4 && sleep 0.15 && input tap {cx} {cy}",
+                    f"input keyevent 4 && sleep 0.30 && input tap {cx} {cy}",
                 ],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5,
             )
