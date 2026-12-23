@@ -2416,16 +2416,52 @@ final class TestSession: ObservableObject {
         status = "已复制日志"
     }
 
+    private let logFileQueue = DispatchQueue(label: "local.ptt.commagent.log", qos: .utility)
+    private lazy var logFileURL: URL = {
+        let dir = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(".ptt-runtime", isDirectory: true)
+        return dir.appendingPathComponent("commagent.log")
+    }()
+    private let logDateStamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
     private func log(_ message: String) {
-        let stamp = logClock.string(from: Date())
+        let now = Date()
+        let stamp = logClock.string(from: now)
+        let day = logDateStamp.string(from: now)
+        var diskLines: [String] = []
         for line in message.split(whereSeparator: \.isNewline) {
             let formatted = "[\(stamp)] \(line)"
             output += formatted + "\n"
             nextLogID += 1
             logEntries.append(LogEntry(id: nextLogID, text: formatted))
+            diskLines.append("\(day) \(formatted)\n")
         }
         if output.count > 40_000 { output = String(output.suffix(40_000)) }
         if logEntries.count > 180 { logEntries.removeFirst(logEntries.count - 180) }
+        if !diskLines.isEmpty {
+            let payload = Data(diskLines.joined().utf8)
+            let url = logFileURL
+            logFileQueue.async {
+                let fm = FileManager.default
+                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if let attrs = try? fm.attributesOfItem(atPath: url.path),
+                   let size = attrs[.size] as? UInt64, size > 2_097_152 {
+                    let backup = url.appendingPathExtension("1")
+                    try? fm.removeItem(at: backup)
+                    try? fm.moveItem(at: url, to: backup)
+                }
+                if fm.fileExists(atPath: url.path), let fh = try? FileHandle(forWritingTo: url) {
+                    defer { try? fh.close() }
+                    _ = try? fh.seekToEnd()
+                    try? fh.write(contentsOf: payload)
+                } else {
+                    try? payload.write(to: url, options: .atomic)
+                }
+            }
+        }
     }
 
     private func logFirstText(_ text: String) {
@@ -3159,7 +3195,8 @@ final class TestSession: ObservableObject {
                     continue
                 }
                 stableSamples += 1
-                if stableSamples < 4 { continue }
+                let requiredSamples = (allowEnding && !self.withoutTrailingPunctuation(added).hasSuffix(self.directEndPhrase)) ? 7 : 4
+                if stableSamples < requiredSamples { continue }
                 if self.manualDotRunning { self.manualDotConfirmedDraft = text }
                 self.log(self.manualDotRunning ? "豆包已写入草稿" : "豆包已写入：\(added)")
                 textReceived = true
