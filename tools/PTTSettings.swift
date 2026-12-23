@@ -1468,6 +1468,7 @@ final class TestSession: ObservableObject {
     }
 
     private func watchMuseReply(nonce: String, window: AXUIElement, anchor: AXUIElement?) {
+        noteMuseActivity()
         inlineDotReader?.cancel()
         inlineDotReading = true
         let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
@@ -1612,6 +1613,165 @@ final class TestSession: ObservableObject {
     @Published private(set) var typingMode = false
     @Published private(set) var savedDraft: String?
     @Published private(set) var activeChannelName: String?
+    @Published private(set) var museMemoryMB: Double?
+    @Published private(set) var restartingMuse = false
+    private var museWatchTask: Task<Void, Never>?
+    private var lastMuseActivityAt: Date = .distantPast
+    private var lastMuseAutoRestartAt: Date = .distantPast
+    private var restartingMuseInternally = false
+
+    func noteMuseActivity() {
+        lastMuseActivityAt = Date()
+    }
+
+    func startMuseMemoryMonitor() {
+        guard museWatchTask == nil else { return }
+        museWatchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.checkMuseMemory(allowAutoRestart: true)
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    func restartMuseNow() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.restartMuse(background: false, reason: "手动重启 Muse 释放内存")
+        }
+    }
+
+    private func checkMuseMemory(allowAutoRestart: Bool) async {
+        let museApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.meta.endo")
+            .first(where: { !$0.isTerminated })
+        guard let museApp else {
+            museMemoryMB = nil
+            return
+        }
+        let launchSec = museApp.launchDate?.timeIntervalSince1970
+        let safariLaunchSec = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari")
+            .first(where: { !$0.isTerminated })?.launchDate?.timeIntervalSince1970
+        let measured = await Task.detached(priority: .utility) {
+            Self.measureMuseMemoryMB(museLaunchSec: launchSec, safariLaunchSec: safariLaunchSec)
+        }.value
+        museMemoryMB = measured
+        guard allowAutoRestart, !restartingMuseInternally, let mb = measured else { return }
+        let enabled = UserDefaults.standard.object(forKey: "pttMuseAutoRestartEnabled") as? Bool ?? true
+        guard enabled else { return }
+        let storedThreshold = UserDefaults.standard.integer(forKey: "pttMuseRestartThresholdMB")
+        let thresholdMB = Double(storedThreshold > 0 ? storedThreshold : 1228)
+        guard mb >= thresholdMB else { return }
+        // Guardrails: only restart when Muse has been running >= 3 min, is in background,
+        // no voice/reply session is active, idle >= 90s, and cooldown >= 15 min.
+        let now = Date()
+        if let launched = museApp.launchDate, now.timeIntervalSince(launched) < 180 { return }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.meta.endo" { return }
+        if inlineDotReading || preparingDoubao || handsFreeActive { return }
+        if now.timeIntervalSince(lastMuseActivityAt) < 90 { return }
+        if now.timeIntervalSince(lastMuseAutoRestartAt) < 900 { return }
+        let gbStr = String(format: "%.2f", mb / 1024.0)
+        let thStr = String(format: "%.1f", thresholdMB / 1024.0)
+        await restartMuse(background: true, reason: "Muse 后台空闲内存已达 \(gbStr) GB（阈值 \(thStr) GB）· 自动静默重启释放内存")
+    }
+
+    private func restartMuse(background: Bool, reason: String) async {
+        guard !restartingMuseInternally else { return }
+        restartingMuseInternally = true
+        restartingMuse = true
+        defer {
+            restartingMuseInternally = false
+            restartingMuse = false
+        }
+        log(reason)
+        let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.meta.endo")
+            .filter { !$0.isTerminated }
+        for app in runningApps {
+            _ = app.terminate()
+        }
+        let quitDeadline = Date().addingTimeInterval(4.0)
+        while Date() < quitDeadline && Self.isAppRunning(bundleIdentifier: "com.meta.endo") {
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        if Self.isAppRunning(bundleIdentifier: "com.meta.endo") {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.meta.endo") where !app.isTerminated {
+                _ = app.forceTerminate()
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+        }
+        if typingTarget?.targetApp?.isMuse == true {
+            typingTarget = nil
+        }
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.meta.endo") else {
+            log("未找到 Muse 安装路径，无法自动重新打开")
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = !background
+        do {
+            _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            if background { lastMuseAutoRestartAt = Date() }
+            try? await Task.sleep(for: .seconds(3))
+            await checkMuseMemory(allowAutoRestart: false)
+            if let afterMB = museMemoryMB {
+                log(String(format: "Muse 已重启完成 · 当前内存约 %.2f GB", afterMB / 1024.0))
+            } else {
+                log("Muse 已重启完成")
+            }
+        } catch {
+            log("自动重新打开 Muse 失败：\(error.localizedDescription)")
+        }
+    }
+
+    private nonisolated static func measureMuseMemoryMB(museLaunchSec: TimeInterval?, safariLaunchSec: TimeInterval?) -> Double? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/ps")
+        task.arguments = ["-axo", "rss=,lstart=,command="]
+        let out = Pipe()
+        task.standardOutput = out
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0, let text = String(data: data, encoding: .utf8) else { return nil }
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "EEE MMM d HH:mm:ss yyyy"
+            var totalKB: Double = 0
+            var foundMuse = false
+            for rawLine in text.split(separator: "\n") {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.isEmpty { continue }
+                let tokens = line.split(maxSplits: 6, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+                guard tokens.count >= 7, let rssKB = Double(tokens[0]) else { continue }
+                let cmd = String(tokens[6])
+                if cmd.contains("/Applications/Muse.app/Contents/MacOS/Muse")
+                    || (cmd.contains("EndoCrashpadHandler") && cmd.contains("com.meta.endo")) {
+                    foundMuse = true
+                    totalKB += rssKB
+                } else if cmd.contains("com.apple.WebKit.WebContent.xpc")
+                            && !cmd.contains("EnhancedSecurity"),
+                          let museLaunchSec {
+                    let lstart = tokens[1...5].joined(separator: " ")
+                    if let procDate = df.date(from: lstart) {
+                        let procSec = procDate.timeIntervalSince1970
+                        let deltaMuse = abs(procSec - museLaunchSec)
+                        if deltaMuse <= 15 {
+                            if let safariLaunchSec, abs(procSec - safariLaunchSec) < deltaMuse {
+                                continue
+                            }
+                            totalKB += rssKB
+                        }
+                    }
+                }
+            }
+            return foundMuse ? (totalKB / 1024.0) : nil
+        } catch {
+            return nil
+        }
+    }
 
     static func isAppRunning(bundleIdentifier: String) -> Bool {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
@@ -1685,6 +1845,7 @@ final class TestSession: ObservableObject {
 
     func handleWorkspaceAppTerminated(_ app: NSRunningApplication) {
         guard let bid = app.bundleIdentifier, !Self.isAppRunning(bundleIdentifier: bid) else { return }
+        if bid == "com.meta.endo" && restartingMuseInternally { return }
         guard running && typingMode else { return }
         let activeApp = desiredTargetApp ?? typingTarget?.targetApp ?? TypingApp.matching(bundleIdentifier: typingTarget?.app.bundleIdentifier)
         if let activeApp, activeApp.bundleIdentifier == bid {
@@ -2467,6 +2628,7 @@ final class TestSession: ObservableObject {
             return
         }
         desiredTargetApp = nextApp
+        if nextApp.isMuse { noteMuseActivity() }
         if typingTarget?.targetApp == nextApp {
             replyToCapture(true)
             return
@@ -3603,6 +3765,8 @@ struct SettingsView: View {
     @AppStorage("pttRecognitionEngine") private var engine = Engine.local
     @AppStorage("pttTargetSelection") private var targetSelectionID = "auto"
     @AppStorage("pttFeedbackSoundsEnabled") private var feedbackSoundsEnabled = true
+    @AppStorage("pttMuseAutoRestartEnabled") private var museAutoRestartEnabled = true
+    @AppStorage("pttMuseRestartThresholdMB") private var museRestartThresholdMB = 1228
     @State private var targets: [TypingApp] = TypingApp.loadAll()
     @State private var showTargetManager = false
     @State private var newTargetName = ""
@@ -4039,7 +4203,10 @@ struct SettingsView: View {
             }
         }
         .frame(minWidth: 720, minHeight: 470)
-        .onAppear { loadPlan() }
+        .onAppear {
+            loadPlan()
+            session.startMuseMemoryMonitor()
+        }
         .task(id: page) { if page == .connection { await refreshChannel() } }
         .sheet(isPresented: $showFormalSetup, onDismiss: { session.release(.assisted) }) {
             formalSetup
@@ -4094,6 +4261,16 @@ struct SettingsView: View {
         }
         let label = TypingApp.selectionLabel(for: targetSelectionID, in: targets)
         return "使用豆包自动听写，定位当前 \(label) 聊天的输入框"
+    }
+
+    private var museMemoryCaption: String {
+        let current: String
+        if let mb = session.museMemoryMB {
+            current = String(format: "当前 Muse 约 %.2f GB", mb / 1024.0)
+        } else {
+            current = "Muse 未运行"
+        }
+        return "\(current) · 仅在后台空闲超过 90 秒、无听写/回复任务且超阈值时静默重启（最短间隔 15 分钟）。"
     }
 
     private var resolvedTargetSummary: String {
@@ -4363,6 +4540,26 @@ struct SettingsView: View {
                     .disabled(!feedbackSoundsEnabled)
                 }
                 Text("成功按回车发送时播放轻音 Tink，未识别或跳过时播放 Basso，方便盲操作确认。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Divider()
+                HStack {
+                    Toggle("Muse 空闲内存过高时自动重启", isOn: $museAutoRestartEnabled)
+                    Picker("", selection: $museRestartThresholdMB) {
+                        Text("1.0 GB").tag(1024)
+                        Text("1.2 GB").tag(1228)
+                        Text("1.5 GB").tag(1536)
+                        Text("2.0 GB").tag(2048)
+                    }
+                    .labelsHidden()
+                    .frame(width: 92)
+                    .disabled(!museAutoRestartEnabled)
+                    Button(session.restartingMuse ? "重启中…" : "立即重启") {
+                        session.restartMuseNow()
+                    }
+                    .disabled(session.restartingMuse || session.museMemoryMB == nil)
+                }
+                Text(museMemoryCaption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Divider()
