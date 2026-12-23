@@ -342,12 +342,16 @@ struct TypingTarget {
                                       automaticallySelected: true, targetApp: targetApp)
                     if target.isFocused { return target }
                     _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                    try? await Task.sleep(for: .milliseconds(250))
-                    if target.isFocused { return target }
+                    for _ in 0..<5 {
+                        try? await Task.sleep(for: .milliseconds(40))
+                        if target.isFocused { return target }
+                    }
                     guard !Task.isCancelled else { return nil }
                     if target.clickVerifiedEditor(in: application) {
-                        try? await Task.sleep(for: .milliseconds(250))
-                        if target.isFocused { return target }
+                        for _ in 0..<5 {
+                            try? await Task.sleep(for: .milliseconds(40))
+                            if target.isFocused { return target }
+                        }
                     }
                 }
                 // The web editor may only become an accessibility text area after a click.
@@ -355,18 +359,20 @@ struct TypingTarget {
                 if attempt >= 2 && !triedComposerSurface {
                     triedComposerSurface = true
                     if clickComposerSurface(for: targetApp, app: app, window: window, frame: frame) {
-                        try? await Task.sleep(for: .milliseconds(350))
-                        if var focused = selectedField(), focused.app.processIdentifier == app.processIdentifier,
-                           CFEqual(focused.window, window),
-                           isComposerCandidate(focused.field, for: targetApp, in: frame) {
-                            focused.automaticallySelected = true
-                            focused.targetApp = targetApp
-                            return focused
+                        for _ in 0..<6 {
+                            try? await Task.sleep(for: .milliseconds(50))
+                            if var focused = selectedField(), focused.app.processIdentifier == app.processIdentifier,
+                               CFEqual(focused.window, window),
+                               isComposerCandidate(focused.field, for: targetApp, in: frame) {
+                                focused.automaticallySelected = true
+                                focused.targetApp = targetApp
+                                return focused
+                            }
                         }
                     }
                 }
             }
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(80))
         }
         return nil
     }
@@ -386,11 +392,23 @@ struct TypingTarget {
     private static func bringToFront(_ app: NSRunningApplication, window: AXUIElement?) async -> Bool {
         guard !app.isTerminated else { return false }
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-            guard let url = app.bundleURL else { return false }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            configuration.addsToRecentItems = false
-            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            _ = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            if let window {
+                if (value(window, kAXMinimizedAttribute) as? Bool) == true {
+                    _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+                _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            }
+            for _ in 0..<4 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier { return true }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            if let url = app.bundleURL {
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                configuration.addsToRecentItems = false
+                _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            }
         }
         if let window {
             if (value(window, kAXMinimizedAttribute) as? Bool) == true {
@@ -398,9 +416,9 @@ struct TypingTarget {
             }
             _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         }
-        for _ in 0..<15 {
+        for _ in 0..<24 {
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier { return true }
-            try? await Task.sleep(for: .milliseconds(120))
+            try? await Task.sleep(for: .milliseconds(40))
         }
         return false
     }
