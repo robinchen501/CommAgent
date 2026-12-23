@@ -35,8 +35,9 @@ def _normalize_pcm(raw, *, compress=False):
     frames = len(raw) // 2
     if not 800 <= frames <= 440000:
         raise ValueError('invalid format or duration')
-    samples = array.array('h', raw)
-    peak = max(map(abs, samples))
+    import numpy as np
+    samples = np.frombuffer(raw, '<i2').astype(np.float64)
+    peak = float(np.max(np.abs(samples)))
     if peak < 100:
         raise ValueError('silent output')
     if compress:
@@ -47,21 +48,20 @@ def _normalize_pcm(raw, *, compress=False):
         drive = 2.0
         norm = 14000.0 / math.tanh(drive)
         inv_peak = drive / peak
-        onset = next((i for i, v in enumerate(samples) if abs(v) >= 200), len(samples))
-        boost_end = onset + 2800   # 350 ms @ 8 kHz
-        taper_end = boost_end + 1600  # 200 ms smooth taper
-        out = array.array('h', [0] * len(samples))
-        for i, v in enumerate(samples):
-            if onset <= i < boost_end:
-                gain = 1.33
-            elif boost_end <= i < taper_end:
-                gain = 1.33 - 0.33 * (i - boost_end) / 1600.0
-            else:
-                gain = 1.0
-            out[i] = max(-14000, min(14000, round(math.tanh(v * gain * inv_peak) * norm)))
-        raw = out.tobytes()
+        loud = np.flatnonzero(np.abs(samples) >= 200)
+        onset = int(loud[0]) if len(loud) else frames
+        boost_end = min(frames, onset + 2800)   # 350 ms @ 8 kHz
+        taper_end = min(frames, boost_end + 1600)  # 200 ms smooth taper
+        gain = np.ones(frames, dtype=np.float64)
+        if onset < boost_end:
+            gain[onset:boost_end] = 1.33
+        if boost_end < taper_end:
+            t = np.arange(taper_end - boost_end, dtype=np.float64)
+            gain[boost_end:taper_end] = 1.33 - 0.33 * t / 1600.0
+        shaped = np.tanh(samples * gain * inv_peak) * norm
+        raw = np.clip(np.rint(shaped), -14000, 14000).astype('<i2').tobytes()
     elif peak > 14000:
-        raw = array.array('h', (round(v * 14000 / peak) for v in samples)).tobytes()
+        raw = np.rint(samples * (14000.0 / peak)).astype('<i2').tobytes()
     return bytes(3200) + raw + bytes(4000)
 
 
