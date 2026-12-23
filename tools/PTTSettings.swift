@@ -1394,24 +1394,42 @@ final class TestSession: ObservableObject {
         lastProactiveDotRow = nil
     }
 
+    private static func normalizeDotQuestion(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "，。？！、,.?!:：;；"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func watchInlineDotReply(nonce: String, surface: DotSurface, question: String, target: TypingTarget) {
         inlineDotReader?.cancel()
         inlineDotReading = true
         let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
         let deadline = Date().addingTimeInterval(90)
+        let targetNorm = Self.normalizeDotQuestion(question)
         inlineDotReader = Task { @MainActor [weak self] in
             defer { self?.inlineDotReading = false }
             var gate = DotFinalGate(question)
             var budget = DotRenderBudget(remaining: 240)
             var reportedInterim = false
+            var seenQuestion = false
             var followUpUntil = deadline
             while !Task.isCancelled, Date() < min(deadline, followUpUntil) {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, self.running, !self.stopping, !self.manualDotRunning else { return }
                 do {
                     let row = try surface.readWithCount(target.field)
+                    let rowMatches = row.map {
+                        $0.0 == gate.question || (!targetNorm.isEmpty && Self.normalizeDotQuestion($0.0) == targetNorm)
+                    } ?? false
+                    if rowMatches { seenQuestion = true }
+                    if let row, !rowMatches {
+                        if seenQuestion { return }
+                        // Dot has not rendered the newly submitted user bubble yet; keep waiting.
+                        continue
+                    }
                     let wasEmitted = gate.emittedAny
-                    if let text = gate.observe(user: row?.0, answer: row?.1, complete: row != nil,
+                    if let text = gate.observe(user: rowMatches ? gate.question : row?.0,
+                                               answer: row?.1, complete: row != nil,
                                                assistantCount: row?.2 ?? 1, maxChars: maxChars) {
                         guard !Task.isCancelled, self.running, !self.stopping else { return }
                         if let latest = DotSurface.latestAssistantRow(target.field)?.0 {
@@ -1428,9 +1446,6 @@ final class TestSession: ObservableObject {
                     if gate.waitingAfterInterim && !reportedInterim {
                         reportedInterim = true
                         self.log("Dot 收到过渡提示 · 继续等待最终回复")
-                    }
-                    if let row {
-                        guard row.0 == gate.question else { return }
                     }
                 } catch {
                     let failure = error as? DotSurface.Failure ?? .ambiguous
@@ -2429,7 +2444,16 @@ final class TestSession: ObservableObject {
             return
         }
         typingTask = Task { @MainActor in
-            let result = await TypingTarget.currentComposer(for: nextApp)
+            var result = await TypingTarget.currentComposer(for: nextApp)
+            if case .ready = result {
+            } else if case .unavailable = result {
+            } else if !Task.isCancelled, !self.stopping {
+                // Background Electron windows can take ~200ms after activation to paint AX composer nodes.
+                try? await Task.sleep(for: .milliseconds(200))
+                if !Task.isCancelled, !self.stopping {
+                    result = await TypingTarget.currentComposer(for: nextApp)
+                }
+            }
             guard !Task.isCancelled, !self.stopping else {
                 self.replyToCapture(false)
                 return

@@ -120,12 +120,13 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False)
         return False
     wanted = (target_name or "").strip().lower()
     if known_in_group and wanted:
-        subprocess.run(
-            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "input", "keyevent", "4"],
-            capture_output=True, text=True, check=True, timeout=5,
-        )
-        time.sleep(0.25)
-        layout = _lab_dump()
+        layout = subprocess.run(
+            [
+                str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
+                f"input keyevent 4 && sleep 0.12 && {DUMP}",
+            ],
+            capture_output=True, text=True, check=True, timeout=8,
+        ).stdout
     else:
         layout = _lab_dump()
         current = group_title(layout) if layout.strip().startswith("<") else None
