@@ -398,6 +398,8 @@ class RadioTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tx.compensate_pcm(pcm, bad)
         with patch.dict(os.environ, {'COMMVM_INPUT_PPM': ''}, clear=False):
+            self.assertEqual(tx._configured_input_ppm(), tx.DEFAULT_INPUT_PPM)
+        with patch.dict(os.environ, {'COMMVM_INPUT_PPM': '0'}, clear=False):
             self.assertEqual(tx._configured_input_ppm(), 0)
         with patch.dict(os.environ, {'COMMVM_INPUT_PPM': '5550'}, clear=False):
             self.assertEqual(tx._configured_input_ppm(), 5550)

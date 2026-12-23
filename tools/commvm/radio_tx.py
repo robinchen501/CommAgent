@@ -348,10 +348,13 @@ def compensate_pcm(pcm, ppm=0):
     return np.rint(np.interp(positions, np.arange(len(samples)), samples)).astype('<i2').tobytes()
 
 
+DEFAULT_INPUT_PPM = 5568
+
+
 def _configured_input_ppm():
     raw = os.environ.get('COMMVM_INPUT_PPM', '').strip()
     if not raw:
-        return 0
+        return DEFAULT_INPUT_PPM
     try:
         ppm = int(raw)
     except ValueError:
