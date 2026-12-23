@@ -583,6 +583,11 @@ def _parallel_batches(batches, plan, valid):
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+class StreamingChunks(NamedTuple):
+    first: list
+    rest_future: Future
+
+
 class Bridge:
     def __init__(self, rt, stop, monitor, plan, fingerprint=None):
         self.rt, self.stop, self.monitor = rt, stop, monitor
@@ -844,15 +849,40 @@ class Bridge:
                     return
                 pieces = _split_long_text(text)
                 if len(pieces) > 1:
-                    print(f'长回复共 {len(text)} 字 · 并发合成 {len(pieces)} 份，按实际时长安排连播', flush=True)
-                    all_pcms = _parallel_batches(pieces, self.plan, valid)
-                    if not valid():
-                        return
-                    prepared = probe.result(timeout=15)
-                    if not valid():
-                        return
-                    payload = _pack_dot_pcm(all_pcms)
-                    print(f'Dot 合成 {len(all_pcms)} 份 · 连播 {len(payload)} 段', flush=True)
+                    print(f'长回复共 {len(text)} 字 · 并发合成 {len(pieces)} 份，首段就绪即播', flush=True)
+                    pool = ThreadPoolExecutor(max_workers=min(4, len(pieces)), thread_name_prefix='commvm-tts')
+                    rest_future = Future()
+                    try:
+                        f_first = pool.submit(_bounded_dot_pcm, pieces[0], self.plan, valid)
+                        f_rest = [pool.submit(_bounded_dot_pcm, p, self.plan, valid) for p in pieces[1:]]
+                        first_pcms = f_first.result(timeout=75)
+                        if not first_pcms or not valid():
+                            return
+                        prepared = probe.result(timeout=15)
+                        if not valid():
+                            return
+                        first_chunks = _pack_dot_pcm(first_pcms)
+                        print(f'首段合成完成（{len(first_chunks[0])/16000:.1f}s）· 立即开播，后台继续合成其余 {len(f_rest)} 份', flush=True)
+                        with self.lock:
+                            if epoch == self.generation and valid():
+                                slot.set_result((valid, self.check_plan, StreamingChunks(first_chunks, rest_future), prepared))
+                        rest_pcms = []
+                        for fut in f_rest:
+                            if not valid():
+                                break
+                            rest_pcms.extend(fut.result(timeout=75))
+                        rest_chunks = _pack_dot_pcm(rest_pcms) if (rest_pcms and valid()) else []
+                        if not rest_future.done():
+                            rest_future.set_result(rest_chunks)
+                    except Exception as exc:
+                        if not rest_future.done():
+                            rest_future.set_exception(exc)
+                        raise
+                    finally:
+                        if not rest_future.done():
+                            rest_future.set_result([])
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    return
                 else:
                     first_pcm = _bounded_dot_pcm(text, self.plan, valid)
                     if not first_pcm or not valid():
@@ -970,22 +1000,31 @@ class Bridge:
                 trace = self.tx_trace(valid)
                 verify_source()
                 if valid():
-                    chunks = pcm if isinstance(pcm, list) else [pcm]
-                    if any(isinstance(c, (bytes, bytearray)) and len(c) > 22*16000 for c in chunks):
+                    is_streaming = isinstance(pcm, StreamingChunks)
+                    chunks = list(pcm.first) if is_streaming else (pcm if isinstance(pcm, list) else [pcm])
+                    rest_loaded = not is_streaming
+                    if is_streaming or any(isinstance(c, (bytes, bytearray)) and len(c) > 22*16000 for c in chunks):
                         # Keep the host awake only for the active reply, including cancellation.
                         awake = resources.enter_context(subprocess.Popen(
                             ['/usr/bin/caffeinate', '-i', '-w', str(os.getpid())],
                             stdin=subprocess.DEVNULL))
                         resources.callback(awake.terminate)
                     connection = None
-                    if len(chunks) > 1 and trace is None:
+                    if (is_streaming or len(chunks) > 1) and trace is None:
                         segment = '连播建连 · '
                         connection = resources.enter_context(controller(self.rt))
                     resumed = False
-                    for idx, item in enumerate(chunks):
-                        segment = f'第 {idx+1}/{len(chunks)} 段 · '
+                    idx = 0
+                    aborted = False
+                    while idx < len(chunks):
+                        item = chunks[idx]
+                        segment = (
+                            f'第 {idx+1} 段（连播） · '
+                            if not rest_loaded else f'第 {idx+1}/{len(chunks)} 段 · '
+                        )
                         if not valid():
                             print(segment + '来源已失效，停止续播', flush=True)
+                            aborted = True
                             break
                         if idx > 0:
                             # Overlap verify_clip with the 0.85s ALSA teardown cooldown so
@@ -999,10 +1038,12 @@ class Bridge:
                                 time.sleep(cooldown_left)
                             if not valid():
                                 print(segment + '冷却期间来源失效，停止续播', flush=True)
+                                aborted = True
                                 break
                         chunk = item if isinstance(item, (bytes, bytearray)) else item.result(timeout=45)
                         if not chunk or not valid():
                             print(segment + '音频为空或来源失效，停止续播', flush=True)
+                            aborted = True
                             break
                         # Keep long multi-chunk playback (e.g. 500-1000 chars) from hitting the initial 120s reply-wait deadline mid-sentence.
                         if hasattr(self, 'deadline'):
@@ -1044,18 +1085,28 @@ class Bridge:
                             if wait > 0:
                                 time.sleep(wait)
                             if not valid():
+                                aborted = True
                                 break
                             ticket = prepare_turn(self.rt, group, valid)
                             verify_source()
                             if not valid():
+                                aborted = True
                                 break
                             trace = TxTrace(lambda: None)
                             clip_result = transmit(self.rt, group, rest, valid,
                                                    prepared=ticket, trace=trace)
                         if needs_chunk_retry(clip_result):
                             print(segment + '回录断流，停止续播，不重复发射', flush=True)
+                            aborted = True
                             break
-                    else:
+                        idx += 1
+                        if idx == len(chunks) and not rest_loaded:
+                            rest_loaded = True
+                            if valid():
+                                extra = pcm.rest_future.result(timeout=75)
+                                if extra:
+                                    chunks.extend(extra)
+                    if not aborted:
                         completed = True
                 elif trace:
                     print('回传中止 · 不重发 · '+trace.failure(RuntimeError('stopped')), flush=True)
