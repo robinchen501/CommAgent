@@ -78,13 +78,16 @@ def _lab_dump():
     ).stdout
 
 
-_GROUP_SLOTS = []   # [(cx, cy), ...] sorted top-to-bottom on the Talk tab
-_GROUP_ORDER = []   # [lowercase_name, ...] aligned with _GROUP_SLOTS
+_GROUP_SLOTS = []       # [(cx, cy), ...] sorted top-to-bottom on the Talk tab
+_GROUP_BASE_ORDER = []  # fixed sort_index order of known groups (lowercase)
+_CURRENT_TOP_GROUP = None
 
 
 def invalidate_group_tap_cache():
+    global _CURRENT_TOP_GROUP
     _GROUP_SLOTS.clear()
-    _GROUP_ORDER.clear()
+    _GROUP_BASE_ORDER.clear()
+    _CURRENT_TOP_GROUP = None
 
 
 def _bounds_center(bounds_str):
@@ -96,6 +99,7 @@ def _bounds_center(bounds_str):
 
 
 def _update_group_tap_cache(layout):
+    global _CURRENT_TOP_GROUP
     if not layout.strip().startswith("<"):
         return
     try:
@@ -109,32 +113,57 @@ def _update_group_tap_cache(layout):
             center = _bounds_center(node.get("bounds") or "")
             if text and center:
                 items.append((center[1], center, text))
-    if items:
-        items.sort(key=lambda item: item[0])
-        _GROUP_SLOTS.clear()
-        _GROUP_ORDER.clear()
-        for _, center, text in items:
-            _GROUP_SLOTS.append(center)
-            _GROUP_ORDER.append(text)
+    if not items:
+        return
+    items.sort(key=lambda item: item[0])
+    _GROUP_SLOTS.clear()
+    for _, center, _ in items:
+        _GROUP_SLOTS.append(center)
+    names = [text for _, _, text in items]
+    _CURRENT_TOP_GROUP = names[0]
+    rest = names[1:]
+    if not _GROUP_BASE_ORDER:
+        _GROUP_BASE_ORDER.extend(names)
+    else:
+        # Preserve fixed sort_index order for non-top rows; only append newly seen groups.
+        for g in names:
+            if g not in _GROUP_BASE_ORDER:
+                _GROUP_BASE_ORDER.append(g)
+        # Re-align relative order of `rest` to match what Xiaomi Intercom actually rendered.
+        if len(rest) >= 2:
+            indices = sorted(_GROUP_BASE_ORDER.index(g) for g in rest if g in _GROUP_BASE_ORDER)
+            for idx, g in zip(indices, [g for g in rest if g in _GROUP_BASE_ORDER]):
+                _GROUP_BASE_ORDER[idx] = g
+
+
+def _visible_group_order():
+    if not _GROUP_BASE_ORDER:
+        return []
+    if _CURRENT_TOP_GROUP and _CURRENT_TOP_GROUP in _GROUP_BASE_ORDER:
+        return [_CURRENT_TOP_GROUP] + [g for g in _GROUP_BASE_ORDER if g != _CURRENT_TOP_GROUP]
+    return list(_GROUP_BASE_ORDER)
 
 
 def _cached_group_index(wanted):
-    if not wanted or not _GROUP_ORDER:
+    visible = _visible_group_order()
+    if not wanted or not visible:
         return None
-    for idx, name in enumerate(_GROUP_ORDER):
+    for idx, name in enumerate(visible):
         if name == wanted:
             return idx
-    for idx, name in enumerate(_GROUP_ORDER):
+    for idx, name in enumerate(visible):
         if wanted in name:
             return idx
     return None
 
 
 def _promote_cached_group(idx):
-    """Mirror Xiaomi Intercom's UI: entering group at idx moves it to top slot (index 0)."""
-    if 0 <= idx < len(_GROUP_ORDER):
-        name = _GROUP_ORDER.pop(idx)
-        _GROUP_ORDER.insert(0, name)
+    """Mirror Xiaomi Intercom's UI: entering group at idx makes it the top card;
+    all other groups remain in their fixed sort_index order below it."""
+    global _CURRENT_TOP_GROUP
+    visible = _visible_group_order()
+    if 0 <= idx < len(visible):
+        _CURRENT_TOP_GROUP = visible[idx]
 
 
 def _tap_bounds(bounds_str):
