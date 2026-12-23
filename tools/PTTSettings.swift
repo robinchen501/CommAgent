@@ -1724,10 +1724,21 @@ final class TestSession: ObservableObject {
         }
     }
 
+    private nonisolated static func physFootprintMB(pid: Int32) -> Double? {
+        var rusage = rusage_info_v4()
+        let rc = withUnsafeMutablePointer(to: &rusage) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        guard rc == 0 else { return nil }
+        return Double(rusage.ri_phys_footprint) / 1_048_576.0
+    }
+
     private nonisolated static func measureMuseMemoryMB(museLaunchSec: TimeInterval?, safariLaunchSec: TimeInterval?) -> Double? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
-        task.arguments = ["-axo", "rss=,lstart=,command="]
+        task.arguments = ["-axo", "pid=,lstart=,command="]
         let out = Pipe()
         task.standardOutput = out
         task.standardError = FileHandle.nullDevice
@@ -1739,18 +1750,18 @@ final class TestSession: ObservableObject {
             let df = DateFormatter()
             df.locale = Locale(identifier: "en_US_POSIX")
             df.dateFormat = "EEE MMM d HH:mm:ss yyyy"
-            var totalKB: Double = 0
+            var totalMB: Double = 0
             var foundMuse = false
             for rawLine in text.split(separator: "\n") {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
                 if line.isEmpty { continue }
                 let tokens = line.split(maxSplits: 6, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
-                guard tokens.count >= 7, let rssKB = Double(tokens[0]) else { continue }
+                guard tokens.count >= 7, let pid = Int32(tokens[0]) else { continue }
                 let cmd = String(tokens[6])
                 if cmd.contains("/Applications/Muse.app/Contents/MacOS/Muse")
                     || (cmd.contains("EndoCrashpadHandler") && cmd.contains("com.meta.endo")) {
                     foundMuse = true
-                    totalKB += rssKB
+                    totalMB += physFootprintMB(pid: pid) ?? 0
                 } else if cmd.contains("com.apple.WebKit.WebContent.xpc")
                             && !cmd.contains("EnhancedSecurity"),
                           let museLaunchSec {
@@ -1762,12 +1773,12 @@ final class TestSession: ObservableObject {
                             if let safariLaunchSec, abs(procSec - safariLaunchSec) < deltaMuse {
                                 continue
                             }
-                            totalKB += rssKB
+                            totalMB += physFootprintMB(pid: pid) ?? 0
                         }
                     }
                 }
             }
-            return foundMuse ? (totalKB / 1024.0) : nil
+            return foundMuse ? totalMB : nil
         } catch {
             return nil
         }
@@ -4266,7 +4277,11 @@ struct SettingsView: View {
     private var museMemoryCaption: String {
         let current: String
         if let mb = session.museMemoryMB {
-            current = String(format: "当前 Muse 约 %.2f GB", mb / 1024.0)
+            if mb >= 1024 {
+                current = String(format: "当前 Muse 物理内存约 %.2f GB", mb / 1024.0)
+            } else {
+                current = String(format: "当前 Muse 物理内存约 %.0f MB", mb)
+            }
         } else {
             current = "Muse 未运行"
         }
