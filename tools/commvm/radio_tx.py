@@ -760,15 +760,17 @@ def needs_chunk_retry(clip_result):
         return True
     if '小米录音与原句匹配不足' not in clip_result:
         return False
-    if '尾 0.00' in clip_result:
-        return True
     span = re.search(r'原\s+([0-9]+\.[0-9]+)s，有声\s+([0-9]+\.[0-9]+)-([0-9]+\.[0-9]+)s', clip_result)
     if span:
         src_dur = float(span.group(1))
         voiced_dur = float(span.group(3)) - float(span.group(2))
         if src_dur >= 2.0 and voiced_dur < src_dur * 0.55:
             return True
+        if '尾 0.00' in clip_result and (src_dur < 2.0 or voiced_dur < src_dur * 0.85):
+            return True
         return False
+    if '尾 0.00' in clip_result:
+        return True
     match = re.search(r'相关系数\s+([0-9]+\.[0-9]+)', clip_result)
     return bool(match and float(match.group(1)) < 0.45)
 

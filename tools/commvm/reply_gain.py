@@ -10,10 +10,9 @@ def prepare_pcm(raw, *, original=False):
     if original:
         return raw
     scale = 10 ** (DEFAULT_DB / 20)
-    result = bytearray(len(raw))
-    for i, (sample,) in enumerate(struct.iter_unpack('<h', raw)):
-        struct.pack_into('<h', result, 2*i, round(sample * scale))
-    return bytes(result)
+    import numpy as np
+    samples = np.frombuffer(raw, '<i2').astype(np.float64)
+    return np.clip(np.rint(samples * scale), -32768, 32767).astype('<i2').tobytes()
 
 
 def soften_pauses(raw):
