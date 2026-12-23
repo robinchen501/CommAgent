@@ -506,7 +506,7 @@ struct DotSurface {
         let all = Self.kids(list)
         guard let i = all.lastIndex(where: { CFEqual($0, anchor) }) else { throw Failure.anchorLost }
         if Self.busy(footer) { return nil }
-        var rows = [AXUIElement]()
+        var afterRows = [AXUIElement]()
         var rendering = false
         for node in all[(i+1)...] {
             let kind = Self.str(node, "AXSubrole")
@@ -516,15 +516,14 @@ struct DotSurface {
                 rendering = true
                 continue
             }
-            rows.append(node)
-            guard rows.count <= 5 else { throw Failure.extra }
-            if rows.count == 1 {
-                guard Self.has(node, "self") else { throw Failure.ambiguous }
-            } else {
-                guard !Self.has(node, "self") else { throw Failure.extra }
-            }
+            afterRows.append(node)
         }
         if rendering { throw Failure.rendering }
+        guard let lastSelfIdx = afterRows.lastIndex(where: { Self.has($0, "self") }) else {
+            return nil
+        }
+        let rows = Array(afterRows[lastSelfIdx...])
+        guard rows.count <= 6 else { throw Failure.extra }
         do {
             return try Self.dotTurn(rows)
         } catch Failure.ambiguous {
@@ -543,7 +542,6 @@ struct DotSurface {
         if let (list, footer) = dotList(editor) {
             guard !busy(footer) else { throw CaptureFailure.pending }
             guard let row = kids(list).last(where: isRow) else { throw CaptureFailure.missing }
-            guard !has(row, "self") else { throw CaptureFailure.role }
             return Self(stream: list, anchor: row)
         }
         guard let stream = region(editor, checkIdle: false) else { throw CaptureFailure.layout }
