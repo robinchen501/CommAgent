@@ -1480,7 +1480,7 @@ final class TestSession: ObservableObject {
             var stableCount = 0
             var followUpUntil = deadline
             while !Task.isCancelled, Date() < min(deadline, followUpUntil) {
-                try? await Task.sleep(for: .milliseconds(180))
+                try? await Task.sleep(for: .milliseconds(350))
                 guard !Task.isCancelled, let self, self.running, !self.stopping else { return }
                 let rows = MuseSurface.newAssistantRows(in: window, after: anchor)
                 guard rows.count > emittedCount else {

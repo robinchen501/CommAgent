@@ -716,16 +716,37 @@ enum MuseSurface {
     }
 
     static func latestAssistantRow(in window: AXUIElement) -> (AXUIElement, String)? {
-        assistantRows(in: window).last
+        guard let log = chatLog(in: window) else { return nil }
+        for child in kids(log).reversed() where isAssistantRow(child) {
+            let text = extractText(from: child)
+            if !text.isEmpty { return (child, text) }
+        }
+        return nil
     }
 
     static func newAssistantRows(in window: AXUIElement, after anchor: AXUIElement?) -> [(AXUIElement, String)] {
-        let all = assistantRows(in: window)
-        guard let anchor else { return all }
-        if let idx = all.lastIndex(where: { CFEqual($0.0, anchor) }) {
-            return Array(all.dropFirst(idx + 1))
+        guard let log = chatLog(in: window) else { return [] }
+        let allChildren = kids(log)
+        let tail: ArraySlice<AXUIElement>
+        if let anchor {
+            if let idx = allChildren.lastIndex(where: { CFEqual($0, anchor) }) {
+                tail = allChildren.dropFirst(idx + 1)
+            } else {
+                // Anchor scrolled out of virtualized DOM: only inspect from the end for the latest assistant row.
+                for child in allChildren.reversed() where isAssistantRow(child) {
+                    let text = extractText(from: child)
+                    if !text.isEmpty { return [(child, text)] }
+                }
+                return []
+            }
+        } else {
+            tail = allChildren.suffix(6)
         }
-        // If anchor scrolled out of virtualized DOM, only surface the latest row if distinct.
-        return all.suffix(1)
+        var rows: [(AXUIElement, String)] = []
+        for child in tail where isAssistantRow(child) {
+            let text = extractText(from: child)
+            if !text.isEmpty { rows.append((child, text)) }
+        }
+        return rows
     }
 }
