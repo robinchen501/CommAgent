@@ -646,7 +646,7 @@ struct TypingTarget {
         _ = Self.click(at: point)
     }
 
-    private func focusEditor(in application: AXUIElement) async -> Bool {
+    private func focusEditor(in application: AXUIElement, forceClick: Bool = false) async -> Bool {
         guard !Task.isCancelled, isWindowFocused(in: application) else { return false }
         if clipboardCompat {
             clickCompatComposer(in: application)
@@ -658,29 +658,37 @@ struct TypingTarget {
             try? await Task.sleep(for: .milliseconds(25))
             return !Task.isCancelled && isWindowFocused(in: application)
         }
-        if isFocused { return true }
+        if !forceClick, isFocused { return true }
 
         // A changed chat or detached AX element must be reselected.
-        if Self.ancestor(of: field, matching: { CFEqual($0, window) }, limit: 30) != nil {
+        if !forceClick, Self.ancestor(of: field, matching: { CFEqual($0, window) }, limit: 30) != nil {
             _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return false }
             if isFocused { return true }
         }
         guard clickVerifiedEditor(in: application) else { return false }
-        try? await Task.sleep(for: .milliseconds(250))
+        try? await Task.sleep(for: .milliseconds(120))
+        if forceClick {
+            _ = pressHID(CGKeyCode(kVK_DownArrow), flags: .maskCommand)
+            try? await Task.sleep(for: .milliseconds(25))
+            _ = pressHID(CGKeyCode(kVK_RightArrow), flags: .maskCommand)
+            try? await Task.sleep(for: .milliseconds(25))
+        } else {
+            try? await Task.sleep(for: .milliseconds(130))
+        }
         return !Task.isCancelled && isFocused
     }
 
-    func activate() async -> Bool {
-        if isFocused { return true }
+    func activate(forceClick: Bool = false) async -> Bool {
+        if !forceClick, isFocused { return true }
         guard !Task.isCancelled, await Self.bringToFront(app, window: window) else { return false }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.25)
         for _ in 0..<10 {
             guard !Task.isCancelled else { return false }
             if isWindowFocused(in: application), (Self.value(window, kAXMinimizedAttribute) as? Bool) != true {
-                return await focusEditor(in: application)
+                return await focusEditor(in: application, forceClick: forceClick)
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -1571,6 +1579,7 @@ final class TestSession: ObservableObject {
     private var fnHeld = false
     private var handsFreeActive = false
     private var handsFreeRetryText: String?
+    private var needsComposerForceClick = false
     private var draftWatch: Task<Void, Never>?
     private var directEndPhrase = "完毕"
     private var desiredTargetApp: TypingApp?
@@ -2532,20 +2541,26 @@ final class TestSession: ObservableObject {
                 }
                 focused = ok
             } else {
-                focused = await target.activate()
+                let forceClick = self.needsComposerForceClick
+                self.needsComposerForceClick = false
+                focused = await target.activate(forceClick: forceClick)
+                if forceClick, focused {
+                    self.log("已自动重新点击激活 \(target.name) 输入框光标")
+                }
             }
             if !self.manualDotRunning, !focused, !isRetry, !self.handsFreeActive, !Task.isCancelled, !self.stopping {
-                if let recovered = await target.recoverComposer(), recovered.isFocused,
+                if let recovered = await target.recoverComposer(), await recovered.activate(forceClick: true),
                    !Task.isCancelled, !self.stopping {
                     target = recovered
                     self.typingTarget = recovered
                     self.nativeSegments.removeAll()
                     self.lastNativeEdit = nil
                     self.handsFreeRetryText = nil
-                    self.log("已在原 \(recovered.name) 窗口重新定位聊天输入框")
+                    self.log("已在原 \(recovered.name) 窗口重新定位并点击激活聊天输入框")
                 } else if let appToRebind = target.targetApp ?? TypingApp.matching(bundleIdentifier: target.app.bundleIdentifier),
                           case .ready(let rebound) = await TypingTarget.currentComposer(for: appToRebind),
                           !Task.isCancelled, !self.stopping {
+                    _ = await rebound.activate(forceClick: true)
                     target = rebound
                     self.typingTarget = rebound
                     self.clearMissingTargetAlert()
@@ -2553,7 +2568,7 @@ final class TestSession: ObservableObject {
                     self.nativeSegments.removeAll()
                     self.lastNativeEdit = nil
                     self.handsFreeRetryText = nil
-                    self.log("已重新连接 \(appToRebind.label) 新窗口并定位输入框")
+                    self.log("已重新连接 \(appToRebind.label) 新窗口并点击激活输入框")
                 }
             }
             guard !Task.isCancelled, !self.stopping else {
@@ -2824,8 +2839,9 @@ final class TestSession: ObservableObject {
                         self.status = "本轮无有效语音 · 已退出免按"
                     } else {
                         self.handsFreeRetryText = text
+                        self.needsComposerForceClick = true
                         unchanged = true
-                        self.status = "本轮未写入文字 · 已退出免按"
+                        self.status = "本轮未写入文字 · 已退出免按（下轮自动点击激活输入框）"
                     }
                     self.log(self.status)
                     return
