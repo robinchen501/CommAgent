@@ -1422,7 +1422,7 @@ final class TestSession: ObservableObject {
                         $0.0 == gate.question || (!targetNorm.isEmpty && Self.normalizeDotQuestion($0.0) == targetNorm)
                     } ?? false
                     if rowMatches { seenQuestion = true }
-                    if let row, !rowMatches {
+                    if row != nil, !rowMatches {
                         if seenQuestion { return }
                         // Dot has not rendered the newly submitted user bubble yet; keep waiting.
                         continue
@@ -1630,6 +1630,27 @@ final class TestSession: ObservableObject {
         log(logMessage ?? statusMessage)
         playFeedbackSound("Basso")
         NSApp.requestUserAttention(closedMidSession ? .criticalRequest : .informationalRequest)
+    }
+
+    private var lastAutoLaunchAt: [String: Date] = [:]
+
+    private enum AutoLaunchResult {
+        case launched
+        case coolingDown
+        case notInstalled
+    }
+
+    private func autoLaunchTargetAppIfNeeded(_ app: TypingApp) -> AutoLaunchResult {
+        guard NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleIdentifier) != nil else {
+            return .notInstalled
+        }
+        let now = Date()
+        if let prev = lastAutoLaunchAt[app.bundleIdentifier], now.timeIntervalSince(prev) < 8.0 {
+            return .coolingDown
+        }
+        lastAutoLaunchAt[app.bundleIdentifier] = now
+        openTargetApp(app)
+        return .launched
     }
 
     func openTargetApp(_ app: TypingApp) {
@@ -2470,12 +2491,23 @@ final class TestSession: ObservableObject {
                 self.playFeedbackSound("Pop")
                 self.replyToCapture(true)
             } else if case .unavailable = result {
-                self.alertMissingTarget(
-                    nextApp,
-                    closedMidSession: true,
-                    statusMessage: "⚠️ \(nextApp.label) 未运行 · 切群失败，请先打开目标聊天",
-                    logMessage: "⚠️ 切群到 \(nextApp.label) 失败：应用未运行，请打开 \(nextApp.label) 目标聊天后再试"
-                )
+                self.missingTargetApp = nextApp
+                self.missingTargetClosedMidSession = true
+                switch self.autoLaunchTargetAppIfNeeded(nextApp) {
+                case .launched:
+                    self.status = "正在自动打开 \(nextApp.label) · 启动就绪后下次按键自动上屏"
+                    self.log("检测到 \(nextApp.label) 未运行 · 正在自动打开，启动就绪后下次按键自动上屏")
+                case .coolingDown:
+                    self.status = "正在等待 \(nextApp.label) 启动就绪 · 本段已跳过"
+                    self.log("正在等待 \(nextApp.label) 启动就绪 · 本段已跳过")
+                case .notInstalled:
+                    self.alertMissingTarget(
+                        nextApp,
+                        closedMidSession: true,
+                        statusMessage: "⚠️ \(nextApp.label) 未运行 · 切群失败，请先打开目标聊天",
+                        logMessage: "⚠️ 切群到 \(nextApp.label) 失败：应用未运行且未找到安装路径，请手动打开 \(nextApp.label) 后再试"
+                    )
+                }
                 self.replyToCapture(false)
             } else {
                 let reason = Self.describeLookupFailure(result)
@@ -2530,12 +2562,23 @@ final class TestSession: ObservableObject {
                     self.log("已自动补切上屏目标：\(desired.label)")
                     self.playFeedbackSound("Pop")
                 } else if case .unavailable = retryResult {
-                    self.alertMissingTarget(
-                        desired,
-                        closedMidSession: true,
-                        statusMessage: "⚠️ 目标 \(desired.label) 未运行 · 已跳过以防串台",
-                        logMessage: "⚠️ 目标 \(desired.label) 已被关闭（未运行）· 已跳过以防串台，请先重新打开目标聊天"
-                    )
+                    self.missingTargetApp = desired
+                    self.missingTargetClosedMidSession = true
+                    switch self.autoLaunchTargetAppIfNeeded(desired) {
+                    case .launched:
+                        self.status = "正在自动打开 \(desired.label) · 本段已跳过以防串台"
+                        self.log("检测到目标 \(desired.label) 未运行 · 正在自动打开，本段已跳过以防串台")
+                    case .coolingDown:
+                        self.status = "正在等待 \(desired.label) 启动就绪 · 本段已跳过以防串台"
+                        self.log("正在等待 \(desired.label) 启动就绪 · 本段已跳过以防串台")
+                    case .notInstalled:
+                        self.alertMissingTarget(
+                            desired,
+                            closedMidSession: true,
+                            statusMessage: "⚠️ 目标 \(desired.label) 未运行 · 已跳过以防串台",
+                            logMessage: "⚠️ 目标 \(desired.label) 已被关闭（未运行）· 已跳过以防串台，请先重新打开目标聊天"
+                        )
+                    }
                     self.replyToCapture(false)
                     return
                 } else {
