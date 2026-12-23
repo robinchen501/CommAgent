@@ -334,7 +334,11 @@ def controller(rt):
 
 
 def compensate_pcm(pcm, ppm=0):
-    """Precompensate 8 kHz S16LE input PCM for measured linear clock drift only."""
+    """Precompensate 8 kHz S16LE input PCM for measured linear clock drift only.
+
+    Uses a 16-tap Blackman-windowed sinc resampler instead of linear interpolation
+    to avoid periodic high-frequency amplitude modulation (tremolo) at the drift beat rate.
+    """
     if isinstance(ppm, bool) or not isinstance(ppm, int) or abs(ppm) > 10000:
         raise ValueError('expected signed clock error within one percent')
     if not ppm or not pcm:
@@ -342,10 +346,31 @@ def compensate_pcm(pcm, ppm=0):
     if len(pcm) % 2:
         raise ValueError('invalid PCM')
     import numpy as np
-    samples = np.frombuffer(pcm, '<i2')
-    scale = 1 + ppm / 1e6
-    positions = np.arange(round(len(samples) / scale)) * scale
-    return np.rint(np.interp(positions, np.arange(len(samples)), samples)).astype('<i2').tobytes()
+    samples = np.frombuffer(pcm, '<i2').astype(np.float64)
+    n_in = len(samples)
+    if n_in < 2:
+        return pcm
+    scale = 1.0 + ppm / 1e6
+    n_out = round(n_in / scale)
+    if n_out <= 0:
+        return b''
+    half_taps = 8
+    offsets = np.arange(-half_taps + 1, half_taps + 1, dtype=np.int64)
+    out = np.empty(n_out, dtype=np.int16)
+    block = 16384
+    for start in range(0, n_out, block):
+        end = min(start + block, n_out)
+        pos = np.arange(start, end, dtype=np.float64) * scale
+        base = np.floor(pos).astype(np.int64)
+        frac = pos - base
+        idx = np.clip(base[:, None] + offsets[None, :], 0, n_in - 1)
+        d = frac[:, None] - offsets[None, :]
+        win = 0.42 + 0.5 * np.cos(np.pi * d / half_taps) + 0.08 * np.cos(2.0 * np.pi * d / half_taps)
+        w = np.sinc(d) * win
+        w /= np.sum(w, axis=1, keepdims=True)
+        y = np.sum(samples[idx] * w, axis=1)
+        out[start:end] = np.clip(np.rint(y), -32768, 32767).astype(np.int16)
+    return out.astype('<i2', copy=False).tobytes()
 
 
 DEFAULT_INPUT_PPM = 5568
