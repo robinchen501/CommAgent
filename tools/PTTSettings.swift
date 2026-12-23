@@ -1241,24 +1241,44 @@ final class TestSession: ObservableObject {
             }
 
             // Some web editors add or remove a final newline or zero-width spacer when the draft changes.
-            guard suffix.trimmingCharacters(in: Self.editorPadding).isEmpty,
-                  let caret, caret.length == 0, caret.location >= 0, caret.location <= length,
-                  (text as NSString).substring(from: caret.location)
-                    .trimmingCharacters(in: Self.editorPadding).isEmpty else { return nil }
-            let start: Int
-            if text.hasPrefix(prefix) {
-                start = prefixLength
-            } else {
-                // A web editor can trim spacing at the end of the existing draft during insertion.
-                // Require every non-padding character of the old draft to still match.
-                var source = prefix.unicodeScalars
-                while let last = source.last, Self.editorPadding.contains(last) { source.removeLast() }
-                let stablePrefix = String(source)
-                guard text.hasPrefix(stablePrefix) else { return nil }
-                start = stablePrefix.utf16.count
+            if suffix.trimmingCharacters(in: Self.editorPadding).isEmpty,
+               let caret, caret.length == 0, caret.location >= 0, caret.location <= length,
+               (text as NSString).substring(from: caret.location)
+                .trimmingCharacters(in: Self.editorPadding).isEmpty {
+                let start: Int?
+                if text.hasPrefix(prefix) {
+                    start = prefixLength
+                } else {
+                    // A web editor can trim spacing at the end of the existing draft during insertion.
+                    // Require every non-padding character of the old draft to still match.
+                    var source = prefix.unicodeScalars
+                    while let last = source.last, Self.editorPadding.contains(last) { source.removeLast() }
+                    let stablePrefix = String(source)
+                    start = text.hasPrefix(stablePrefix) ? stablePrefix.utf16.count : nil
+                }
+                if let start, caret.location >= start {
+                    return NSRange(location: start, length: caret.location - start)
+                }
             }
-            guard caret.location >= start else { return nil }
-            return NSRange(location: start, length: caret.location - start)
+
+            // Rich-text Electron editors (e.g. Antigravity) can normalize newlines/spaces inside a
+            // pasted multi-line draft when Doubao inserts text. Fall back to UTF-16 common prefix/suffix
+            // diff only when almost the entire previous draft is preserved and net new text was added.
+            let oldUnits = Array((prefix + suffix).utf16)
+            let newUnits = Array(text.utf16)
+            guard newUnits.count > oldUnits.count else { return nil }
+            var cp = 0
+            let minLen = min(oldUnits.count, newUnits.count)
+            while cp < minLen && oldUnits[cp] == newUnits[cp] { cp += 1 }
+            var cs = 0
+            while cs < (minLen - cp) && oldUnits[oldUnits.count - 1 - cs] == newUnits[newUnits.count - 1 - cs] {
+                cs += 1
+            }
+            let unmatchedOld = oldUnits.count - cp - cs
+            guard unmatchedOld <= 8 else { return nil }
+            let addedLen = newUnits.count - cp - cs
+            guard addedLen > 0 else { return nil }
+            return NSRange(location: cp, length: addedLen)
         }
     }
     private struct NativeSegment {
