@@ -850,7 +850,7 @@ class Bridge:
                 pieces = _split_long_text(text)
                 if len(pieces) > 1:
                     print(f'长回复共 {len(text)} 字 · 并发合成 {len(pieces)} 份，首段就绪即播', flush=True)
-                    pool = ThreadPoolExecutor(max_workers=min(4, len(pieces)), thread_name_prefix='commvm-tts')
+                    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='commvm-tts')
                     rest_future = Future()
                     try:
                         f_first = pool.submit(_bounded_dot_pcm, pieces[0], self.plan, valid)
