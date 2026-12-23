@@ -78,11 +78,13 @@ def _lab_dump():
     ).stdout
 
 
-_GROUP_TAP_CACHE = {}
+_GROUP_SLOTS = []   # [(cx, cy), ...] sorted top-to-bottom on the Talk tab
+_GROUP_ORDER = []   # [lowercase_name, ...] aligned with _GROUP_SLOTS
 
 
 def invalidate_group_tap_cache():
-    _GROUP_TAP_CACHE.clear()
+    _GROUP_SLOTS.clear()
+    _GROUP_ORDER.clear()
 
 
 def _bounds_center(bounds_str):
@@ -100,27 +102,39 @@ def _update_group_tap_cache(layout):
         root = XML.fromstring(layout.strip())
     except XML.ParseError:
         return
-    updated = {}
+    items = []
     for node in root.iter("node"):
         if node.get("resource-id") == RESOURCE + "tv_name":
             text = (node.get("text") or "").strip().lower()
             center = _bounds_center(node.get("bounds") or "")
             if text and center:
-                updated[text] = center
-    if updated:
-        _GROUP_TAP_CACHE.clear()
-        _GROUP_TAP_CACHE.update(updated)
+                items.append((center[1], center, text))
+    if items:
+        items.sort(key=lambda item: item[0])
+        _GROUP_SLOTS.clear()
+        _GROUP_ORDER.clear()
+        for _, center, text in items:
+            _GROUP_SLOTS.append(center)
+            _GROUP_ORDER.append(text)
 
 
-def _cached_group_center(wanted):
-    if not wanted or not _GROUP_TAP_CACHE:
+def _cached_group_index(wanted):
+    if not wanted or not _GROUP_ORDER:
         return None
-    if wanted in _GROUP_TAP_CACHE:
-        return _GROUP_TAP_CACHE[wanted]
-    for name, center in _GROUP_TAP_CACHE.items():
+    for idx, name in enumerate(_GROUP_ORDER):
+        if name == wanted:
+            return idx
+    for idx, name in enumerate(_GROUP_ORDER):
         if wanted in name:
-            return center
+            return idx
     return None
+
+
+def _promote_cached_group(idx):
+    """Mirror Xiaomi Intercom's UI: entering group at idx moves it to top slot (index 0)."""
+    if 0 <= idx < len(_GROUP_ORDER):
+        name = _GROUP_ORDER.pop(idx)
+        _GROUP_ORDER.insert(0, name)
 
 
 def _tap_bounds(bounds_str):
@@ -164,9 +178,9 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False,
         return False
     wanted = (target_name or "").strip().lower()
     if use_cache and known_in_group and wanted:
-        cached = _cached_group_center(wanted)
-        if cached is not None:
-            cx, cy = cached
+        idx = _cached_group_index(wanted)
+        if idx is not None and idx < len(_GROUP_SLOTS):
+            cx, cy = _GROUP_SLOTS[idx]
             subprocess.run(
                 [
                     str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell",
@@ -174,6 +188,7 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False,
                 ],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5,
             )
+            _promote_cached_group(idx)
             if skip_confirm:
                 return True
     if known_in_group and wanted:
@@ -228,6 +243,10 @@ def switch_lab_group(target_name=None, known_in_group=False, skip_confirm=False,
             _update_group_tap_cache(layout)
     if not target_bounds or not _tap_bounds(target_bounds):
         return False
+    if wanted:
+        idx = _cached_group_index(wanted)
+        if idx is not None:
+            _promote_cached_group(idx)
     if skip_confirm:
         return True
     for delay in (0.35, 0.45):
