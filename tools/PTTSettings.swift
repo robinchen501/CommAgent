@@ -1878,9 +1878,29 @@ final class TestSession: ObservableObject {
         let wasMidSession = missingTargetClosedMidSession
         clearMissingTargetAlert()
         if running && typingMode {
-            status = "\(missing.label) 已重新打开 · 下次按键将自动重连输入框"
-            log("已检测到 \(missing.label) 重新打开 · 请打开目标聊天窗口，下次按键将自动重连")
+            status = "\(missing.label) 已重新打开 · 正在切到前台并绑定输入框"
+            log("已检测到 \(missing.label) 重新打开 · 正在切到前台并自动绑定输入框")
             playFeedbackSound("Pop")
+            Task { @MainActor [weak self] in
+                for _ in 0..<8 {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard let self, self.running, !self.stopping,
+                          self.desiredTargetApp?.bundleIdentifier == bid else { return }
+                    _ = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                    if case .ready(let newTarget) = await TypingTarget.currentComposer(for: missing) {
+                        guard self.running, !self.stopping,
+                              self.desiredTargetApp?.bundleIdentifier == bid else { return }
+                        self.typingTarget = newTarget
+                        self.staleAntigravityDraft = nil
+                        self.nativeSegments.removeAll()
+                        self.lastNativeEdit = nil
+                        self.handsFreeRetryText = nil
+                        self.status = "已自动切换到 \(missing.label)"
+                        self.log("已自动切换到新打开的 \(missing.label) 窗口")
+                        return
+                    }
+                }
+            }
         } else if !wasMidSession {
             status = "\(missing.label) 已打开 · 请进入目标聊天后点「启动」"
             log("已检测到 \(missing.label) 启动 · 请进入目标聊天后点「启动」")
