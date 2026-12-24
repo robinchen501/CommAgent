@@ -1739,7 +1739,10 @@ final class TestSession: ObservableObject {
             try? await Task.sleep(for: .milliseconds(400))
         }
         if typingTarget?.targetApp?.isMuse == true {
-            typingTarget = nil
+            needsComposerForceClick = true
+            if desiredTargetApp == nil {
+                desiredTargetApp = typingTarget?.targetApp
+            }
         }
         guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.meta.endo") else {
             log("未找到 Muse 安装路径，无法自动重新打开")
@@ -2831,13 +2834,40 @@ final class TestSession: ObservableObject {
 
     private func startNativeDictation(handsFree: Bool = false, isRetry: Bool = false) {
         guard !stopping else { replyToCapture(false); return }
-        guard let originalTarget = typingTarget else {
+        let pendingDesired = manualDotRunning ? nil : desiredTargetApp
+        if typingTarget == nil && pendingDesired == nil {
             skipNativeDictation("未找到已选的目标输入框")
             return
         }
-        let pendingDesired = manualDotRunning ? nil : desiredTargetApp
+        let initialTarget = typingTarget
         typingTask = Task { @MainActor in
-            var target = originalTarget
+            var target: TypingTarget
+            if let existing = initialTarget {
+                target = existing
+            } else if let desired = pendingDesired {
+                let rebound = await TypingTarget.currentComposer(for: desired)
+                guard !Task.isCancelled, !self.stopping else {
+                    self.replyToCapture(false)
+                    return
+                }
+                if case .ready(let newTarget) = rebound {
+                    target = newTarget
+                    self.typingTarget = newTarget
+                    self.clearMissingTargetAlert()
+                    self.staleAntigravityDraft = nil
+                    self.nativeSegments.removeAll()
+                    self.lastNativeEdit = nil
+                    self.handsFreeRetryText = nil
+                    self.log("已自动重新连接 \(desired.label) 窗口并定位输入框")
+                } else {
+                    let reason = Self.describeLookupFailure(rebound)
+                    self.skipNativeDictation("未能重新定位 \(desired.label) 输入框（\(reason)）")
+                    return
+                }
+            } else {
+                self.skipNativeDictation("未找到已选的目标输入框")
+                return
+            }
             if let desired = pendingDesired, target.targetApp != desired {
                 let retryResult = await TypingTarget.currentComposer(for: desired)
                 guard !Task.isCancelled, !self.stopping else {
