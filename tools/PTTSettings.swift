@@ -3018,7 +3018,20 @@ final class TestSession: ObservableObject {
                 self.replyToCapture(true)
                 return
             }
-            guard let sample = target.draftSample(), let selection = sample.caret,
+            var rawSample = target.draftSample()
+            if !self.manualDotRunning {
+                if let caret = rawSample?.caret, caret.length > 0 {
+                    // Collapse an active text selection (e.g., right after paste/click in Electron)
+                    // with Right Arrow so dictation appends cleanly without overwriting selected text.
+                    _ = target.press(124)
+                    try? await Task.sleep(for: .milliseconds(50))
+                    rawSample = target.draftSample()
+                } else if rawSample == nil || rawSample?.caret == nil {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    rawSample = target.draftSample()
+                }
+            }
+            guard let sample = rawSample, let selection = sample.caret,
                   selection.length == 0, selection.location >= 0 else {
                 self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
                 return
