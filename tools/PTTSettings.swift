@@ -4056,7 +4056,12 @@ struct SettingsView: View {
         let profile = resolved.avdHome
         let key = profile.appendingPathComponent("key").path
         let cert = profile.appendingPathComponent("cert").path
-        let images = profile.appendingPathComponent("images").path
+        let liteCandidates = [
+            Self.projectRoot.appendingPathComponent(".ptt-runtime/commvm-lite-mult2/images").path,
+            Self.projectRoot.deletingLastPathComponent().appendingPathComponent("hal-fix/.ptt-runtime/commvm-lite-mult2/images").path,
+        ]
+        let images = liteCandidates.first(where: { FileManager.default.isReadableFile(atPath: $0 + "/system.img") })
+            ?? profile.appendingPathComponent("images").path
         guard [key, cert, images].allSatisfy({ FileManager.default.isReadableFile(atPath: $0) }) else {
             groupChannel = GroupChannel(detail: "缺少 CommVM 镜像或证书")
             return
@@ -4065,9 +4070,9 @@ struct SettingsView: View {
         let task = Process()
         task.executableURL = emulator
         task.arguments = [
-            "-avd", "CommVM", "-port", "5588", "-no-snapshot", "-no-audio",
-            "-no-boot-anim", "-no-sim", "-gpu", "host", "-cores", "2",
-            "-memory", "2048", "-lowram", "-sysdir", images, "-grpc", "8568",
+            "-avd", "CommVM", "-port", "5588", "-no-window", "-no-snapshot", "-no-audio",
+            "-no-boot-anim", "-no-sim", "-no-metrics", "-gpu", "host", "-cores", "4",
+            "-memory", "1536", "-lowram", "-sysdir", images, "-grpc", "8568",
             "-grpc-tls-key", key, "-grpc-tls-cer", cert, "-grpc-tls-ca", cert
         ]
         var env = ProcessInfo.processInfo.environment

@@ -67,7 +67,9 @@ DOUBAO_ARM_LEAD_SECONDS = 0.35
 DOUBAO_EVENT_LEAD_SECONDS = 0.22
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
-RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0)
+RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0, 10.0)
+OFFLINE_BACKOFF_SECONDS = (2.0, 5.0, 10.0, 15.0)
+OFFLINE_REMINDER_SECONDS = 300.0
 GROUP_SWITCH_DEBOUNCE_SECONDS = 0.25
 CHANNEL_SWITCH_COALESCE_SECONDS = 0.35
 SPEAK_STARTED_RE = re.compile(
@@ -426,6 +428,68 @@ def lab_adb(*args, timeout=8):
     ).stdout
 
 
+class EmulatorUnavailableError(RuntimeError):
+    """Raised when the target Android 35 emulator is not running or not ready via adb."""
+
+    def __init__(self, state, detail=""):
+        self.state = state
+        self.detail = detail
+        if state == "missing":
+            msg = f"模拟器 {LAB_SERIAL} 未运行"
+        elif state == "no_adb":
+            msg = "未找到实验模拟器 adb 工具"
+        elif state == "timeout":
+            msg = f"模拟器 {LAB_SERIAL} ADB 响应超时"
+        else:
+            msg = f"模拟器 {LAB_SERIAL} 状态异常（{state}）"
+        if detail:
+            msg = f"{msg}：{detail}"
+        super().__init__(msg)
+
+
+def emulator_adb_state(timeout=3):
+    """Return 'device' when LAB_SERIAL is ready, or a short non-ready state string."""
+    if not LAB_ADB.is_file():
+        return "no_adb"
+    try:
+        res = subprocess.run(
+            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "get-state"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except OSError:
+        return "error"
+    if res.returncode == 0:
+        state = (res.stdout or "").strip()
+        return state or "unknown"
+    err = (res.stderr or res.stdout or "").strip().lower()
+    if "not found" in err or "no devices" in err:
+        return "missing"
+    if "offline" in err:
+        return "offline"
+    if "unauthorized" in err:
+        return "unauthorized"
+    return "missing"
+
+
+def _format_stream_error(exc):
+    if isinstance(exc, subprocess.CalledProcessError):
+        err = (exc.stderr or exc.stdout or "").strip()
+        if err:
+            first = " ".join(err.splitlines()[0].split())
+            if len(first) > 120:
+                first = first[:117] + "..."
+            return first
+        cmd = exc.cmd if isinstance(exc.cmd, (list, tuple)) else []
+        subcmd = next((str(a) for a in cmd if a in ("push", "forward", "shell", "exec-out", "get-state")), "adb")
+        return f"adb {subcmd} 失败（退出码 {exc.returncode}）"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"adb 命令超时（{exc.timeout}s）"
+    text = str(exc).strip()
+    return text or type(exc).__name__
+
+
 def submix_volume():
     """Read current remote_submix(8000) volume index under STREAM_MUSIC, or None if unavailable."""
     out = lab_adb("shell", "dumpsys", "audio", timeout=8)
@@ -490,8 +554,10 @@ def scrcpy_raw_pcm_stream():
     port = None
     server = None
     stream = None
+    pushed = False
     try:
         lab_adb("push", str(SCRCPY_SERVER), remote, timeout=15)
+        pushed = True
         port = lab_adb("forward", "tcp:0", f"localabstract:scrcpy_{scid}").strip()
         server = subprocess.Popen(
             [
@@ -544,10 +610,11 @@ def scrcpy_raw_pcm_stream():
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
-        subprocess.run(
-            [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "rm", "-f", remote],
-            capture_output=True, timeout=5,
-        )
+        if pushed:
+            subprocess.run(
+                [str(LAB_ADB), "-P", LAB_PORT, "-s", LAB_SERIAL, "shell", "rm", "-f", remote],
+                capture_output=True, timeout=5,
+            )
 
 
 class LivePCMBuffer(bytearray):
@@ -939,8 +1006,43 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
     pre_speech_frames_limit = max(silence_frames_limit, int(PRE_SPEECH_IDLE_SECONDS * 50))
     max_frames_limit = int(MAX_UTTERANCE_SECONDS * 50)
     failures = 0
+    offline_since = None
+    offline_failures = 0
+    last_offline_notice = 0.0
+    last_offline_state = None
 
     while not stopping.is_set():
+        state = emulator_adb_state()
+        if state != "device":
+            now = time.monotonic()
+            if offline_since is None or state != last_offline_state:
+                if offline_since is None:
+                    offline_since = now
+                last_offline_state = state
+                last_offline_notice = now
+                err = EmulatorUnavailableError(state)
+                print(
+                    f"Android 35 {err} · 暂停重连刷屏，每 {OFFLINE_BACKOFF_SECONDS[-1]:.0f} 秒静默检测恢复（请重新启动模拟器）",
+                    flush=True,
+                )
+            elif now - last_offline_notice >= OFFLINE_REMINDER_SECONDS:
+                mins = max(1, int((now - offline_since) // 60))
+                last_offline_notice = now
+                print(f"仍在等待 Android 35 模拟器（{LAB_SERIAL}）恢复（已离线 {mins} 分钟）", flush=True)
+            delay = OFFLINE_BACKOFF_SECONDS[min(offline_failures, len(OFFLINE_BACKOFF_SECONDS) - 1)]
+            offline_failures += 1
+            if stopping.wait(delay):
+                break
+            continue
+
+        if offline_since is not None:
+            print(f"检测到 Android 35 模拟器（{LAB_SERIAL}）已上线 · 正在恢复实时音频流", flush=True)
+            offline_since = None
+            offline_failures = 0
+            last_offline_notice = 0.0
+            last_offline_state = None
+            failures = 0
+
         started_at = time.monotonic()
         try:
             _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_frames_limit, max_frames_limit)
@@ -950,10 +1052,25 @@ def run_android_live(stopping, idle_seconds=SILENCE_END_SECONDS):
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             if stopping.is_set():
                 break
-            if time.monotonic() - started_at >= 15.0:
+            now = time.monotonic()
+            post_state = emulator_adb_state()
+            if post_state != "device":
+                offline_since = now
+                last_offline_state = post_state
+                last_offline_notice = now
+                offline_failures = 1
+                err = EmulatorUnavailableError(post_state)
+                print(
+                    f"Android 35 实时音频流断开（{err}）· 暂停重连刷屏，每 {OFFLINE_BACKOFF_SECONDS[-1]:.0f} 秒静默检测恢复（请重新启动模拟器）",
+                    flush=True,
+                )
+                if stopping.wait(OFFLINE_BACKOFF_SECONDS[0]):
+                    break
+                continue
+            if now - started_at >= 15.0:
                 failures = 0
             delay = RECONNECT_BACKOFF_SECONDS[min(failures, len(RECONNECT_BACKOFF_SECONDS) - 1)]
             failures += 1
-            print(f"Android 35 实时音频流断开（{exc}）· {delay:.0f} 秒后自动重连", flush=True)
+            print(f"Android 35 实时音频流断开（{_format_stream_error(exc)}）· {delay:.0f} 秒后自动重连", flush=True)
             if stopping.wait(delay):
                 break
