@@ -734,6 +734,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             udp.connect(("127.0.0.1", 47811))
             pre_roll = deque(maxlen=PRE_ROLL_FRAMES)
             active_streak = 0
+            pending_switch_press = None
             print("READY · Android 35 实时取音（emulator-5588 → Telemic），等待群语音", flush=True)
 
             while not stopping.is_set():
@@ -754,6 +755,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     monitor.reply_muted = None
                 switch_req = monitor.pop_switch_request(current_group)
                 if switch_req is not None:
+                    pending_switch_press = None
                     if bridge:
                         bridge.cancel()
                     target_group, first_sid = switch_req
@@ -811,6 +813,10 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                                             dictate(pcm, time.monotonic(), stopping, bridge=bridge)
                                 except (OSError, ValueError, subprocess.SubprocessError):
                                     print("切群首条语音补播失败 · 后续语音将实时上屏", flush=True)
+                            elif not stopping.is_set() and not monitor.has_new_press_since(first_sid, current_group):
+                                # User is still holding PTT live across the group switch; preserve
+                                # first_sid so audio-frame trigger can still arm voice reply.
+                                pending_switch_press = (target_group, first_sid, switch_started_at)
                         monitor.mark_switch_succeeded()
                         continue
                     monitor.set_active_group(current_group)
@@ -848,7 +854,14 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     continue
 
                 if bridge:
-                    bridge.begin(current_group, press_event if triggered_by_event else None)
+                    effective_press = press_event if triggered_by_event else None
+                    if effective_press is None and pending_switch_press is not None:
+                        if pending_switch_press[0] == current_group:
+                            effective_press = pending_switch_press
+                    pending_switch_press = None
+                    bridge.begin(current_group, effective_press)
+                else:
+                    pending_switch_press = None
                 first_audio_at = time.monotonic()
                 print(triggered_reason, flush=True)
                 print("PTT_HANDSFREE_BEGIN", flush=True)
