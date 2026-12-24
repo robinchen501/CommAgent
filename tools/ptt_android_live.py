@@ -61,6 +61,8 @@ VOICE_RMS_THRESHOLD = 0.005
 MIN_TRIGGER_FRAMES = 3  # 60 ms
 PRE_ROLL_FRAMES = 25  # 500 ms
 SILENCE_END_SECONDS = 4.0
+PTT_HELD_SILENCE_SECONDS = 8.0
+DOUBAO_REARM_COOLDOWN_SECONDS = 0.25
 PRE_SPEECH_IDLE_SECONDS = 2.0
 MAX_UTTERANCE_SECONDS = 120.0
 DOUBAO_ARM_LEAD_SECONDS = 0.35
@@ -931,10 +933,11 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                                 pcm_queue.extend(lpcm)
                             else:
                                 quiet_frames += 1
-                                limit = silence_frames_limit if voiced_frames > 0 else pre_speech_frames_limit
+                                held_limit = max(silence_frames_limit, int(PTT_HELD_SILENCE_SECONDS * 50)) if triggered_by_event else silence_frames_limit
+                                limit = held_limit if voiced_frames > 0 else pre_speech_frames_limit
                                 if quiet_frames >= limit:
                                     draining_reason = "idle"
-                                    wait_sec = idle_seconds if voiced_frames > 0 else PRE_SPEECH_IDLE_SECONDS
+                                    wait_sec = (limit / 50.0) if voiced_frames > 0 else PRE_SPEECH_IDLE_SECONDS
                                     print(f"检测到连续静音 {wait_sec:.1f} 秒（有效语音 {voiced_frames * 0.02:.2f} 秒）· 正在结束豆包免按", flush=True)
                                 else:
                                     pcm_queue.extend(lpcm)
@@ -976,6 +979,12 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         print("豆包未确认写入 · 监听继续", flush=True)
                     else:
                         print("Android 35 实时取音已待命 · 等待下一段群语音", flush=True)
+                    # Give Doubao ~250ms to finish dismissing its hands-free overlay before
+                    # re-arming, while preserving incoming audio in pre_roll so no words drop.
+                    rearm_until = time.monotonic() + DOUBAO_REARM_COOLDOWN_SECONDS
+                    while not stopping.is_set() and time.monotonic() < rearm_until:
+                        for extra in drain_raw_frames(stream, raw_pending, timeout=0.02):
+                            pre_roll.append(s16_stereo_to_f32_mono(extra))
     finally:
         if bridge:
             bridge.close()
