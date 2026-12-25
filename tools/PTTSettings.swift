@@ -222,6 +222,44 @@ struct TypingTarget {
         return nil
     }
 
+    static func switchToDotChat() async -> Self? {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: TypingApp.codex.bundleIdentifier)
+            .first(where: { !$0.isTerminated }), await bringToFront(app, window: nil) else { return nil }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.35)
+        enableWebAccessibility(for: ax)
+        guard let window = element(ax, kAXFocusedWindowAttribute)
+            ?? element(ax, kAXMainWindowAttribute) else { return nil }
+        if let existing = DotSurface.composer(window) {
+            let target = Self(app: app, window: window, field: existing,
+                              automaticallySelected: true, targetApp: .codex)
+            _ = await target.activate(forceClick: !target.isFocused)
+            return target
+        }
+        guard let button = DotSurface.sidebarButton(window) else { return nil }
+        if AXUIElementPerformAction(button, kAXPressAction as CFString) != .success {
+            guard let frame = bounds(of: button) else { return nil }
+            _ = click(at: CGPoint(x: frame.midX, y: frame.midY))
+        }
+        for _ in 0..<25 {
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled,
+                  let current = element(ax, kAXFocusedWindowAttribute) ?? element(ax, kAXMainWindowAttribute)
+            else { return nil }
+            if let field = DotSurface.composer(current) {
+                let target = Self(app: app, window: current, field: field,
+                                  automaticallySelected: true, targetApp: .codex)
+                _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                try? await Task.sleep(for: .milliseconds(60))
+                if !target.isFocused {
+                    _ = await target.activate(forceClick: true)
+                }
+                return target
+            }
+        }
+        return nil
+    }
+
     static func pickDotEditor() -> Result<Self, DotPickFailure> {
         guard AXIsProcessTrusted() else { return .failure(.permission) }
         guard let app = NSWorkspace.shared.frontmostApplication,
@@ -3321,8 +3359,54 @@ final class TestSession: ObservableObject {
         nativeSegments.append(NativeSegment(range: range, text: text))
     }
 
+    private static func normalizeShortcutPhrase(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let stripped = trimmed.unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && !CharacterSet.punctuationCharacters.contains(scalar)
+        }
+        return String(String.UnicodeScalarView(stripped))
+    }
+
+    private func matchesSwitchDotShortcut(_ spoken: String) -> Bool {
+        let enabled = UserDefaults.standard.object(forKey: "voiceShortcutsEnabled") as? Bool ?? true
+        guard enabled else { return false }
+        let raw = UserDefaults.standard.string(forKey: "switchDotPhrase") ?? "切换到Dot"
+        let needle = Self.normalizeShortcutPhrase(spoken)
+        guard !needle.isEmpty else { return false }
+        let separators = CharacterSet(charactersIn: ",，、;；")
+        let candidates = raw.components(separatedBy: separators)
+            .map(Self.normalizeShortcutPhrase)
+            .filter { !$0.isEmpty }
+        return candidates.contains(needle)
+    }
+
     private func handleNativeShortcut(_ text: String, range: NSRange, original: String,
                                       target: TypingTarget) async -> Bool {
+        if !manualDotRunning,
+           target.targetApp?.id == TypingApp.codex.id,
+           target.app.bundleIdentifier == TypingApp.codex.bundleIdentifier,
+           matchesSwitchDotShortcut(text) {
+            guard !stopping, !Task.isCancelled, target.isFocused, target.text == original else { return true }
+            _ = await removeNativeText(range, from: original, target: target, clear: false)
+            guard !stopping, !Task.isCancelled else { return true }
+            if let dotTarget = await TypingTarget.switchToDotChat() {
+                typingTarget = dotTarget
+                desiredTargetApp = .codex
+                staleAntigravityDraft = nil
+                nativeSegments.removeAll()
+                lastNativeEdit = nil
+                handsFreeRetryText = nil
+                status = "已切换到 Dot 聊天界面"
+                log(status)
+                playFeedbackSound("Tink")
+            } else {
+                status = "未找到 Codex 侧边栏 Dot 入口（请确认侧边栏已展开）"
+                log(status)
+                playFeedbackSound("Basso")
+            }
+            return true
+        }
         guard !nativeShortcutOptions.isEmpty else { return false }
         let root = Bundle.main.bundleURL.deletingLastPathComponent()
         let options = nativeShortcutOptions
@@ -3972,6 +4056,7 @@ struct SettingsView: View {
     @AppStorage("removeLastPhrase") private var removeLastPhrase = "删除上一段"
     @AppStorage("clearPhrase") private var clearPhrase = "清空草稿"
     @AppStorage("undoPhrase") private var undoPhrase = "撤销上一次"
+    @AppStorage("switchDotPhrase") private var switchDotPhrase = "切换到Dot"
     @State private var page = Page.connection
     @State private var route = AudioRoute.read()
     @State private var blueStacksRunning = Self.isBlueStacksRunning
@@ -5258,7 +5343,8 @@ struct SettingsView: View {
                     shortcutField("删除上一段语音", text: $removeLastPhrase)
                     shortcutField("清空待发送文字", text: $clearPhrase)
                     shortcutField("撤销上一次语音编辑", text: $undoPhrase)
-                    Text("留空可停用单项。标点和空格也计入删除字数。")
+                    shortcutField("在 Codex 中切换到 Dot 聊天", text: $switchDotPhrase)
+                    Text("留空可停用单项。标点和空格也计入删除字数；「切换到 Dot」仅在 Codex 窗口生效，多个口令可用逗号或顿号分隔。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
