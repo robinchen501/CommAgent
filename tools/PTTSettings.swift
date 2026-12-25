@@ -236,7 +236,7 @@ struct TypingTarget {
             _ = await target.activate(forceClick: !target.isFocused)
             return target
         }
-        guard let button = DotSurface.sidebarButton(window) else { return nil }
+        guard let button = DotSurface.sidebarButton(window) ?? fallbackDotSidebarButton(in: window) else { return nil }
         if AXUIElementPerformAction(button, kAXPressAction as CFString) != .success {
             guard let frame = bounds(of: button) else { return nil }
             _ = click(at: CGPoint(x: frame.midX, y: frame.midY))
@@ -258,6 +258,38 @@ struct TypingTarget {
             }
         }
         return nil
+    }
+
+    /// Fallback for Codex Desktop builds where top `sidebar-item` buttons expose empty AXTitle/AXChildren:
+    /// inside AXLandmarkNavigation, the fixed top nav order is [0] New Chat, [1] DOT, [2] Spaces, [3] Review, [4] Plugins.
+    private static func fallbackDotSidebarButton(in window: AXUIElement) -> AXUIElement? {
+        guard let winBounds = bounds(of: window) else { return nil }
+        var queue: [(AXUIElement, Int, Bool)] = [(window, 0, false)]
+        var visited = 0
+        var topItems: [(CGRect, AXUIElement)] = []
+        while !queue.isEmpty && visited < 1800 {
+            let (node, depth, inNav) = queue.removeFirst()
+            visited += 1
+            let role = value(node, kAXRoleAttribute) as? String ?? ""
+            let sub = value(node, kAXSubroleAttribute) as? String ?? ""
+            if inNav && role == kAXButtonRole,
+               let frame = bounds(of: node),
+               frame.minY < winBounds.minY + 320, frame.width > 100 {
+                let classes = value(node, "AXDOMClassList") as? [String] ?? []
+                if classes.contains("sidebar-item") {
+                    topItems.append((frame, node))
+                }
+                continue
+            }
+            if sub == "AXLandmarkMain" || sub == "AXDocumentArticle" { continue }
+            if depth < 32, let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
+                let nextNav = inNav || sub == "AXLandmarkNavigation"
+                for child in children { queue.append((child, depth + 1, nextNav)) }
+            }
+        }
+        let sorted = topItems.sorted { $0.0.minY < $1.0.minY }
+        guard sorted.count >= 2 else { return nil }
+        return sorted[1].1
     }
 
     static func pickDotEditor() -> Result<Self, DotPickFailure> {
@@ -3398,11 +3430,9 @@ final class TestSession: ObservableObject {
                 lastNativeEdit = nil
                 handsFreeRetryText = nil
                 status = "已切换到 Dot 聊天界面"
-                log(status)
                 playFeedbackSound("Tink")
             } else {
                 status = "未找到 Codex 侧边栏 Dot 入口（请确认侧边栏已展开）"
-                log(status)
                 playFeedbackSound("Basso")
             }
             return true
