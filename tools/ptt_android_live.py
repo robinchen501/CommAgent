@@ -251,9 +251,15 @@ class GroupFollowMonitor:
                     if ingroup >= 1 and self._is_known_target(group_name):
                         now = time.monotonic()
                         with self._lock:
-                            # Ignore self-echo from the group the simulator is already in or switching to,
-                            # so it never overwrites a rapid double-click to a third group (e.g. codex -> Antigravity -> muse).
+                            # Ignore self-echo from the group the simulator is already in, switching to,
+                            # or just entered via CURRENT_GROUP_RE (e.g. a brief mis-tap before retry).
                             if self._active_group and group_name.lower() == self._active_group.lower():
+                                continue
+                            if (
+                                self._current_group_event
+                                and self._current_group_event[0].lower() == group_name.lower()
+                                and (now - self._current_group_event[1]) < 1.5
+                            ):
                                 continue
                             # Invalidate immediately, even if the UI coalesces B -> A.
                             self._invalidate_other_group(group_name)
