@@ -436,26 +436,34 @@ def routes(plan):
 
 
 # Synthesis batches are independent of the duration of a radio transmission.
+# Keep the first chunk short (~40-55 chars) on long replies so Volcengine TTS
+# returns in ~1.2-1.5s and starts radio playback immediately while the rest
+# synthesizes in parallel.
 PTT_PIPELINE_CHARS = 145
+PTT_FIRST_CHUNK_CHARS = 55
+PTT_FIRST_CHUNK_MIN_TOTAL = 75
 DOT_TX_LIMIT = 42 * 16000
 
 
-def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS):
+def _split_long_text(text, max_chars=PTT_PIPELINE_CHARS, first_max_chars=PTT_FIRST_CHUNK_CHARS):
     """Split long text cleanly along sentence boundaries before TTS so no chunk exceeds max_chars."""
     text = text.strip()
-    if len(text) <= max_chars:
+    if len(text) <= max_chars and (first_max_chars is None or len(text) <= PTT_FIRST_CHUNK_MIN_TOTAL):
         return [text]
     chunks = []
     rest = text
     strong = '。！？；\n'
     soft = '，、,'
-    while len(rest) > max_chars:
-        window = rest[:max_chars]
+    while True:
+        limit = first_max_chars if (not chunks and first_max_chars and len(rest) > PTT_FIRST_CHUNK_MIN_TOTAL) else max_chars
+        if len(rest) <= limit:
+            break
+        window = rest[:limit]
         cut = max((window.rfind(ch) for ch in strong), default=-1)
-        if cut < max_chars // 2:
+        if cut < limit // 2:
             cut = max((window.rfind(ch) for ch in soft), default=-1)
-        if cut < max_chars // 3:
-            cut = max_chars - 1
+        if cut < limit // 3:
+            cut = limit - 1
         piece = rest[:cut + 1].strip()
         rest = rest[cut + 1:].strip()
         if piece:

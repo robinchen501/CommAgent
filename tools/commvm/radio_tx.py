@@ -147,8 +147,8 @@ def button(xml, group, *, local_check=False):
 # and rely on padded_audio()'s 500ms leading silence to cover startup.
 CAPTURE_WARMUP = .30
 LIVE_CAPTURE_WARMUP = .20
-# Keep a passed local loopback probe valid across Dot tool calls + cloud TTS.
-PREPARED_TTL = 45
+# Keep a passed local loopback probe valid across long Dot/Muse tool calls + cloud TTS.
+PREPARED_TTL = 180
 
 
 def hold(touch, recording, inject, valid, timeout=2, *, trace=None, arm_floor=None, verify_floor=None):
@@ -390,16 +390,15 @@ def _configured_input_ppm():
 def padded_audio(pcm, *, local_capture=False, continuation=False):
     # The fixed 6 s probe already has ~380/830 ms of silence in its 4.51 s
     # reference. Reserve margin for capture warmup, state checks and gRPC drain.
-    # First live chunk uses 800ms lead-in (+200ms from _normalize_pcm) so radio
-    # squelch opens cleanly; continuation chunks use a tighter 450ms lead-in
-    # (+200ms from _normalize_pcm = 650ms) and 300ms tail (+200ms = 500ms) for
-    # crisp transitions without clipping opening or ending syllables.
+    # First live chunk uses 450ms lead-in (+200ms from _normalize_pcm = 650ms) so radio
+    # squelch opens cleanly with minimal latency; continuation chunks use 300ms lead-in
+    # (+200ms = 500ms) and 150ms tail (+200ms = 350ms) for crisp transitions.
     if local_capture:
         before, after = (6400, 3200)
     elif continuation:
         before, after = (4800, 2400)
     else:
-        before, after = (12800, 4800)
+        before, after = (7200, 4800)
     data = bytes(before)+pcm+bytes(after)
     return data + bytes(-len(data)%320)
 
