@@ -439,7 +439,7 @@ def routes(plan):
 # Keep the first chunk short (~40-55 chars) on long replies so Volcengine TTS
 # returns in ~1.2-1.5s and starts radio playback immediately while the rest
 # synthesizes in parallel.
-PTT_PIPELINE_CHARS = 145
+PTT_PIPELINE_CHARS = 115
 PTT_FIRST_CHUNK_CHARS = 55
 PTT_FIRST_CHUNK_MIN_TOTAL = 75
 DOT_TX_LIMIT = 42 * 16000
@@ -496,7 +496,7 @@ def _pack_dot_pcm(parts):
         offset += len(part)
         cuts.add(offset)
     frames = np.frombuffer(pcm, '<i2', count=len(pcm)//160*80).reshape(-1, 80)
-    quiet = np.max(np.abs(frames.astype(np.int32)), axis=1) < 48
+    quiet = np.max(np.abs(frames.astype(np.int32)), axis=1) < 160
     edges = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
     for start, end in edges:
         if start and end < len(quiet) and end-start >= 12:
