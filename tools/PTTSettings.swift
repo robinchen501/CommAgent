@@ -2341,6 +2341,7 @@ final class TestSession: ObservableObject {
         task.arguments = mode + ["--end-phrase", phrase] + options.filter { !handsFree || $0 != "--long-capture" }
         typingTarget = typing
         desiredTargetApp = typing?.targetApp
+        needsComposerForceClick = (typing != nil && !manualDotRunning)
         clearMissingTargetAlert()
         nativeSegments.removeAll()
         lastNativeEdit = nil
@@ -2848,6 +2849,7 @@ final class TestSession: ObservableObject {
             }
             if case .ready(let newTarget) = result {
                 self.typingTarget = newTarget
+                self.needsComposerForceClick = true
                 self.clearMissingTargetAlert()
                 self.staleAntigravityDraft = nil
                 self.nativeSegments.removeAll()
@@ -3114,9 +3116,16 @@ final class TestSession: ObservableObject {
                     self.staleAntigravityDraft = nil
                 }
             }
-            guard selection.location <= (text as NSString).length else {
-                self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
-                return
+            var caretLocation = selection.location
+            if caretLocation > (text as NSString).length {
+                if !self.manualDotRunning, target.targetApp?.usesElectronCompat == true {
+                    // Electron/Lexical AXValue can lag behind AXSelectedTextRange after a multi-line paste.
+                    // Clamp to end of readable AXValue so dictation still proceeds via prefix/suffix diff.
+                    caretLocation = (text as NSString).length
+                } else {
+                    self.skipNativeDictation("无法读取草稿或光标未收起选区 · 本段已跳过")
+                    return
+                }
             }
             if isRetry {
                 let earlierText = self.handsFreeRetryText
@@ -3131,18 +3140,18 @@ final class TestSession: ObservableObject {
             let value = text as NSString
             if self.manualDotRunning {
                 let snap = ManualDotEditorSnapshot(text: text,
-                    caret: NSRange(location: selection.location, length: selection.length))
+                    caret: NSRange(location: caretLocation, length: selection.length))
                 guard target.pinnedManualDotEditor,
                       let anchor = ManualDotInsertionAnchor(snap, acceptedDraft: self.manualDotConfirmedDraft) else {
                     self.skipNativeDictation("Dot 草稿与上次确认不一致 · 已保留，本段未启动")
                     return
                 }
                 self.draftSnapshot = DraftSnapshot(prefix: "", suffix: "", dot: anchor)
-            } else if selection.location == 0, text == target.placeholder {
+            } else if caretLocation == 0, text == target.placeholder {
                 self.draftSnapshot = DraftSnapshot(prefix: "", suffix: "")
             } else {
-                self.draftSnapshot = DraftSnapshot(prefix: value.substring(to: selection.location),
-                                                   suffix: value.substring(from: selection.location))
+                self.draftSnapshot = DraftSnapshot(prefix: value.substring(to: caretLocation),
+                                                   suffix: value.substring(from: caretLocation))
             }
             let started = handsFree ? await target.pressHandsFreeShortcut() : target.fn(true)
             self.handsFreeActive = handsFree && started
