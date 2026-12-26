@@ -67,6 +67,8 @@ PRE_SPEECH_IDLE_SECONDS = 2.0
 MAX_UTTERANCE_SECONDS = 120.0
 DOUBAO_ARM_LEAD_SECONDS = 0.35
 DOUBAO_EVENT_LEAD_SECONDS = 0.22
+DOUBAO_COLD_IDLE_SECONDS = 300.0
+DOUBAO_COLD_ARM_LEAD_SECONDS = 0.50
 CATCHUP_THRESHOLD_BYTES = int(0.30 * PCM_BYTES_PER_SECOND)
 CATCHUP_SPEED = 1.20
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 5.0, 10.0)
@@ -741,6 +743,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             pre_roll = deque(maxlen=PRE_ROLL_FRAMES)
             active_streak = 0
             pending_switch_press = None
+            last_dictation_at = 0.0
             print("READY · Android 35 实时取音（emulator-5588 → Telemic），等待群语音", flush=True)
 
             while not stopping.is_set():
@@ -886,7 +889,12 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     continue
 
                 # Give Doubao a short window to open Telemic while continuing to buffer live frames.
+                # After >= 5 minutes of idle (or first turn), allow extra cold-start lead time so
+                # Doubao does not clip the opening syllables (e.g. voice reply trigger phrases).
+                is_cold = (time.monotonic() - last_dictation_at) >= DOUBAO_COLD_IDLE_SECONDS
                 arm_lead = DOUBAO_EVENT_LEAD_SECONDS if triggered_by_event else DOUBAO_ARM_LEAD_SECONDS
+                if is_cold:
+                    arm_lead = max(arm_lead, DOUBAO_COLD_ARM_LEAD_SECONDS)
                 lead_until = time.monotonic() + arm_lead
                 while not stopping.is_set() and time.monotonic() < lead_until:
                     for extra in drain_raw_frames(stream, raw_pending, timeout=0.02):
@@ -896,6 +904,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                 if stopping.is_set():
                     break
 
+                last_dictation_at = time.monotonic()
                 print(f"开始实时送入 Telemic · 首帧后 {time.monotonic() - first_audio_at:.2f} 秒", flush=True)
                 pcm_queue = bytearray()
                 voiced_frames = 0
