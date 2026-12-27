@@ -3412,7 +3412,7 @@ final class TestSession: ObservableObject {
     private func matchesSwitchDotShortcut(_ spoken: String) -> Bool {
         let enabled = UserDefaults.standard.object(forKey: "voiceShortcutsEnabled") as? Bool ?? true
         guard enabled else { return false }
-        let raw = UserDefaults.standard.string(forKey: "switchDotPhrase") ?? "切换到Dot，切到一休哥，打开一休哥，切换到一休哥，切换到Doc"
+        let raw = UserDefaults.standard.string(forKey: "switchDotPhrase") ?? "切换到Dot，切换到Doc"
         let needle = Self.normalizeShortcutPhrase(spoken)
         guard !needle.isEmpty else { return false }
         let separators = CharacterSet(charactersIn: ",，、;；")
@@ -4095,7 +4095,7 @@ struct SettingsView: View {
     @AppStorage("removeLastPhrase") private var removeLastPhrase = "删除上一段"
     @AppStorage("clearPhrase") private var clearPhrase = "清空草稿"
     @AppStorage("undoPhrase") private var undoPhrase = "撤销上一次"
-    @AppStorage("switchDotPhrase") private var switchDotPhrase = "切换到Dot，切到一休哥，打开一休哥，切换到一休哥，切换到Doc"
+    @AppStorage("switchDotPhrase") private var switchDotPhrase = "切换到Dot，切换到Doc"
     @State private var page = Page.connection
     @State private var route = AudioRoute.read()
     @State private var blueStacksRunning = Self.isBlueStacksRunning
