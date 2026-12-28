@@ -1,6 +1,25 @@
 # CommAgent（Mac 对讲机语音调度多 AI Agent）· 项目维护交接
 
-更新于 2026-12-10 20:01（PST）。这是整套项目的接手入口（应用已正式更名为 **`CommAgent.app`**，沿用原 `CFBundleIdentifier = local.ptt.test-settings` 与既有签名身份），覆盖设备与模拟器、曾试过的取音路线、转写与发消息、CommAgent App、构建签名，以及已踩过的坑。实时语音任务请先看 [Android 实时音频实验交接](#2026-12-10-android-实时音频实验交接)。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)，工程复盘见 [项目经验总结](LESSONS-LEARNED.md)；历史报告保留每轮实验的原始边界。
+## 2026-12-27 CommVM Lite 正式版现状与接手入口
+
+> 本仓库当前采用**双远端分支维护策略**：
+> - **`origin/main`**（`v0.4.5`）：保留为公开非精简模拟器基线版（单向上屏），**未经明确指令勿将精简模拟器分支直接推到 `origin/main`**。
+> - **`origin/feat/commvm-lite`**（对应本地 `main`，稳定标签 `commvm-lite-v1.1-20261227`）：当前生产运行的**无头精简模拟器 + 全双工双向语音版**。完整部署文档见 [docs/COMMVM-LITE-SETUP.md](docs/COMMVM-LITE-SETUP.md)。
+
+### 当前生产运行基线（已验证 34 小时+ 连续零断流）
+
+1. **模拟器托管**：无头 Android 35 ARM64 `CommVM`（`emulator-5588`，ADB `5059`，gRPC `8568` 双向 TLS，`-lowram -memory 1536 -no-window -no-audio`），由 macOS `launchd`（`local.ptt.commvm5588`，`ProcessType=Interactive` + `LegacyTimers=true`）独立托管。
+2. **证书与镜像**：本机 mTLS 证书签发 **10 年有效期**（`-days 3650`，位于 `.ptt-runtime/voice-lab/tx-profile/{key,cert}`）；镜像优先使用定制 `fit.so + period_size_multiplier=2`（`buffer=320`）的 `.ptt-runtime/commvm-lite-mult2/images/`。
+3. **双向语音与性能**：
+   - 上行：`scrcpy 3.3.4` → `tools/ptt_android_live.py`（8 秒停顿容忍 + 5 分钟冷启动 `0.50s` 开麦等待 + 2 秒断线静默重连）→ `Telemic` → 豆包免按（需在豆包手动设快捷键为 `左 Option + 右 Shift`）→ `CommAgent.app`。
+   - 下行：Codex / Dot、Muse、Antigravity 均支持「按语音口令触发」→ 火山 Seed-TTS 2.0 / 本地语音 → 首段 ≤ 55 字优先合成（~3.5s 出第一声）→ 续段后台并发合成并在自然停顿处拼满至 35–42s → `radio_tx.py`（16-tap Blackman-sinc `+5568 ppm` 补偿 + `PREPARED_TTL = 180s` + `650ms` 首段前导静音）→ gRPC `injectAudio`。
+4. **桌面端加固**：三群极速切换（`170–300ms`）、`CURRENT_GROUP_RE` 自回声过滤、Muse 后台物理内存（`phys_footprint`）超阈值自动静默重启、Codex 语音快捷切 Dot（免疫侧边栏滚动）、启动/切群后首轮自动点击激活 Electron 输入框及滞后 `AXValue` 光标夹紧。
+
+---
+
+## 早期历史交接记录（2026-12-10 ~ 2026-12-11，保留供追溯）
+
+更新于 2026-12-10 20:01（PST）。这是早期阶段的接手记录（应用已正式更名为 **`CommAgent.app`**，沿用原 `CFBundleIdentifier = local.ptt.test-settings` 与既有签名身份），覆盖设备与模拟器、曾试过的取音路线、转写与发消息、CommAgent App、构建签名，以及已踩过的坑。实时语音任务历史见 [Android 实时音频实验交接](#2026-12-10-android-实时音频实验交接)。详细分阶段执行规划见 [下一阶段执行规划](PLAN-NEXT-PHASES.md)，工程复盘见 [项目经验总结](LESSONS-LEARNED.md)；历史报告保留每轮实验的原始边界。
 
 ## 接手先做什么
 

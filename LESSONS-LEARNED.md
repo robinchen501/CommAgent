@@ -62,4 +62,28 @@
 ## 五、工程维护与交付纪律
 
 - **本机隐私与运行态隔离**：`.ptt-runtime/`、模拟器镜像、测试 APK、真实录音、转写日志与钥匙串私钥全部留在本机不入 Git；源码、脚本、交接与规划文档纳入版本控制。
-- **小步验证与版本留痕**：每完成一项独立改动先跑零音频回归与单元验证，再做真机验证并立即本地提交；确认稳定的里程碑打带说明的 Git 标签（`v0.1.0` → `v0.2.0`），确保随时可无损回滚。
+- **小步验证与版本留痕**：每完成一项独立改动先跑零音频回归与单元验证，再做真机验证并立即本地提交；确认稳定的里程碑打带说明的 Git 标签（`v0.1.0` → `v0.2.0` → `commvm-lite-v1.1-20261227`），确保随时可无损回滚。
+
+---
+
+## 六、二期（CommVM Lite 全双工双向语音）核心工程复盘（2026-12-16 ~ 2026-12-27）
+
+1. **Android 35 录音 HAL 断流与时钟漂移治理**
+   - 原生镜像在长时 gRPC `injectAudio` 下易出现音频输入驱动断流与时钟漂移；通过定制 `fit.so + period_size_multiplier=2`（`buffer=320`）配合 `+5568 ppm` 补偿彻底解决。
+   - **重采样器必须用 Sinc 而非线性插值**：`np.interp` 在 `+5568 ppm` 下会在 2.5 kHz 附近产生 44.7% 的 44.5 Hz 振幅颤抖（明显电音/抖动感），替换为 16-tap Blackman-sinc 后彻底消除。
+   - **消除 Python GIL 抢占**：后台合成线程里纯 Python 逐样本循环会持有 GIL 40–55ms，导致首段发包间隔偶发 >50ms；将 `reply_gain.prepare_pcm` 和 `reply_queue._normalize_pcm` 全面 NumPy 向量化后，全程发包稳定 `>35ms 0 次`。
+2. **macOS 后台 QoS 降频与证书过期坑**
+   - **独立 `launchd` `Interactive` 托管**：在终端或 IDE 子进程里运行模拟器，既会随 IDE 重启被杀，又容易被 macOS 降频导致定时器合并；改用 `launchd`（`ProcessType=Interactive` + `LegacyTimers=true` + `AbandonProcessGroup=true`）后实测连续 **34 小时+ 零断流**。
+   - **本机 mTLS 证书必须签 10 年（`-days 3650`）**：早期 7 天临时证书到期后 gRPC `8568` 会静默报 `FutureTimeoutError` 跳过全部回传。
+3. **首声延迟与 40 秒连播打包平衡**
+   - 长回复首段按句界切短（≤ 55 字）先合成先播，可将首声延迟从 ~6.4 秒压到 **~3.5 秒**；同时将 `PREPARED_TTL` 从 `45s` 放宽到 `180s`，避免 AI 深度思考/联网搜索超 45 秒后开播前被迫重跑 8.2 秒本地探针。
+   - DRC 压缩后的火山 TTS 句间静音底噪高于 `48`（-57 dBFS），导致打包器找不到内部切点；将静音切点阈值调至 `160` 并将后续分块设为 `115` 字后，续播稳定拼满 **35–42 秒/段**。
+4. **切群速度与子进程陷阱**
+   - **`adb` 子进程抢占 `stdin`**：`ptt_group_channel.py` 调用 `adb` 未设 `stdin=subprocess.DEVNULL` 时，会抢走 `CommAgent` 管道里的 `"OK\n"` 应答导致 8.15 秒卡死；全部 `adb` 调用补齐 `stdin=subprocess.DEVNULL` 后切群降至 `170–300ms`。
+   - **误触自回声过滤**：模拟器短暂误点某群并自纠前，会先触发 `CURRENT_GROUP_RE` 再触发 `MEMBER_LIST_RE`；在 `MEMBER_LIST_RE` 中忽略最近 1.5 秒内由 `CURRENT_GROUP_RE` 记录的群，彻底避免窗口反向弹回误触群。
+   - **跨群实时首句保留 `first_sid`**：跨群按住说话不松手触发切群时，首句会由音频帧触发而非补播缓存，必须把 `pending_switch_press` 传给 `bridge.begin`，否则该轮无法启动语音回传。
+5. **Electron / Codex / Muse 桌面端实战细节**
+   - **启动/切群后首轮必须真实点击**：Electron 切回前台时 AX 会立刻报 `focused=true`，但 Chromium 内部 IME 尚未激活；改为启动或切群后首轮 PTT 自动真实点击一次输入框，彻底消灭首句 `本轮未写入文字`。
+   - **粘贴多行文本后的 `AXValue` 滞后**：Electron 粘贴大段文字后可能出现 `selection.location > text.length`，直接拦截会永久死锁；夹紧到可读文本末尾并走 UTF-16 前后缀 diff 即可恢复。
+   - **Codex 侧边栏滚动定位**：新版 Codex 顶部 `sidebar-item` 按钮 `AXTitle` 为空，而滚出顶栏的项目行带有非空 `AXTitle`；过滤掉非空 `AXTitle` 行后再按纵坐标取第 2 项（`DOT`），即可在任意滚动状态下精准切入 Dot。
+   - **Muse 内存统计必须用 `proc_pid_rusage`**：`ps` 的 RSS 会重复计算约 500 MB 共享框架，使用 `RUSAGE_INFO_V4` 的 `ri_phys_footprint` 才能与 macOS 活动监视器完全一致。
