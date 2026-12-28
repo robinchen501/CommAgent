@@ -64,7 +64,7 @@ Ask the user to complete these steps and reply **"好了 / Done"**:
    - Switch macOS active input source to **豆包输入法**.
    - Open Doubao Settings → **语音输入**:
      - Set **麦克风 (Microphone)** explicitly to **`Telemic`**.
-     - Enable **免按听写 (Hands-Free Dictation)** with shortcut **`左 Option + 右 Shift`**.
+     - Enable **免按听写 (Hands-Free Dictation)** and **manually set its shortcut to `左 Option + 右 Shift`** (Doubao's default is different; `CommAgent.app` currently simulates `Left Option + Right Shift` in `pressHandsFreeShortcut()`).
 
 After the user confirms, verify Telemic is detected before continuing.
 
