@@ -274,9 +274,12 @@ struct TypingTarget {
             let sub = value(node, kAXSubroleAttribute) as? String ?? ""
             if inNav && role == kAXButtonRole,
                let frame = bounds(of: node),
-               frame.minY < winBounds.minY + 320, frame.width > 100 {
+               frame.minY >= winBounds.minY + 90,
+               frame.minY < winBounds.minY + 260,
+               frame.width > 100 {
                 let classes = value(node, "AXDOMClassList") as? [String] ?? []
-                if classes.contains("sidebar-item") {
+                let title = (value(node, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if classes.contains("sidebar-item"), title.isEmpty {
                     topItems.append((frame, node))
                 }
                 continue
