@@ -1523,7 +1523,7 @@ final class TestSession: ObservableObject {
         inlineDotReader?.cancel()
         inlineDotReading = true
         let maxChars = min(ManualDotText.limit, max(20, savedDotLimit))
-        let deadline = Date().addingTimeInterval(90)
+        let deadline = Date().addingTimeInterval(150)
         let targetNorm = Self.normalizeDotQuestion(question)
         inlineDotReader = Task { @MainActor [weak self] in
             defer { self?.inlineDotReading = false }
@@ -1562,7 +1562,7 @@ final class TestSession: ObservableObject {
                             try? directInput.write(contentsOf: Data("CODEX_DOT_REPLY:\(nonce):\(b64)\n".utf8))
                             self.log("Dot 收到回复（\(text.count) 字）· 正在合成播报")
                         }
-                        followUpUntil = min(deadline, Date().addingTimeInterval(wasEmitted ? 35 : 45))
+                        followUpUntil = min(deadline, Date().addingTimeInterval(wasEmitted ? 45 : 120))
                         continue
                     }
                     if gate.waitingAfterInterim && !reportedInterim {

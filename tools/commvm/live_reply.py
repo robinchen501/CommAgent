@@ -715,13 +715,13 @@ class Bridge:
         route, epoch, valid, probe, nonce, source, marked = ticket
         if (route.client == 'codex' and nonce and acknowledgment == f'codex-dot:{nonce}'
                 and valid()):
-            self.deadline = time.monotonic() + 120
+            self.deadline = time.monotonic() + 180
             self.inline_dot = (nonce, epoch, valid, probe, self.group, set())
             print('回传等待 · 已识别 Codex Dot 窗口，等待回复', flush=True)
             return
         if (route.client == 'muse' and nonce and acknowledgment == f'muse:{nonce}'
                 and valid()):
-            self.deadline = time.monotonic() + 120
+            self.deadline = time.monotonic() + 180
             self.inline_dot = (nonce, epoch, valid, probe, self.group, set())
             print('回传等待 · 已识别 Muse 窗口，等待回复', flush=True)
             return
