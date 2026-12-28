@@ -2,32 +2,31 @@
   <img src="assets/CommAgent-banner.jpg" alt="CommAgent — Command Multiple AI Agents with a Walkie-Talkie" width="100%" />
 </p>
 
-# CommAgent
+# CommAgent（`feat/commvm-lite` 双向语音精简版）
 
-> **用实体对讲机 / 网络对讲语音，实时免按调度多个 macOS AI Coding Agent（Codex、Antigravity 及任意自定义桌面 Agent）。**
+> **用实体对讲机 / 网络对讲语音，全双工调度多个 macOS AI Coding Agent（Codex / Dot、Antigravity、Muse 及任意自定义桌面 Agent）：说话实时逐字上屏，AI 回复自动合成语音回传到对讲机。**
 
-**中文** | [English](README_EN.md)
+**中文** | [English](README_EN.md) | **[CommVM Lite 完整复现指南](docs/COMMVM-LITE-SETUP.md)**
 
-CommAgent 是一套运行在 macOS（Apple Silicon）上的语音中继与多 Agent 调度台。按下对讲机说话即可在目标 AI 客户端的原生输入框里**逐字实时上屏**，说一声「完毕」自动清除结束词并回车发送；对讲机切换不同群聊时，自动切群并路由到对应的桌面 Agent，且全程**无外放、不干扰 Mac / 远程桌面音频**。
+> **分支说明**：本分支（`feat/commvm-lite`）为 **无头精简模拟器 + 全双工双向语音** 版本（端口 `5588 / ADB 5059 / gRPC 8568 mTLS`），保留 `main` 分支为公开单向上屏基线版。
 
 > **小白零门槛安装（推荐）：直接把下面这句话发给你的 AI Agent（Antigravity / Codex / Claude Code / Cursor）即可让它替你一步步装好：**
 >
 > ```text
-> 请帮我克隆 https://github.com/robinchen501/CommAgent ，严格按仓库内的 AGENT-INSTALL.md 一步步在我这台 Mac 上完成 CommAgent 的环境检测、依赖安装、Android 35 模拟器搭建与构建签名；每到需要我手动操作（如系统授权、安装 Telemic/豆包、登录小米对讲机）时停下来提示我，我完成后继续。
+> 请帮我克隆 https://github.com/robinchen501/CommAgent 并切换到 feat/commvm-lite 分支，严格按仓库内的 docs/COMMVM-LITE-SETUP.md（及 AGENT-INSTALL.md 基础依赖部分）在这台 Mac 上完成 CommAgent 的环境检测、依赖安装、10 年期 mTLS 证书、CommVM 精简模拟器（5588/5059/8568）、launchd 常驻、可选火山 TTS 与构建签名；每到需要我手动操作（如系统授权、安装 Telemic/豆包、登录小米对讲机、填入 TTS Key）时停下来提示我，我完成后继续。
 > ```
 
 ---
 
 ## 核心特性
 
-- **实时逐字上屏**：基于 Android 35 模拟器无外放直取（`scrcpy` 原始 PCM）→ 纯输入虚拟麦克风 **Telemic** → **豆包输入法免按听写**，松开对讲键前文字即实时上屏。
-- **零音频串台**：模拟器使用 `-no-audio` 禁止宿主外放，Mac 的扬声器、耳机、系统提示音与远程桌面（如 UU 远程）完全不受影响。
-- **一目标一群 · 自动跟群切换**：
-  - 按群名关键词自动路由到对应桌面 Agent（如 `codex` 群 → Codex，`Antigravity` 群 → Antigravity）。
-  - 后台监听小米对讲机全群事件：在非当前群说话时自动切群、补播首句并把后续实时语音路由到新目标，各客户端草稿互不覆盖。
-- **零代码扩展任意 Agent**：在 App 内点击 **「管理目标…」**，从正在运行的应用一键填入 Bundle ID 并绑定群名关键词，即可接入 Workbuddy、千问办公、豆包桌面端或 Chrome「安装为应用」的网页版 Agent。
-- **120 秒长语音 & 语音快捷指令**：支持单次最长 120 秒连续口述（停顿容忍 4 秒 + 松手事件立即收尾），内置常用编辑口令与可选盲操作提示音（`Tink` / `Pop` / `Basso`）。
-- **模拟器全生命周期集成**：App 内一键「启动模拟器」「打开对讲机（自动切到对讲页并进入目标群）」「关闭模拟器」。
+- **全双工双向语音（对讲机 ↔ AI）**：
+  - **上行**：无头 Android 35 精简模拟器（`-no-window -no-audio -lowram -memory 1536`）直取 `scrcpy` 原始 PCM → **Telemic** → **豆包输入法免按听写**，松手前逐字上屏，说「完毕」自动发送。
+  - **下行**：监听 Codex / Dot、Muse、Antigravity 回复，支持「按语音口令触发」（平时单向听写，话中带自定义口令才语音播报），通过 **火山引擎 Seed-TTS 2.0**（或 macOS 本地语音）经 gRPC `injectAudio` + 16-tap Blackman-sinc 时钟补偿回传到对讲机。
+- **3.5 秒极速首声 + 40 秒连播打包**：长回复首段自动按句界切短（≤ 55 字）优先合成并开播，后台并发合成其余段落并自动在自然停顿处拼满至 35–42 秒/段，减少换气次数。
+- **极速跟群切窗 & 零音频串台**：拧对讲机旋钮切群时 macOS 目标窗口 `170–300ms` 跟随切换；支持目标 App 被关闭时自动拉起并重连；全程 `-no-audio` 零外放，不干扰 Mac 扬声器与远程桌面。
+- **34 小时+ 长期常驻自愈**：macOS `launchd` `ProcessType=Interactive` + `LegacyTimers=true` 独立托管模拟器、10 年期本机 mTLS 证书、`adb/scrcpy` 瞬断 2 秒静默重连、Muse 后台空闲内存超阈值（默认 1.0 GB）自动静默重启、Electron 窗口焦点与滞后选区自愈。
+- **120 秒长语音 & 语音快捷指令**：停顿容忍 8 秒 + 5 分钟冷启动防吞句首，支持语音编辑草稿以及在 Codex 窗口内通过自定义语音别名一键切换到 Dot 聊天界面。
 
 ---
 
@@ -35,23 +34,18 @@ CommAgent 是一套运行在 macOS（Apple Silicon）上的语音中继与多 Ag
 
 ```text
 实体对讲机 / 手机对讲
-        │  网络对讲群语音
-        ▼
-Android 35 模拟器 (-no-audio, 端口 5566, ADB 5039)
-  ├─ 小米对讲机（实时播放 AUDIO_USAGE_MEDIA + logcat 全群事件）
-  └─ scrcpy 3.3.4 原始 PCM 直取（48 kHz）
-        │
-        ▼
-tools/ptt_android_live.py（增益限幅 + 1.2× 温和追平 + 松手事件/滴声检测）
-        │  UDP 127.0.0.1:47811
-        ▼
-Telemic（纯输入虚拟麦克风）──▶ 豆包输入法免按（左 Option + 右 Shift）
+        ▲  │  下行：TTS 语音经 gRPC injectAudio 回传发射（首段 ~3.5s，续段 35–42s）
+        │  ▼  上行：网络对讲群语音
+无头精简 Android 35 CommVM（launchd Interactive, 端口 5588, ADB 5059, gRPC 8568 mTLS）
+  ├─ 小米对讲机（AUDIO_USAGE_MEDIA + logcat 全群/按键/松手事件）
+  ├─ 上行：scrcpy 3.3.4 原始 PCM（48 kHz）→ ptt_android_live.py → Telemic → 豆包免按
+  └─ 下行：live_reply.py + radio_tx.py（火山 TTS 2.0 / 本地 TTS + 16-tap sinc 补偿）
         │
         ▼
 CommAgent.app（SwiftUI + Accessibility）
-  ├─ 按当前群名自动前置并定位目标 Agent 输入框
-  ├─ 逐字上屏 + 识别结束词 / 语音编辑口令
-  └─ 自动退格清除结束词并回车发送
+  ├─ 极速跟群切换目标 Agent（Codex / Dot、Antigravity、Muse 或任意自定义 App）
+  ├─ 逐字上屏 + 语音快捷指令（删除/清空/撤销/切换到Dot）+ 触发词识别
+  └─ 自动清除结束词并回车发送，监听回复并驱动语音回传
 ```
 
 ---
@@ -136,6 +130,7 @@ cd CommAgent
 | `删除两个字` / `删掉三个字` / `删除N个字` | 向前删除指定字数 |
 | `撤销上一句` / `删掉上一句` | 删除上一轮写入的内容 |
 | `清空草稿` / `全部删除` | 清空当前已写入草稿 |
+| `切换到Dot`（可在「语音快捷指令」自定义多别名） | 仅在 Codex 窗口生效：清除口令并自动切到 Dot 聊天界面 |
 
 ---
 
@@ -169,7 +164,9 @@ cd CommAgent
 
 ## 更多文档
 
-- [AI Agent 自动安装剧本](AGENT-INSTALL.md)
+- **[CommVM Lite 完整复现与部署指南（本分支必读）](docs/COMMVM-LITE-SETUP.md)**
+- [AI Agent 自动安装剧本（基础依赖）](AGENT-INSTALL.md)
+- [CommVM 研发与 HAL 实验记录](tools/commvm/README.md)
 - [详细使用说明](USAGE-MAC.md)
 - [项目维护与技术交接](HANDOFF-PTT-CODEX-MAC.md)
 - [工程经验复盘](LESSONS-LEARNED.md)

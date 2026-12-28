@@ -2,7 +2,9 @@
 
 > **Audience**: AI Coding Agents (Antigravity, Codex, Claude Code, Cursor, Gemini CLI, etc.) installing **CommAgent** on a user's macOS machine.
 >
-> **Goal**: Take a fresh macOS (Apple Silicon) machine from `git clone` to a verified, working `CommAgent.app` with Android 35 silent audio capture (`emulator-5566` → `Telemic` → Doubao IME → live dictation into target AI Agents).
+> **Branch Note (`feat/commvm-lite`)**: If you are installing the **`feat/commvm-lite`** bidirectional voice edition (`emulator-5588`, ADB `5059`, gRPC `8568` mTLS, `launchd` Interactive hosting, Volcengine/local TTS), follow Phase 0–2 below for base macOS/Telemic/Doubao dependencies, then follow **[docs/COMMVM-LITE-SETUP.md](docs/COMMVM-LITE-SETUP.md)** for the complete CommVM Lite emulator, 10-year mTLS cert, `launchd`, TTS, and `CommAgent.app` setup.
+>
+> **Goal**: Take a fresh macOS (Apple Silicon) machine from `git clone` to a verified, working `CommAgent.app` with Android 35 silent audio capture (`emulator-5566` on `main`, or `emulator-5588` + bidirectional voice on `feat/commvm-lite`).
 
 ---
 
