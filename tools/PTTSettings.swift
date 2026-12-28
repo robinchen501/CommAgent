@@ -260,13 +260,14 @@ struct TypingTarget {
         return nil
     }
 
-    /// Fallback for Codex Desktop builds where top `sidebar-item` buttons expose empty AXTitle/AXChildren:
-    /// inside AXLandmarkNavigation, the fixed top nav order is [0] New Chat, [1] DOT, [2] Spaces, [3] Review, [4] Plugins.
+    /// Fallback for Codex Desktop builds where top `sidebar-item` buttons expose empty AXTitle
+    /// (or "未读消息：N 条" / "N unread" when DOT has an unread badge):
+    /// DOT sits in the sticky top nav band at relY ≈ 131 (between New Chat at ~100 and Spaces/Plugins at ~161+).
     private static func fallbackDotSidebarButton(in window: AXUIElement) -> AXUIElement? {
         guard let winBounds = bounds(of: window) else { return nil }
         var queue: [(AXUIElement, Int, Bool)] = [(window, 0, false)]
         var visited = 0
-        var topItems: [(CGRect, AXUIElement)] = []
+        var dotCandidates: [(CGFloat, Bool, AXUIElement)] = []
         while !queue.isEmpty && visited < 1800 {
             let (node, depth, inNav) = queue.removeFirst()
             visited += 1
@@ -274,13 +275,19 @@ struct TypingTarget {
             let sub = value(node, kAXSubroleAttribute) as? String ?? ""
             if inNav && role == kAXButtonRole,
                let frame = bounds(of: node),
-               frame.minY >= winBounds.minY + 90,
-               frame.minY < winBounds.minY + 260,
                frame.width > 100 {
-                let classes = value(node, "AXDOMClassList") as? [String] ?? []
-                let title = (value(node, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if classes.contains("sidebar-item"), title.isEmpty {
-                    topItems.append((frame, node))
+                let relY = frame.minY - winBounds.minY
+                if relY >= 118 && relY <= 148 {
+                    let classes = value(node, "AXDOMClassList") as? [String] ?? []
+                    if classes.contains("sidebar-item") {
+                        let title = (value(node, kAXTitleAttribute) as? String ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let lower = title.lowercased()
+                        let isUnreadOrDot = lower.contains("dot") || title.contains("未读") || lower.contains("unread")
+                        if isUnreadOrDot || title.isEmpty {
+                            dotCandidates.append((abs(relY - 131), isUnreadOrDot, node))
+                        }
+                    }
                 }
                 continue
             }
@@ -290,9 +297,10 @@ struct TypingTarget {
                 for child in children { queue.append((child, depth + 1, nextNav)) }
             }
         }
-        let sorted = topItems.sorted { $0.0.minY < $1.0.minY }
-        guard sorted.count >= 2 else { return nil }
-        return sorted[1].1
+        return dotCandidates.sorted {
+            if $0.1 != $1.1 { return $0.1 && !$1.1 }
+            return $0.0 < $1.0
+        }.first?.2
     }
 
     static func pickDotEditor() -> Result<Self, DotPickFailure> {
