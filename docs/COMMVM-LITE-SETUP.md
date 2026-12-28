@@ -118,20 +118,22 @@ Android 35 官方模拟器自带的 `android.hardware.audio@7.1-impl.ranchu.so` 
 
 #### 方案 A-1：下载 279 KB 预编译 `fit.so` 一键注入（推荐，Mac 本机 5 分钟 1:1 复刻）
 
-> 若仓库 Releases 已附上编译好的单一 AOSP 开源音频模块 `fit.so`（`android.hardware.audio@7.1-impl.ranchu.so`，仅 **279 KB**，不含任何 Google 专有镜像或 APK），只需在 Mac 上用你自己的官方 Android 35 ARM64 镜像（Google APIs rev. 9）执行下面两条命令即可 1:1 生成定制镜像副本（基于 APFS 写时复制，秒级完成）：
+> 仓库 Release [`commvm-lite-v1.1-20261227`](https://github.com/robinchen501/CommAgent/releases/tag/commvm-lite-v1.1-20261227) 已直接附上编译好的单一 AOSP 开源音频模块 `fit.so`（`android.hardware.audio@7.1-impl.ranchu.so`，仅 **279 KB**，不含任何 Google 专有镜像或 APK）。在 Mac 上用你自己的官方 Android 35 ARM64 镜像（Google APIs rev. 9）执行下面命令即可 1:1 生成定制镜像副本（基于 APFS 写时复制，秒级完成）：
 
 ```bash
-# 1. 安装 ext4 镜像补丁依赖
+# 1. 下载 279 KB 开源音频 HAL 驱动并安装 ext4 镜像补丁依赖
+mkdir -p .ptt-runtime/commvm-lite-mult2
+curl -fSL https://github.com/robinchen501/CommAgent/releases/download/commvm-lite-v1.1-20261227/fit.so \
+  -o .ptt-runtime/commvm-lite-mult2/fit.so
 .ptt-runtime/venv/bin/python -m pip install -q dissect.extfs
 
 # 2. 校验 SHA-256 并以 multiplier=2 注入到隔离副本目录
 SDK_IMAGES="$PWD/.ptt-runtime/voice-lab/tx-profile/images"
 DEST_IMAGES="$PWD/.ptt-runtime/commvm-lite-mult2/images"
-mkdir -p "$(dirname "$DEST_IMAGES")"
 
 PYTHONPATH=tools/commvm .ptt-runtime/venv/bin/python tools/commvm/stage_hal.py \
   "$SDK_IMAGES" \
-  /path/to/fit.so \
+  "$PWD/.ptt-runtime/commvm-lite-mult2/fit.so" \
   "$DEST_IMAGES" \
   c4d8115841e742ef0163c27f956b2d6dd36aca15fc631d3c123c74dd5f416f86 \
   --multiplier 2
