@@ -110,23 +110,56 @@ openssl x509 -in "$PROFILE/cert" -noout -dates
 
 ---
 
-### 步骤 4：（推荐）准备定制音频 HAL 镜像，或使用官方镜像
+### 步骤 4：准备定制音频 HAL 镜像（1:1 复刻关键），或先用官方镜像起步
 
-#### 方案 A：定制 `fit.so + period_size_multiplier=2` 精简 HAL 镜像（本机同款，最佳音质与零断流）
+Android 35 官方模拟器自带的 `android.hardware.audio@7.1-impl.ranchu.so` 在长时间 gRPC `injectAudio` 发射时容易出现输入驱动断流或周期抖动。本分支的 34 小时+ 零断流、相关系数 `0.95–0.99` 效果，核心依赖于将定制后的 279 KB 开源音频 HAL（`fit.so`，`period_size_multiplier=2` / `buffer=320`）注入到你本机的官方 Android 35 ARM64 镜像副本中。
 
-Android 35 官方模拟器自带的 `audio.primary.ranchu.so` 在长时间 gRPC `injectAudio` 发射时容易出现输入驱动断流或周期抖动。本分支在 `tools/commvm/` 中提供了完整的可复现编译与打包脚本：
+提供三种获取方式（按门槛从低到高）：
 
-- 核心脚本：`tools/commvm/linux_stage.sh`、`tools/commvm/build_hal.sh`、`tools/commvm/fit_hal.py`、`tools/commvm/stage_hal.py`、`tools/commvm/pack_hal.sh`、`tools/commvm/recovery.inc`
-- 编译环境：一台可拉取/构建 Android 35 `audio.primary.ranchu` HAL 模块的 Linux 主机（或在云端按需开一台临时 Linux 机编译完成后释放）
-- 产物放置路径：将打包好的 `system.img` 及配套镜像文件放到：
-  ```text
-  .ptt-runtime/commvm-lite-mult2/images/
-  ```
-- 效果：8 kHz 输入缓冲固定 `buffer=320`（`period_size_multiplier=2`），配合 `radio_tx.py` 内置的 `+5568 ppm` 16-tap Blackman-sinc 重采样，小米对讲机回传实测相关系数可达 `0.95–0.99`、发包 `>35ms 0 次`。
+#### 方案 A-1：下载 279 KB 预编译 `fit.so` 一键注入（推荐，Mac 本机 5 分钟 1:1 复刻）
 
-#### 方案 B：先用官方 Android 35 ARM64 镜像直接跑通（零 Linux 编译门槛）
+> 若仓库 Releases 已附上编译好的单一 AOSP 开源音频模块 `fit.so`（`android.hardware.audio@7.1-impl.ranchu.so`，仅 **279 KB**，不含任何 Google 专有镜像或 APK），只需在 Mac 上用你自己的官方 Android 35 ARM64 镜像（Google APIs rev. 9）执行下面两条命令即可 1:1 生成定制镜像副本（基于 APFS 写时复制，秒级完成）：
 
-如果暂时没有 Linux 编译环境，直接把 `-sysdir` 指向官方 Android 35 ARM64 镜像目录（`$PROFILE/images`）即可跑通全部功能；同时强烈建议在模拟器首次开机后运行一次内置精简脚本关闭多余 Google 后台服务、降低内存与抖动：
+```bash
+# 1. 安装 ext4 镜像补丁依赖
+.ptt-runtime/venv/bin/python -m pip install -q dissect.extfs
+
+# 2. 校验 SHA-256 并以 multiplier=2 注入到隔离副本目录
+SDK_IMAGES="$PWD/.ptt-runtime/voice-lab/tx-profile/images"
+DEST_IMAGES="$PWD/.ptt-runtime/commvm-lite-mult2/images"
+mkdir -p "$(dirname "$DEST_IMAGES")"
+
+PYTHONPATH=tools/commvm .ptt-runtime/venv/bin/python tools/commvm/stage_hal.py \
+  "$SDK_IMAGES" \
+  /path/to/fit.so \
+  "$DEST_IMAGES" \
+  c4d8115841e742ef0163c27f956b2d6dd36aca15fc631d3c123c74dd5f416f86 \
+  --multiplier 2
+
+# 3. 将 kernel / ramdisk / 属性文件等其余只读文件软链到新镜像目录
+for f in "$SDK_IMAGES"/*; do
+  base="$(basename "$f")"
+  [[ -e "$DEST_IMAGES/$base" ]] || ln -s "$f" "$DEST_IMAGES/$base"
+done
+```
+
+#### 方案 A-2：从 AOSP 15 源码完全自编译 `fit.so`（零信任完全自建）
+
+> ⚠️ **硬件门槛**：需要一台 **x86_64 Linux** 构建机，至少 **400 GB 可用磁盘（区分大小写文件系统）** 和 **56–64 GB 内存**（拉取并编译 AOSP `android-15.0.0_r1`）。
+
+1. 在 Mac 上打包最小源码包：`bash tools/commvm/pack_hal.sh`，将生成的 `hal.tar.gz` 上传到 Linux 构建机；
+2. 在 Linux 构建机依次执行（以 `/data/commvm` 为专用数据盘）：
+   ```bash
+   bash linux_stage.sh check /data/commvm
+   bash linux_stage.sh probe /data/commvm
+   bash linux_stage.sh sync  /data/commvm
+   bash linux_stage.sh build /data/commvm
+   ```
+3. 将编出的 `vendor/lib64/hw/android.hardware.audio@7.1-impl.ranchu.so` 拷回 Mac，用 `tools/commvm/fit_hal.py` 裁剪对齐长度得到 `fit.so`，再按上面 **方案 A-1** 执行 `stage_hal.py --multiplier 2` 注入你的官方 Android 35 镜像即可。
+
+#### 方案 B：暂不换 HAL，直接用官方 Android 35 ARM64 镜像起步
+
+如果暂时没有 `fit.so` 也没有 Linux 编译机，可以直接用官方 Android 35 ARM64 镜像（步骤 5 脚本在未检测到 `commvm-lite-mult2/images/system.img` 时会自动回退到 `$profile/images`）。整套双向语音、3.5s 首声、40s 连播、三群切换、语音切 Dot、Muse 内存自愈均可正常跑通，但长时间回传时可能偶发官方 HAL 录音断流（程序会自动触发重连恢复）。建议在模拟器首次开机后运行内置精简脚本关闭多余 Google 后台服务：
 
 ```bash
 ANDROID_ADB_SERVER_PORT=5059 bash tools/commvm/debloat_emulator.sh emulator-5588
