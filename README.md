@@ -56,7 +56,7 @@ CommAgent.app（SwiftUI + Accessibility）
 - **开发工具**：Xcode Command Line Tools（`xcode-select --install`）、Python 3.10+
 - **必备软件**：
   1. **[Telemic](https://github.com/Telemic/Telemic)**（推荐 `0.8.0` 官方签名驱动，作为豆包专用纯输入麦克风）
-  2. **豆包输入法 macOS 版**（在豆包设置 → 语音输入中：麦克风选 **`Telemic`**，开启免按快捷键 **`左 Option + 右 Shift`**）
+  2. **豆包输入法 macOS 版**（在豆包设置 → 语音输入中：麦克风选 **`Telemic`**，并将「免按听写」快捷键**手动改为 `左 Option + 右 Shift`**，以匹配 `CommAgent.app` 当前内置模拟的组合键；若需改其他快捷键，可修改 `tools/PTTSettings.swift` 的 `pressHandsFreeShortcut()`）
   3. **Android 35 ARM64 模拟器**（Android Emulator + Google APIs Android 35 ARM64 镜像，AVD 名称 `PTTRealtime`，在模拟器内自行安装并登录小米对讲机）
   4. **目标 AI 客户端**：Codex（ChatGPT.app）、Antigravity 或任意自定义桌面应用
 
@@ -86,7 +86,7 @@ cd CommAgent
      ```
 2. **配置豆包输入法**
    - 安装 **豆包输入法 macOS 版** 并切换系统当前输入法为豆包。
-   - 在 **豆包输入法设置 → 语音输入** 中：将麦克风显式设为 **`Telemic`**，开启免按听写快捷键 **`左 Option + 右 Shift`**。
+   - 在 **豆包输入法设置 → 语音输入** 中：将麦克风显式设为 **`Telemic`**，并将免按听写快捷键**手动自定义为 `左 Option + 右 Shift`**（与 `CommAgent.app` 内置发送的组合键保持一致）。
 3. **创建 Android 35 ARM64 模拟器（`PTTRealtime`）并安装小米对讲机**
    - 安装 [Android Studio](https://developer.android.com/studio)（默认 SDK 位于 `~/Library/Android/sdk`，CommAgent 会自动识别，也兼容项目内 `.ptt-runtime/avd-lab/sdk`），并在 Android Studio → *SDK Manager → SDK Tools* 勾选 **Android SDK Command-line Tools**。
    - 运行一键创建命令（自动下载 `platform-tools`、`emulator`、Android 35 ARM64 镜像并创建名为 `PTTRealtime` 的 AVD）：

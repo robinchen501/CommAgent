@@ -45,7 +45,7 @@ Android 35 Emulator (-no-audio, port 5566, ADB 5039)
 tools/ptt_android_live.py (gain/limiter + 1.2× catch-up + PTT release detection)
         │  UDP 127.0.0.1:47811
         ▼
-Telemic (Input-Only Virtual Mic) ──▶ Doubao IME Hands-Free (Left Option + Right Shift)
+Telemic (Input-Only Virtual Mic) ──▶ Doubao IME Hands-Free (hotkey set to Left Option + Right Shift)
         │
         ▼
 CommAgent.app (SwiftUI + macOS Accessibility)
@@ -62,7 +62,7 @@ CommAgent.app (SwiftUI + macOS Accessibility)
 - **Dev Tools**: Xcode Command Line Tools (`xcode-select --install`), Python 3.10+
 - **Dependencies**:
   1. **[Telemic](https://github.com/Telemic/Telemic)** (`0.8.0` signed driver recommended — dedicated input-only virtual mic for Doubao)
-  2. **Doubao IME for macOS** (Settings → Voice Input: set Microphone to **`Telemic`**, hands-free shortcut **`Left Option + Right Shift`**)
+  2. **Doubao IME for macOS** (Settings → Voice Input: set Microphone to **`Telemic`**, and manually set the Hands-Free dictation shortcut to **`Left Option + Right Shift`** to match what `CommAgent.app` sends; to use a different key combo, edit `pressHandsFreeShortcut()` in `tools/PTTSettings.swift`)
   3. **Android 35 ARM64 Emulator** (AVD `PTTRealtime` with Google APIs Android 35 ARM64 image; install and sign in to Xiaomi Intercom inside the emulator)
   4. **Target AI Desktop Apps**: Codex (`ChatGPT.app`), Antigravity, or any custom macOS app
 
@@ -92,7 +92,7 @@ cd CommAgent
      ```
 2. **Configure Doubao IME**
    - Install **Doubao IME for macOS** and switch your macOS input source to Doubao.
-   - In **Doubao Settings → Voice Input**, set Microphone to **`Telemic`** and enable hands-free dictation shortcut **`Left Option + Right Shift`**.
+   - In **Doubao Settings → Voice Input**, set Microphone to **`Telemic`** and manually configure the hands-free dictation shortcut to **`Left Option + Right Shift`** (to match `CommAgent.app`'s simulated hotkey).
 3. **Create the Android 35 ARM64 Emulator (`PTTRealtime`) & Install Xiaomi Intercom**
    - Install [Android Studio](https://developer.android.com/studio) (default SDK path `~/Library/Android/sdk` is auto-detected by CommAgent alongside `.ptt-runtime/avd-lab/sdk`) and check **Android SDK Command-line Tools** in *SDK Manager → SDK Tools*.
    - Run the one-line AVD installer (downloads `platform-tools`, `emulator`, Android 35 ARM64 image and creates `PTTRealtime`):

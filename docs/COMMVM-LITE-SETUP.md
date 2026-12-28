@@ -59,7 +59,7 @@ cd CommAgent
 
 同时按 [AGENT-INSTALL.md](../AGENT-INSTALL.md) 的 Phase 2 完成：
 1. 安装 **Telemic** 虚拟麦克风，并在「系统设置 → 声音 → 输入」设为默认输入设备；
-2. 安装 **豆包输入法**，在设置中开启免按语音听写快捷键 **左 Option + 右 Shift**（并在豆包设置里将麦克风设为系统默认 / Telemic）。
+2. 安装 **豆包输入法**，在「豆包设置 → 语音输入」中将麦克风设为系统默认 / `Telemic`，并把「免按语音听写」快捷键**手动改为 `左 Option + 右 Shift`**（豆包默认并非此组合键，需手动改成与 `CommAgent.app` 内置 `pressHandsFreeShortcut()` 一致；若想用其他组合键，修改 `tools/PTTSettings.swift` 中的 `pressHandsFreeShortcut()` 后重编即可）。
 
 ---
 
