@@ -744,6 +744,8 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
             active_streak = 0
             pending_switch_press = None
             last_dictation_at = 0.0
+            zero_voice_event_streak = 0
+            last_rejoin_at = 0.0
             print("READY · Android 35 实时取音（emulator-5588 → Telemic），等待群语音", flush=True)
 
             while not stopping.is_set():
@@ -800,6 +802,7 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                     if confirmed:
                         monitor.mark_switch_succeeded()
                         current_group = target_group
+                        zero_voice_event_streak = 0
                         pre_roll.clear()
                         active_streak = 0
                         if switched and first_sid and first_sid != "0":
@@ -1007,6 +1010,30 @@ def _stream_session(stopping, idle_seconds, silence_frames_limit, pre_speech_fra
                         print("豆包未确认写入 · 监听继续", flush=True)
                     else:
                         print("Android 35 实时取音已待命 · 等待下一段群语音", flush=True)
+                    # Self-heal Xiaomi Intercom "ghost in-group" (UI shows group, but server
+                    # session dropped to ingroup=0 so PTT signaling arrives with 0.00s audio).
+                    if voiced_frames > 0:
+                        zero_voice_event_streak = 0
+                    elif triggered_by_event and current_group and (time.monotonic() - first_audio_at) >= 1.5:
+                        zero_voice_event_streak += 1
+                        if zero_voice_event_streak >= 2 and (time.monotonic() - last_rejoin_at) >= 60.0:
+                            zero_voice_event_streak = 0
+                            last_rejoin_at = time.monotonic()
+                            alt_candidates = [g for g in ("codex", "Antigravity", "muse")
+                                              if g.lower() != current_group.lower()]
+                            if alt_candidates:
+                                alt_group = alt_candidates[0]
+                                print(
+                                    f"连续 2 次收到「{current_group}」按键事件但无有效语音（疑似对讲机假在线）· 后台自动重进群恢复",
+                                    flush=True,
+                                )
+                                invalidate_group_tap_cache()
+                                if switch_lab_group(alt_group, known_in_group=True, skip_confirm=True, use_cache=False):
+                                    time.sleep(0.45)
+                                switch_lab_group(current_group, known_in_group=True, skip_confirm=True, use_cache=False)
+                                monitor.set_active_group(current_group)
+                                monitor.mark_switch_succeeded()
+                                print(f"已自动重进「{current_group}」群并恢复语音通道", flush=True)
                     # Give Doubao ~250ms to finish dismissing its hands-free overlay before
                     # re-arming, while preserving incoming audio in pre_roll so no words drop.
                     rearm_until = time.monotonic() + DOUBAO_REARM_COOLDOWN_SECONDS
